@@ -75,6 +75,12 @@ impl RecordType {
     }
 }
 
+impl std::fmt::Display for RecordType {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Normalized record payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordData {

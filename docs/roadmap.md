@@ -7,11 +7,13 @@
 - Aislamiento por organización, auditoría append-only y OpenAPI.
 - Consola NeoUI con ES/EN.
 
-## 0.2 — Motor DNS
+## 0.2 — Motor DNS (en curso)
 
-- Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
+- [x] Contrato de snapshot versionado y endpoint de servicio.
+- [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
+- [ ] Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
   reconciliación de zonas.
-- Importación y exportación de zonas en formato BIND.
+- [ ] Importación y exportación de zonas en formato BIND.
 - Estado de publicación por zona: `draft`, `published`, `error`.
 - Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
 - Paginación y búsqueda en zonas, registros y auditoría.

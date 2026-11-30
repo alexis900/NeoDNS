@@ -41,6 +41,19 @@
 7. Los errores internos se registran y se devuelven como problema genérico.
 8. La clave de sesión tiene exactamente 32 bytes y no se commitea.
 
+## Publicación DNS
+
+- `GET /v1/dns/snapshot` usa un **token de servicio**, no una sesión de usuario.
+  El token se compara en tiempo constante y se configura con
+  `dns.snapshot_token`/`dns.snapshot_token_file`.
+- Sin token configurado el endpoint responde `503`; con token incorrecto, `401`.
+- El snapshot incluye **todas las organizaciones** de la instalación. Es un
+  contrato de despliegue: no debe exponerse a Internet ni entregarse a un motor
+  sin una red o credencial de servicio.
+- El adaptador debe rechazar nombres de zona duplicados entre organizaciones.
+- Rota el token como cualquier secreto: nuevo valor, reinicio y retirada del
+  anterior.
+
 ## Límites conocidos de la 0.1
 
 - **Revocación diferida:** la sesión local no consulta NeoID en cada petición.

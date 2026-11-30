@@ -6,6 +6,7 @@ pub mod error;
 pub mod openapi;
 pub mod records;
 pub mod routes;
+pub mod snapshot;
 pub mod state;
 pub mod system;
 pub mod zones;

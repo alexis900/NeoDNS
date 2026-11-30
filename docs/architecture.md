@@ -129,6 +129,41 @@ roles documentada es `role_permissions` en `neodns-core`.
   nombre.
 - TTL entre 0 y 604800; TXT hasta 4096 bytes y sin NUL.
 
+## Publicación DNS
+
+NeoDNS es el plano de control; el motor DNS es un adaptador. El contrato es un
+snapshot versionado que no contiene detalles de BIND, PowerDNS ni de un servidor
+propio.
+
+```text
+NeoDNS core
+  zones + records
+       |
+       v
+GET /v1/dns/snapshot (token de servicio)
+       |
+       v
+DnsPublisher
+  ├── FilePublisher  (ficheros normalizados)
+  ├── BIND adapter   (ficheros + rndc)
+  ├── PowerDNS       (API HTTP)
+  └── servidor propio (snapshot pull)
+```
+
+- `Snapshot { version, generated_at, zones }`; cada zona incluye
+  `organization_id`, `organization_slug`, `name`, `default_ttl` y sus registros.
+- `version` es un SHA-256 del contenido; se usa como `ETag` y token de
+  reconciliación.
+- `GET /v1/dns/snapshot` exige `Authorization: Bearer ...` con
+  `dns.snapshot_token`; no acepta sesiones de usuario.
+- `DnsPublisher` declara `EngineInfo`, `EngineCapabilities`, `apply` y el estado
+  de publicación. `neodns-core` no depende de `neodns-dns`.
+- `FilePublisher` escribe `zones/<zone>.zone` en formato BIND y un
+  `manifest.json`; `FakePublisher` se usa en tests.
+- El snapshot es de instalación completa: incluye todas las organizaciones. El
+  adaptador debe detectar nombres de zona duplicados entre organizaciones antes
+  de publicar.
+
 ## Auditoría
 
 Cada escritura y cada login/logout inserta en `audit_events` dentro de la misma

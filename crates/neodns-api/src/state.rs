@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use neodns_auth::{LoginService, SessionService};
-use neodns_core::{AuditLog, RecordService, ZoneService};
+use neodns_core::{AuditLog, RecordService, SnapshotService, ZoneService};
 use sqlx::PgPool;
 
 /// HTTP-facing configuration that is not secret.
@@ -13,6 +13,8 @@ pub struct ApiConfig {
     pub public_url: String,
     /// NeoID issuer, exposed to the console for account links.
     pub oidc_issuer: String,
+    /// Service token for `GET /v1/dns/snapshot`. `None` disables the endpoint.
+    pub snapshot_token: Option<String>,
     /// Add `Secure` to cookies. Mandatory outside local development.
     pub cookie_secure: bool,
     /// Session cookie name.
@@ -34,6 +36,7 @@ impl Default for ApiConfig {
         Self {
             public_url: "http://localhost:8081".to_owned(),
             oidc_issuer: String::new(),
+            snapshot_token: None,
             cookie_secure: false,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),
@@ -62,6 +65,8 @@ pub struct AppState {
     pub login: Option<Arc<LoginService>>,
     /// Read-only audit access.
     pub audit: Arc<AuditLog>,
+    /// Engine-neutral DNS snapshot.
+    pub snapshots: Arc<SnapshotService>,
 }
 
 impl AppState {
@@ -78,6 +83,7 @@ impl AppState {
             zones: Arc::new(ZoneService::new(pool.clone())),
             records: Arc::new(RecordService::new(pool.clone())),
             audit: Arc::new(AuditLog::new(pool.clone())),
+            snapshots: Arc::new(SnapshotService::new(pool.clone())),
             sessions,
             login,
             pool,

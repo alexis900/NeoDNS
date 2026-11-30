@@ -200,6 +200,48 @@
         }
       }
     },
+    "/v1/dns/snapshot": {
+      "get": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Returns the complete DNS snapshot for a DNS engine.",
+        "description": "This endpoint is for service-to-service consumption, not for the console. It\nrequires the deployment's snapshot token and is intentionally not scoped to a\nuser session. Consumers apply the snapshot and reconcile by `version`/ETag.",
+        "operationId": "snapshot",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotDto"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Snapshot unchanged"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/records/{record_id}": {
       "get": {
         "tags": [
@@ -1161,6 +1203,143 @@
             "type": "string",
             "format": "uuid",
             "description": "NeoID subject."
+          }
+        }
+      },
+      "SnapshotDto": {
+        "type": "object",
+        "description": "Engine-neutral snapshot response.",
+        "required": [
+          "version",
+          "generated_at",
+          "zones"
+        ],
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Generation timestamp."
+          },
+          "version": {
+            "type": "string",
+            "description": "Content hash used as ETag."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnapshotZoneDto"
+            },
+            "description": "Zones and records."
+          }
+        }
+      },
+      "SnapshotRecordDto": {
+        "type": "object",
+        "description": "One record in a snapshot.",
+        "required": [
+          "id",
+          "name",
+          "type",
+          "value"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Record id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Relative owner name."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV port.",
+            "minimum": 0
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "MX/SRV priority.",
+            "minimum": 0
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Per-record TTL.",
+            "minimum": 0
+          },
+          "type": {
+            "type": "string",
+            "description": "Record type."
+          },
+          "value": {
+            "type": "string",
+            "description": "rdata."
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV weight.",
+            "minimum": 0
+          }
+        }
+      },
+      "SnapshotZoneDto": {
+        "type": "object",
+        "description": "One zone in a snapshot.",
+        "required": [
+          "id",
+          "organization_id",
+          "organization_slug",
+          "name",
+          "default_ttl",
+          "records"
+        ],
+        "properties": {
+          "default_ttl": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Default TTL.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          },
+          "organization_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Owning organization id."
+          },
+          "organization_slug": {
+            "type": "string",
+            "description": "Owning organization slug."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnapshotRecordDto"
+            },
+            "description": "Records."
           }
         }
       },

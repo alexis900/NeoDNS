@@ -14,7 +14,7 @@ NeoDNS gestiona zonas y registros DNS del homelab y delega identidad y permisos 
 4. **Aislamiento multi-organización.** Toda operación usa el `organization_id` de la sesión. Nunca se acepta del cuerpo, query o path. Toda consulta nueva necesita un test cross-tenant.
 5. **Autorización en backend.** La UI puede ocultar, pero nunca decide. Cada endpoint declara el permiso que exige y tiene test de denegación.
 6. **Criptografía estándar.** Argon2id no aplica: NeoDNS no guarda contraseñas. OIDC, JOSE y AES-256-GCM se usan a través de librerías mantenidas. No se escriben primitivas.
-7. **Fronteras de módulos.** `neodns-core` no depende de `neodns-auth`, `neodns-api` ni `neodns-server`. `neodns-auth` no depende de `neodns-api`. Cada crate posee sus tablas: `neodns-core` es dueño de `zones`, `records` y `audit_events`; `neodns-auth` de `auth_sessions` y `login_requests`.
+7. **Fronteras de módulos.** `neodns-core` no depende de `neodns-auth`, `neodns-api`, `neodns-dns` ni `neodns-server`. `neodns-auth` no depende de `neodns-api`. `neodns-dns` solo depende de `neodns-core` y contiene el puerto de publicación y adaptadores; ningún adaptador de motor entra en `neodns-core`. Cada crate posee sus tablas: `neodns-core` es dueño de `zones`, `records` y `audit_events`; `neodns-auth` de `auth_sessions` y `login_requests`.
 8. **NeoUI no se duplica.** La consola compone `@neoui/react`. No se declaran primitivas propias (`Button`, `Table`, `Dialog`, `Toast`, formularios).
 9. **i18n.** Todo texto visible pasa por `t(...)`. Los catálogos son `web/src/locales/es.ts` y `web/src/locales/en.ts`; las claves fuente están en español.
 10. **Migraciones forward-only.** Numeradas e inmutables una vez publicadas. Un cambio destructivo usa expand/contract en releases distintas.

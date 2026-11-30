@@ -41,5 +41,10 @@ scopes = [
 key_file = "deploy/secrets/session_key"
 ttl_hours = 12
 
+[dns]
+# Bearer token used by DNS engine adapters to read /v1/dns/snapshot.
+# Leave empty to disable the endpoint in development.
+# snapshot_token_file = "deploy/secrets/snapshot_token"
+
 [logging]
 filter = "neodns=info,tower_http=info"

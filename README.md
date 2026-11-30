@@ -34,6 +34,36 @@ La 0.1 es la base funcional: CRUD de zonas y registros con aislamiento por organ
 - Consola React 19 + TypeScript + `@neoui/react` 0.2.0, con catálogos ES/EN.
   La cabecera usa `Brand` y `AccountMenu`; el tema se exporta con
   `@neoui/tokens/theme-export`.
+- Contrato de snapshot DNS independiente del motor (`GET /v1/dns/snapshot`) y
+  publicador de ficheros normalizados; BIND/PowerDNS se conectan como adaptadores.
+
+### Publicación DNS
+
+NeoDNS no habla DNS. Expone un snapshot versionado para que cualquier motor lo
+consuma:
+
+```http
+GET /v1/dns/snapshot
+Authorization: Bearer <NEO_DNS_SNAPSHOT_TOKEN>
+```
+
+```bash
+curl -H "Authorization: Bearer $NEO_DNS_SNAPSHOT_TOKEN" \
+  https://10.0.1.10:8444/v1/dns/snapshot
+```
+
+El `version` es un hash del contenido y se envía como `ETag`; con
+`If-None-Match` el servidor responde `304`. El endpoint es de servicio, no de
+usuario: no usa sesión ni cookies. Si no hay token configurado, responde `503`.
+
+`neodns-dns` contiene el puerto `DnsPublisher`, un publicador de ficheros
+normalizados y un publicador falso para tests. BIND, PowerDNS o un servidor
+propio se añaden como adaptadores sin tocar el modelo ni la API.
+
+```toml
+[dns]
+snapshot_token_file = "deploy/secrets/snapshot_token"
+```
 
 ## Requisitos
 

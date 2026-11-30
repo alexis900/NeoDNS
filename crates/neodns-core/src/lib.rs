@@ -11,6 +11,7 @@ pub mod error;
 pub mod model;
 pub mod permissions;
 pub mod records;
+pub mod snapshot;
 pub mod zones;
 
 pub use audit::{AuditEvent, AuditLog};
@@ -22,4 +23,5 @@ pub use error::{DomainError, Result};
 pub use model::{Actor, NewRecord, NewZone, Record, RecordUpdate, Zone, ZoneUpdate};
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use records::RecordService;
+pub use snapshot::{Snapshot, SnapshotRecord, SnapshotService, SnapshotZone, snapshot_version};
 pub use zones::ZoneService;

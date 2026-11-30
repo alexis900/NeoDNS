@@ -24,6 +24,9 @@ pub struct Config {
     /// Local sessions.
     #[serde(default)]
     pub sessions: SessionConfig,
+    /// DNS publishing service credentials.
+    #[serde(default)]
+    pub dns: DnsConfig,
     /// Logging.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -136,6 +139,17 @@ impl Default for OidcConfig {
     }
 }
 
+/// DNS snapshot service credentials.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DnsConfig {
+    /// Bearer token for `GET /v1/dns/snapshot`.
+    #[serde(default)]
+    pub snapshot_token: Option<String>,
+    /// File containing the token.
+    #[serde(default)]
+    pub snapshot_token_file: Option<String>,
+}
+
 /// Session configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionConfig {
@@ -187,6 +201,7 @@ impl Config {
                 database: DatabaseConfig::default(),
                 oidc: OidcConfig::default(),
                 sessions: SessionConfig::default(),
+                dns: DnsConfig::default(),
                 logging: LoggingConfig::default(),
             }
         };
@@ -213,6 +228,9 @@ impl Config {
         }
         if let Some(value) = secret_from_env("NEO_DNS_SESSION_KEY")? {
             self.sessions.key = Some(value);
+        }
+        if let Some(value) = secret_from_env("NEO_DNS_SNAPSHOT_TOKEN")? {
+            self.dns.snapshot_token = Some(value);
         }
         if let Ok(filter) = std::env::var("RUST_LOG") {
             self.logging.filter = filter;
@@ -271,9 +289,31 @@ impl Config {
                     "production requires a confidential client (oidc.client_secret or client_secret_file)"
                 );
             }
+            if self.snapshot_token()?.is_none() {
+                anyhow::bail!("production requires dns.snapshot_token or dns.snapshot_token_file");
+            }
         }
         let _ = self.session_key()?;
+        let _ = self.snapshot_token()?;
         Ok(())
+    }
+
+    /// Resolves the DNS snapshot service token.
+    pub fn snapshot_token(&self) -> Result<Option<String>> {
+        if let Some(value) = &self.dns.snapshot_token {
+            return Ok(Some(value.trim().to_owned()).filter(|value| !value.is_empty()));
+        }
+        if let Some(path) = &self.dns.snapshot_token_file {
+            let value = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read snapshot token at {path}"))?
+                .trim()
+                .to_owned();
+            if value.is_empty() {
+                anyhow::bail!("snapshot token file {path} is empty");
+            }
+            return Ok(Some(value));
+        }
+        Ok(None)
     }
 
     /// Decodes the 32-byte session key from the configured value or file.
@@ -299,11 +339,11 @@ impl Config {
     }
 
     /// Builds the HTTP-facing configuration.
-    #[must_use]
-    pub fn api_config(&self) -> ApiConfig {
-        ApiConfig {
+    pub fn api_config(&self) -> Result<ApiConfig> {
+        Ok(ApiConfig {
             public_url: self.server.public_url.clone(),
             oidc_issuer: self.oidc.issuer.clone(),
+            snapshot_token: self.snapshot_token()?,
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),
@@ -311,7 +351,7 @@ impl Config {
             post_login_redirect: self.server.post_login_redirect.clone(),
             session_ttl_seconds: self.sessions.ttl_hours * 3600,
             body_limit: self.server.body_limit,
-        }
+        })
     }
 
     /// Effective client secret, reading `client_secret_file` when needed.

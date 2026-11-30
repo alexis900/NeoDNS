@@ -110,6 +110,34 @@ cargo run -p neodns-server -- cleanup
 Purga `login_requests` caducados y sesiones caducadas o revocadas con más de
 7 días. No purga auditoría. Programar a diario.
 
+## Publicación DNS
+
+Configura un token de servicio en `neodns.toml`:
+
+```toml
+[dns]
+snapshot_token_file = "/run/secrets/snapshot_token"
+```
+
+El DNS de pruebas consume el snapshot:
+
+```bash
+curl -fsS -H "Authorization: Bearer $(cat /run/secrets/snapshot_token)" \
+  https://10.0.1.10:8444/v1/dns/snapshot
+```
+
+- `200` devuelve el snapshot y su `ETag`.
+- `304` con `If-None-Match` indica que no cambió.
+- `401` sin token o con token incorrecto.
+- `503` si no hay token configurado.
+
+El endpoint es de instalación completa e incluye todas las organizaciones. No lo
+publiques en Internet ni lo expongas a través de un proxy sin autenticación.
+
+`neodns-dns` incluye `FilePublisher`, que genera `zones/<zona>.zone` y
+`manifest.json` para que un agente los cargue en BIND o en otro motor. Aún no
+está conectado a un comando del servidor ni a un motor real.
+
 ## Healthcheck
 
 ```bash

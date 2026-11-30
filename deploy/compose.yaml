@@ -31,6 +31,7 @@ services:
     secrets:
       - database_url
       - oidc_client_secret
+      - snapshot_token
       - session_key
     volumes:
       - ./neodns.toml:/etc/neodns/neodns.toml:ro
@@ -60,6 +61,8 @@ secrets:
     file: ./secrets/oidc_client_secret
   session_key:
     file: ./secrets/session_key
+  snapshot_token:
+    file: ./secrets/snapshot_token
 
 volumes:
   db:

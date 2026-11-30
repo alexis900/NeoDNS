@@ -6,6 +6,16 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+
+- Contrato de snapshot DNS independiente del motor (`GET /v1/dns/snapshot`) con
+  token de servicio, `ETag`/304 y versionado por hash de contenido.
+- Crate `neodns-dns` con el puerto `DnsPublisher`, `EngineCapabilities`,
+  `FilePublisher` de zonas normalizadas y `FakePublisher` para tests.
+- `dns.snapshot_token`/`snapshot_token_file` y su secreto en Compose.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

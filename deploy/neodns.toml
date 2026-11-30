@@ -38,5 +38,8 @@ scopes = [
 key_file = "/run/secrets/session_key"
 ttl_hours = 12
 
+[dns]
+snapshot_token_file = "/run/secrets/snapshot_token"
+
 [logging]
 filter = "neodns=info,tower_http=info"

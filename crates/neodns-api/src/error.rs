@@ -31,6 +31,9 @@ pub enum ApiError {
     /// The login flow is not configured (tests or a degraded deployment).
     #[error("login is not configured")]
     LoginUnavailable,
+    /// The snapshot endpoint has no service token configured.
+    #[error("snapshot publishing is not configured")]
+    SnapshotUnavailable,
     /// The provider failed.
     #[error("identity provider unavailable")]
     Upstream,
@@ -61,7 +64,9 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             Self::Validation(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             Self::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
-            Self::LoginUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            Self::LoginUnavailable | Self::SnapshotUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
             Self::Upstream => (StatusCode::BAD_GATEWAY, self.to_string()),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
         };

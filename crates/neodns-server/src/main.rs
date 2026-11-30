@@ -108,7 +108,7 @@ async fn serve() -> Result<()> {
         },
     ));
     let login = Arc::new(LoginService::new(pool.clone(), cipher, oidc));
-    let api_config: ApiConfig = config.api_config();
+    let api_config: ApiConfig = config.api_config()?;
     let state = AppState::new(pool, api_config, sessions, Some(login));
     let app = router(state);
     let listener = TcpListener::bind(&config.server.bind)

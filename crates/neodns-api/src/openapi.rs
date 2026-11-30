@@ -32,7 +32,8 @@ use utoipa::OpenApi;
         crate::records::delete_record,
         crate::system::health,
         crate::system::info,
-        crate::system::audit
+        crate::system::audit,
+        crate::snapshot::snapshot
     ),
     components(schemas(
         crate::dto::ZoneDto,
@@ -46,7 +47,10 @@ use utoipa::OpenApi;
         crate::dto::AuditDto,
         crate::error::Problem,
         crate::system::HealthDto,
-        crate::system::InfoDto
+        crate::system::InfoDto,
+        crate::dto::SnapshotDto,
+        crate::dto::SnapshotZoneDto,
+        crate::dto::SnapshotRecordDto
     ))
 )]
 pub struct ApiDoc;

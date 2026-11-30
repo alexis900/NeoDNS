@@ -40,6 +40,7 @@ services:
     secrets:
       - database_url
       - session_key
+      - snapshot_token
     volumes:
       - ./neodns.lan.toml:/etc/neodns/neodns.lan.toml:ro
       - /home/amartinper/cert_generator/myCA/ca.crt:/run/ca/myhomeca.crt:ro
@@ -66,6 +67,8 @@ secrets:
     file: ./secrets/database_url
   session_key:
     file: ./secrets/session_key
+  snapshot_token:
+    file: ./secrets/snapshot_token
 
 volumes:
   db-data:

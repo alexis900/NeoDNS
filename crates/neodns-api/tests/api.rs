@@ -88,7 +88,15 @@ async fn harness_for_org(organization_id: Uuid, permissions: &[&str]) -> Harness
         .create(&principal, &tokens())
         .await
         .expect("cannot create session");
-    let state = AppState::new(pool.clone(), ApiConfig::default(), sessions, None);
+    let state = AppState::new(
+        pool.clone(),
+        ApiConfig {
+            snapshot_token: Some("test-snapshot-token".to_owned()),
+            ..ApiConfig::default()
+        },
+        sessions,
+        None,
+    );
     Harness {
         app: router(state),
         cookie: format!("neodns_session={}", session.session_token),
@@ -458,4 +466,107 @@ async fn anonymous_requests_are_rejected() {
         .unwrap();
     let response = harness.app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn snapshot_call(
+    app: Router,
+    token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> (StatusCode, Option<Value>, Option<String>) {
+    let mut request = Request::builder().uri("/v1/dns/snapshot");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(etag) = if_none_match {
+        request = request.header("if-none-match", etag);
+    }
+    let response = app
+        .oneshot(request.body(Body::empty()).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status();
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&bytes).ok()
+    };
+    (status, value, etag)
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn snapshot_requires_service_token_and_is_engine_neutral() {
+    let first = harness(ALL).await;
+    let second = harness(ALL).await;
+    let actor = Actor {
+        id: first.organization_id,
+        email: None,
+    };
+    let zones = neodns_core::ZoneService::new(first.pool.clone());
+    zones
+        .create(
+            first.organization_id,
+            "homelab",
+            &actor,
+            NewZone {
+                name: "alpha.arpa".to_owned(),
+                description: String::new(),
+                default_ttl: 300,
+            },
+        )
+        .await
+        .expect("first zone");
+    zones
+        .create(
+            second.organization_id,
+            "homelab",
+            &actor,
+            NewZone {
+                name: "beta.arpa".to_owned(),
+                description: String::new(),
+                default_ttl: 600,
+            },
+        )
+        .await
+        .expect("second zone");
+
+    let (status, _, _) = snapshot_call(first.app.clone(), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = snapshot_call(first.app.clone(), Some("wrong-token"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body, etag) =
+        snapshot_call(first.app.clone(), Some("test-snapshot-token"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.expect("snapshot body");
+    let names: Vec<&str> = body["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| zone["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"alpha.arpa"));
+    assert!(names.contains(&"beta.arpa"));
+    assert!(body["version"].as_str().unwrap().len() >= 32);
+    assert!(etag.is_some());
+
+    let (status, body, _) = snapshot_call(
+        first.app.clone(),
+        Some("test-snapshot-token"),
+        etag.as_deref(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_none());
 }
