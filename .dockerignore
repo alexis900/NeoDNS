@@ -1,0 +1,11 @@
+.git
+.gitignore
+target
+web/node_modules
+web/dist
+deploy/secrets
+deploy/tls
+deploy/neodns.toml
+neodns.toml
+.env
+*.dump

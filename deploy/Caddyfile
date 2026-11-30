@@ -1,0 +1,25 @@
+# NeoDNS behind Caddy. Adjust the hostname to your homelab domain.
+# `tls internal` uses Caddy's local CA; install it on clients or replace it with
+# an ACME configuration if the hostname is public.
+
+https://neodns.home.arpa {
+	tls internal
+	encode zstd gzip
+
+	@api path /v1/* /healthz
+	handle @api {
+		reverse_proxy neodns:8081
+	}
+
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+}

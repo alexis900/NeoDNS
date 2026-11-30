@@ -1,0 +1,45 @@
+# NeoDNS configuration. Copy to neodns.toml (ignored by git).
+# Secrets can also come from NEO_DNS_* environment variables or *_FILE files.
+
+[server]
+bind = "127.0.0.1:8081"
+public_url = "http://localhost:8081"
+cookie_secure = false
+post_login_redirect = "/"
+body_limit = 262144
+
+[database]
+url = "postgres://neodns:neodns@localhost:5432/neodns"
+max_connections = 10
+
+[oidc]
+issuer = "http://localhost:8080"
+client_id = "neodns"
+# Prefer client_secret_file or NEO_DNS_OIDC_CLIENT_SECRET_FILE.
+# client_secret = "change-me"
+client_secret_file = "deploy/secrets/oidc_client_secret"
+redirect_uri = "http://localhost:8081/v1/auth/callback"
+post_logout_redirect_uri = "http://localhost:8081/"
+organization = "homelab"
+scopes = [
+  "openid",
+  "profile",
+  "email",
+  "offline_access",
+  "neoid.permissions",
+  "neodns.zone.read",
+  "neodns.zone.write",
+  "neodns.record.read",
+  "neodns.record.write",
+  "neodns.settings.read",
+  "neodns.settings.write",
+  "neodns.admin",
+]
+
+[sessions]
+# Generate with: cargo run -p neodns-server -- keygen
+key_file = "deploy/secrets/session_key"
+ttl_hours = 12
+
+[logging]
+filter = "neodns=info,tower_http=info"

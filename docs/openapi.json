@@ -1,0 +1,1293 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "NeoDNS API",
+    "description": "DNS zone and record management for the Neo ecosystem. Authentication uses an HttpOnly session cookie created by the NeoID authorization code flow with PKCE. Mutating requests also require the `X-CSRF-Token` header whose value is the readable `neodns_csrf` cookie. Organization isolation is always derived from the session; no endpoint accepts an organization id.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Liveness and database readiness.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthDto"
+                }
+              }
+            }
+          },
+          "503": {}
+        }
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Lists recent audit events of the session's organization.",
+        "operationId": "audit",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of events (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AuditDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/callback": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /v1/auth/callback`: consumes the code and creates the local session.",
+        "operationId": "callback",
+        "responses": {
+          "303": {
+            "description": "Session created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /v1/auth/login`: starts the authorization code flow.",
+        "operationId": "login",
+        "responses": {
+          "303": {
+            "description": "Redirect to NeoID"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`POST /v1/auth/logout`: revokes the session and returns the provider URL.",
+        "operationId": "logout",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogoutDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/session": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "`GET /v1/auth/session`: returns the current principal.",
+        "operationId": "session",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/records/{record_id}": {
+      "get": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Reads one record.",
+        "operationId": "get_record",
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "description": "Record id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Replaces the mutable fields of a record.",
+        "operationId": "update_record",
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "description": "Record id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRecordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Deletes a record.",
+        "operationId": "delete_record",
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "description": "Record id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/system/info": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Public application metadata used by the console.",
+        "operationId": "info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InfoDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones": {
+      "get": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Lists the zones of the session's organization.",
+        "operationId": "list_zones",
+        "parameters": [
+          {
+            "name": "search",
+            "in": "path",
+            "description": "Case-insensitive substring filter.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ZoneDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Creates a zone in the session's organization.",
+        "operationId": "create_zone",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateZoneRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones/{zone_id}": {
+      "get": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Reads one zone.",
+        "operationId": "get_zone",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Replaces the mutable fields of a zone.",
+        "operationId": "update_zone",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateZoneRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Deletes a zone and all of its records.",
+        "operationId": "delete_zone",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones/{zone_id}/records": {
+      "get": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Lists the records of a zone.",
+        "operationId": "list_records",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RecordDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Creates a record inside a zone of the session's organization.",
+        "operationId": "create_record",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRecordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AuditDto": {
+        "type": "object",
+        "description": "Audit event representation.",
+        "required": [
+          "occurred_at",
+          "action",
+          "resource_type",
+          "details"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action key."
+          },
+          "actor_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor email."
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Actor subject."
+          },
+          "details": {
+            "description": "Structured details."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Event timestamp."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resource id."
+          },
+          "resource_type": {
+            "type": "string",
+            "description": "Resource kind."
+          }
+        }
+      },
+      "CreateRecordRequest": {
+        "type": "object",
+        "description": "Record creation body.",
+        "required": [
+          "type",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Relative owner name; empty or `@` means the zone apex."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV port.",
+            "minimum": 0
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "MX/SRV priority.",
+            "minimum": 0
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional TTL.",
+            "minimum": 0
+          },
+          "type": {
+            "type": "string",
+            "description": "One of A, AAAA, CNAME, MX, NS, SRV, TXT."
+          },
+          "value": {
+            "type": "string",
+            "description": "rdata."
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV weight.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateZoneRequest": {
+        "type": "object",
+        "description": "Zone creation body.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "default_ttl": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Default TTL in seconds.",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional description."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name, for example `home.arpa`."
+          }
+        }
+      },
+      "HealthDto": {
+        "type": "object",
+        "description": "Health response.",
+        "required": [
+          "status",
+          "version"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`ok` when the database answers."
+          },
+          "version": {
+            "type": "string",
+            "description": "Server version."
+          }
+        }
+      },
+      "InfoDto": {
+        "type": "object",
+        "description": "Application metadata.",
+        "required": [
+          "name",
+          "version",
+          "issuer"
+        ],
+        "properties": {
+          "issuer": {
+            "type": "string",
+            "description": "NeoID issuer, for account links."
+          },
+          "name": {
+            "type": "string",
+            "description": "Product name."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version."
+          }
+        }
+      },
+      "LogoutDto": {
+        "type": "object",
+        "description": "Logout response.",
+        "properties": {
+          "logout_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RP-initiated logout URL at NeoID, when available."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem document.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Human-readable detail."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Short title."
+          },
+          "type": {
+            "type": "string",
+            "description": "Stable problem type."
+          }
+        }
+      },
+      "RecordDto": {
+        "type": "object",
+        "description": "Record representation.",
+        "required": [
+          "id",
+          "zone_id",
+          "name",
+          "type",
+          "value",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation timestamp."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Record id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Relative owner name, `@` for apex."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV port.",
+            "minimum": 0
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "MX/SRV priority.",
+            "minimum": 0
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TTL in seconds, `null` inherits the zone default.",
+            "minimum": 0
+          },
+          "type": {
+            "type": "string",
+            "description": "Record type."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last update timestamp."
+          },
+          "value": {
+            "type": "string",
+            "description": "rdata."
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV weight.",
+            "minimum": 0
+          },
+          "zone_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Parent zone id."
+          }
+        }
+      },
+      "SessionDto": {
+        "type": "object",
+        "description": "Session representation.",
+        "required": [
+          "authenticated",
+          "subject_id",
+          "organization_id",
+          "organization",
+          "permissions",
+          "aal",
+          "amr",
+          "expires_at"
+        ],
+        "properties": {
+          "aal": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Assurance level."
+          },
+          "amr": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Authentication methods."
+          },
+          "authenticated": {
+            "type": "boolean",
+            "description": "Always true on success."
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display name."
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Email."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Absolute session expiry."
+          },
+          "organization": {
+            "type": "string",
+            "description": "Active organization slug."
+          },
+          "organization_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Active organization id."
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Effective NeoDNS permissions."
+          },
+          "subject_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "NeoID subject."
+          }
+        }
+      },
+      "UpdateRecordRequest": {
+        "type": "object",
+        "description": "Record update body. The type is immutable in 0.1.",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Relative owner name."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV port.",
+            "minimum": 0
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "MX/SRV priority.",
+            "minimum": 0
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional TTL.",
+            "minimum": 0
+          },
+          "value": {
+            "type": "string",
+            "description": "rdata."
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SRV weight.",
+            "minimum": 0
+          }
+        }
+      },
+      "UpdateZoneRequest": {
+        "type": "object",
+        "description": "Zone update body. The name can change; records follow automatically.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "default_ttl": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Default TTL in seconds.",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional description."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          }
+        }
+      },
+      "ZoneDto": {
+        "type": "object",
+        "description": "Zone representation.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "default_ttl",
+          "organization",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation timestamp."
+          },
+          "default_ttl": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Default TTL in seconds.",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          },
+          "organization": {
+            "type": "string",
+            "description": "Organization slug."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last update timestamp."
+          }
+        }
+      }
+    }
+  }
+}

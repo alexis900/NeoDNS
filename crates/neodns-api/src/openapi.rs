@@ -1,0 +1,57 @@
+//! OpenAPI contract.
+
+use utoipa::OpenApi;
+
+/// Generated OpenAPI document. Regenerate with `neodns-server openapi`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "NeoDNS API",
+        version = env!("CARGO_PKG_VERSION"),
+        description = "DNS zone and record management for the Neo ecosystem. \
+            Authentication uses an HttpOnly session cookie created by the NeoID \
+            authorization code flow with PKCE. Mutating requests also require the \
+            `X-CSRF-Token` header whose value is the readable `neodns_csrf` cookie. \
+            Organization isolation is always derived from the session; no endpoint \
+            accepts an organization id."
+    ),
+    paths(
+        crate::auth::login,
+        crate::auth::callback,
+        crate::auth::session,
+        crate::auth::logout,
+        crate::zones::list_zones,
+        crate::zones::get_zone,
+        crate::zones::create_zone,
+        crate::zones::update_zone,
+        crate::zones::delete_zone,
+        crate::records::list_records,
+        crate::records::get_record,
+        crate::records::create_record,
+        crate::records::update_record,
+        crate::records::delete_record,
+        crate::system::health,
+        crate::system::info,
+        crate::system::audit
+    ),
+    components(schemas(
+        crate::dto::ZoneDto,
+        crate::dto::CreateZoneRequest,
+        crate::dto::UpdateZoneRequest,
+        crate::dto::RecordDto,
+        crate::dto::CreateRecordRequest,
+        crate::dto::UpdateRecordRequest,
+        crate::dto::SessionDto,
+        crate::dto::LogoutDto,
+        crate::dto::AuditDto,
+        crate::error::Problem,
+        crate::system::HealthDto,
+        crate::system::InfoDto
+    ))
+)]
+pub struct ApiDoc;
+
+/// Renders the contract as pretty JSON.
+pub fn json() -> Result<String, serde_json::Error> {
+    ApiDoc::openapi().to_pretty_json()
+}

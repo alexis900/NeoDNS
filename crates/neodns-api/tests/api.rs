@@ -1,0 +1,461 @@
+//! HTTP integration tests. They need PostgreSQL:
+//!
+//! ```text
+//! TEST_DATABASE_URL=postgres://neodns:neodns@localhost:5432/neodns \
+//!   cargo test -p neodns-api -- --ignored
+//! ```
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use neodns_api::{ApiConfig, AppState, router};
+use neodns_auth::{Principal, SecretCipher, SessionService, SessionSettings, TokenBundle};
+use neodns_core::{Actor, NewZone};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn pool() -> PgPool {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must point to an empty PostgreSQL database");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("cannot connect to TEST_DATABASE_URL");
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("cannot migrate test database");
+    pool
+}
+
+fn principal(organization_id: Uuid, permissions: &[&str]) -> Principal {
+    Principal {
+        subject_id: Uuid::now_v7(),
+        organization_id,
+        organization_slug: "homelab".to_owned(),
+        display_name: Some("Test User".to_owned()),
+        email: Some("test@example.com".to_owned()),
+        permissions: permissions
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        aal: 2,
+        amr: vec!["pwd".to_owned(), "totp".to_owned()],
+    }
+}
+
+fn tokens() -> TokenBundle {
+    TokenBundle {
+        access_token: "access".to_owned(),
+        refresh_token: None,
+        id_token: None,
+        access_expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        aal: Some(2),
+        amr: vec!["pwd".to_owned(), "totp".to_owned()],
+    }
+}
+
+struct Harness {
+    app: Router,
+    cookie: String,
+    csrf: String,
+    organization_id: Uuid,
+    pool: PgPool,
+}
+
+async fn harness(permissions: &[&str]) -> Harness {
+    harness_for_org(Uuid::now_v7(), permissions).await
+}
+
+async fn harness_for_org(organization_id: Uuid, permissions: &[&str]) -> Harness {
+    let pool = pool().await;
+    let sessions = Arc::new(SessionService::new(
+        pool.clone(),
+        SecretCipher::new(&[9_u8; 32]).expect("key"),
+        None,
+        SessionSettings {
+            ttl: chrono::Duration::hours(1),
+        },
+    ));
+    let principal = principal(organization_id, permissions);
+    let session = sessions
+        .create(&principal, &tokens())
+        .await
+        .expect("cannot create session");
+    let state = AppState::new(pool.clone(), ApiConfig::default(), sessions, None);
+    Harness {
+        app: router(state),
+        cookie: format!("neodns_session={}", session.session_token),
+        csrf: session.csrf_token,
+        organization_id,
+        pool,
+    }
+}
+
+impl Harness {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        csrf: bool,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<Value>) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", &self.cookie);
+        if csrf {
+            request = request.header("x-csrf-token", &self.csrf);
+        }
+        let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+        let request = request
+            .header("content-type", "application/json")
+            .body(body)
+            .expect("request");
+        let response = self.app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let value = if bytes.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&bytes).ok()
+        };
+        (status, value)
+    }
+}
+
+const ALL: &[&str] = &[
+    "neodns.zone.read",
+    "neodns.zone.write",
+    "neodns.record.read",
+    "neodns.record.write",
+    "neodns.settings.read",
+];
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn health_answers() {
+    let harness = harness(ALL).await;
+    let (status, body) = harness.call("GET", "/healthz", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["status"], "ok");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn zone_and_record_crud() {
+    let harness = harness(ALL).await;
+    let (status, zone) = harness
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({
+                "name": "Home.Arpa.",
+                "description": "lab",
+                "default_ttl": 300
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{zone:?}");
+    let zone = zone.expect("zone body");
+    assert_eq!(zone["name"], "home.arpa");
+    let zone_id = zone["id"].as_str().expect("zone id").to_owned();
+
+    let (status, zones) = harness
+        .call("GET", "/v1/zones?search=home", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(zones.unwrap().as_array().unwrap().len(), 1);
+
+    let (status, record) = harness
+        .call(
+            "POST",
+            &format!("/v1/zones/{zone_id}/records"),
+            true,
+            Some(json!({
+                "name": "WWW",
+                "type": "A",
+                "ttl": 60,
+                "value": "192.0.2.10"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{record:?}");
+    let record = record.expect("record body");
+    assert_eq!(record["name"], "www");
+    assert_eq!(record["type"], "A");
+    let record_id = record["id"].as_str().expect("record id").to_owned();
+
+    let (status, records) = harness
+        .call("GET", &format!("/v1/zones/{zone_id}/records"), false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(records.unwrap().as_array().unwrap().len(), 1);
+
+    let (status, updated) = harness
+        .call(
+            "PUT",
+            &format!("/v1/records/{record_id}"),
+            true,
+            Some(json!({
+                "name": "www",
+                "ttl": 120,
+                "value": "192.0.2.11"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated:?}");
+    assert_eq!(updated.unwrap()["value"], "192.0.2.11");
+
+    let (status, _) = harness
+        .call("DELETE", &format!("/v1/records/{record_id}"), true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = harness
+        .call("DELETE", &format!("/v1/zones/{zone_id}"), true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn cname_conflicts_are_rejected() {
+    let harness = harness(ALL).await;
+    let (_, zone) = harness
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "cname.arpa" })),
+        )
+        .await;
+    let zone_id = zone.unwrap()["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/zones/{zone_id}/records");
+    let (status, _) = harness
+        .call(
+            "POST",
+            &path,
+            true,
+            Some(json!({ "name": "www", "type": "CNAME", "value": "target.example" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = harness
+        .call(
+            "POST",
+            &path,
+            true,
+            Some(json!({ "name": "www", "type": "A", "value": "192.0.2.1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = harness
+        .call(
+            "POST",
+            &path,
+            true,
+            Some(json!({ "name": "@", "type": "CNAME", "value": "target.example" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn reader_cannot_write_and_csrf_is_required() {
+    let owner = harness(ALL).await;
+    let reader = harness_for_org(
+        owner.organization_id,
+        &["neodns.zone.read", "neodns.record.read"],
+    )
+    .await;
+    let (status, zone) = owner
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "roles.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let zone_id = zone.unwrap()["id"].as_str().unwrap().to_owned();
+
+    let (status, _) = reader
+        .call(
+            "POST",
+            &format!("/v1/zones/{zone_id}/records"),
+            true,
+            Some(json!({ "name": "www", "type": "A", "value": "192.0.2.1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = reader
+        .call(
+            "PUT",
+            &format!("/v1/zones/{zone_id}"),
+            true,
+            Some(json!({ "name": "stolen.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = reader
+        .call("DELETE", &format!("/v1/zones/{zone_id}"), true, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = reader.call("GET", "/v1/audit", false, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let writer = harness(ALL).await;
+    let (status, _) = writer
+        .call(
+            "POST",
+            "/v1/zones",
+            false,
+            Some(json!({ "name": "csrf.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = writer
+        .call(
+            "POST",
+            "/v1/zones",
+            false,
+            Some(json!({ "name": "csrf.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body.unwrap()["detail"], "invalid CSRF token");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn audit_events_are_tenant_scoped() {
+    let owner = harness(ALL).await;
+    let intruder = harness(ALL).await;
+    let (status, _) = owner
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "audited.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, events) = owner.call("GET", "/v1/audit?limit=20", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        events
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["action"] == "zone.created")
+    );
+    let (status, events) = intruder
+        .call("GET", "/v1/audit?limit=20", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(events.unwrap().as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn cross_tenant_reads_and_writes_are_denied() {
+    let owner = harness(ALL).await;
+    let intruder = harness(ALL).await;
+    let actor = Actor {
+        id: owner.organization_id,
+        email: None,
+    };
+    let zone = neodns_core::ZoneService::new(owner.pool.clone())
+        .create(
+            owner.organization_id,
+            "homelab",
+            &actor,
+            NewZone {
+                name: "private.arpa".to_owned(),
+                description: String::new(),
+                default_ttl: 300,
+            },
+        )
+        .await
+        .expect("zone");
+    let record = neodns_core::RecordService::new(owner.pool.clone())
+        .create(
+            owner.organization_id,
+            "homelab",
+            zone.id,
+            &actor,
+            neodns_core::NewRecord {
+                name: "secret".to_owned(),
+                record_type: neodns_core::RecordType::A,
+                ttl: None,
+                value: "192.0.2.50".to_owned(),
+                priority: None,
+                weight: None,
+                port: None,
+            },
+        )
+        .await
+        .expect("record");
+
+    let (status, _) = intruder
+        .call("GET", &format!("/v1/zones/{}", zone.id), false, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, list) = intruder.call("GET", "/v1/zones", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.unwrap().as_array().unwrap().is_empty());
+    let (status, _) = intruder
+        .call(
+            "GET",
+            &format!("/v1/zones/{}/records", zone.id),
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = intruder
+        .call("GET", &format!("/v1/records/{}", record.id), false, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = intruder
+        .call(
+            "PUT",
+            &format!("/v1/zones/{}", zone.id),
+            true,
+            Some(json!({ "name": "stolen.arpa" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = intruder
+        .call("DELETE", &format!("/v1/records/{}", record.id), true, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = intruder.organization_id;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn anonymous_requests_are_rejected() {
+    let harness = harness(ALL).await;
+    let request = Request::builder()
+        .uri("/v1/zones")
+        .body(Body::empty())
+        .unwrap();
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

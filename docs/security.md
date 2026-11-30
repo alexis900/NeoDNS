@@ -1,0 +1,81 @@
+# Seguridad
+
+## Modelo de confianza
+
+- **NeoID** es la única autoridad de identidad, organización y permisos. NeoDNS
+  no guarda contraseñas, factores MFA ni sesiones de identidad.
+- **PostgreSQL** guarda el estado de NeoDNS, incluidos tokens cifrados. Su
+  acceso debe limitarse a la aplicación y a los operadores.
+- **El navegador** nunca recibe access tokens, refresh tokens ni el ID token.
+  Solo recibe la cookie de sesión `HttpOnly` y la cookie CSRF legible.
+- **La red** debe servir la consola por HTTPS. En producción la configuración
+  falla si el issuer, la redirect URI o `public_url` no son HTTPS.
+
+## Controles de la 0.1
+
+| Control | Implementación |
+|---|---|
+| Login | Authorization Code + PKCE S256, `state` de un solo uso y `nonce` |
+| Validación del ID token | `openidconnect`: firma, issuer, audience, exp y nonce |
+| Permisos | Claim `permissions` de UserInfo, comprobado en cada handler |
+| Organización | Derivada de la sesión; nunca del cliente |
+| Sesión | Token opaco de 256 bits; en BD solo SHA-256 |
+| Cookie | `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` en producción |
+| CSRF | Doble envío `neodns_csrf` + `X-CSRF-Token` en métodos mutantes |
+| Tokens en reposo | AES-256-GCM con AAD = id de sesión |
+| Renovación | Refresh token rotado por NeoID; se revalida UserInfo |
+| Logout | Revoca sesión local y refresh token; `end_session` con `id_token_hint` |
+| Aislamiento | Toda consulta filtra por `organization_id` de la sesión |
+| Auditoría | Append-only por trigger; escritura en la misma transacción |
+| Cabeceras | `nosniff`, `DENY`, `no-referrer`, CSP restrictiva, `no-store` en `/v1/` |
+| Cuerpo | Límite de 256 KiB y timeout de 30 s |
+
+## Invariantes
+
+1. Ningún DTO de entrada tiene `organization_id`.
+2. Ninguna consulta de tenant se ejecuta sin `organization_id` de la sesión.
+3. Todo handler declara y comprueba su permiso antes de tocar datos.
+4. Un recurso de otra organización devuelve `404`, no `403`.
+5. Las cookies de sesión y login son `HttpOnly`; la de CSRF no, por diseño.
+6. Los logs no incluyen tokens, secretos del cliente ni cuerpos completos.
+7. Los errores internos se registran y se devuelven como problema genérico.
+8. La clave de sesión tiene exactamente 32 bytes y no se commitea.
+
+## Límites conocidos de la 0.1
+
+- **Revocación diferida:** la sesión local no consulta NeoID en cada petición.
+  Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
+  local hasta que caduque el access token (10 minutos por defecto) y falle la
+  renovación. La 0.2 puede añadir revalidación por UserInfo o introspección.
+- **Sin rate limiting:** el login y la API no tienen throttling propio; debe
+  aplicarse en el proxy o en NeoID. La 0.2 añadirá límites por IP y sesión.
+- **Sin cadena de hashes:** `audit_events` es append-only por trigger, pero no
+  tiene todavía cadena SHA-256 verificable.
+- **Sin rotación de la clave de sesión:** cambiar `sessions.key` invalida todas
+  las sesiones. No hay versionado de clave.
+- **Sin step-up:** NeoDNS no exige un segundo factor reciente para operaciones
+  destructivas. La política MFA se aplica en NeoID durante el login.
+- **Sin DNSSEC ni motor DNS:** la 0.1 no publica ni firma zonas.
+- **Sin paginación:** las listas devuelven todos los elementos del tenant.
+- **Una sola instancia:** la renovación de sesión se serializa en memoria para
+  no reutilizar un refresh token rotado. Con varias réplicas haría falta un
+  bloqueo en base de datos o introspección; la 0.1 está pensada para una
+  instancia.
+
+## Operación segura
+
+- Usa un cliente **confidencial** en NeoID cuando NeoDNS tenga un secreto
+  gestionable; el despliegue LAN actual usa un cliente público con PKCE
+  obligatorio, sin secreto que guardar ni rotar.
+- Ejecuta `NEO_DNS_ENV=production`; la validación de configuración es parte del
+  control. El perfil LAN no activa esa variable porque usa el cliente público.
+- Rota `sessions.key` solo con un despliegue que acepte cerrar todas las
+  sesiones.
+- Restringe el acceso a PostgreSQL y haz copias cifradas.
+- No expongas `/metrics` ni la base de datos en el proxy.
+- Revisa `audit_events` y los logs de NeoID ante actividad anómala.
+
+## Reportar una vulnerabilidad
+
+No abras una issue pública para una vulnerabilidad explotable. Sigue
+[SECURITY.md](../SECURITY.md).

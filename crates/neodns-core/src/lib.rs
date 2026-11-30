@@ -1,0 +1,25 @@
+//! NeoDNS domain model, validation and persistence.
+//!
+//! The crate owns the `zones`, `records` and `audit_events` tables. Tenant
+//! isolation is structural: every read and write takes an `organization_id`
+//! and filters by it. There is no method that accepts a tenant from a request
+//! body.
+
+pub mod audit;
+pub mod dns;
+pub mod error;
+pub mod model;
+pub mod permissions;
+pub mod records;
+pub mod zones;
+
+pub use audit::{AuditEvent, AuditLog};
+pub use dns::{
+    RecordData, RecordType, ValidatedRecord, normalize_record_name, normalize_zone_name,
+    validate_record,
+};
+pub use error::{DomainError, Result};
+pub use model::{Actor, NewRecord, NewZone, Record, RecordUpdate, Zone, ZoneUpdate};
+pub use permissions::{Permission, has_permission, role_permissions};
+pub use records::RecordService;
+pub use zones::ZoneService;

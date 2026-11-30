@@ -1,0 +1,42 @@
+# Production configuration. Secrets are mounted by Compose.
+# Never commit real values: the secret files are ignored.
+
+[server]
+bind = "0.0.0.0:8081"
+public_url = "https://neodns.home.arpa"
+cookie_secure = true
+post_login_redirect = "/"
+body_limit = 262144
+
+[database]
+url = "postgres://neodns:unused@db:5432/neodns"
+max_connections = 10
+
+[oidc]
+issuer = "https://id.home.arpa"
+client_id = "neodns"
+client_secret_file = "/run/secrets/oidc_client_secret"
+redirect_uri = "https://neodns.home.arpa/v1/auth/callback"
+post_logout_redirect_uri = "https://neodns.home.arpa/"
+organization = "homelab"
+scopes = [
+  "openid",
+  "profile",
+  "email",
+  "offline_access",
+  "neoid.permissions",
+  "neodns.zone.read",
+  "neodns.zone.write",
+  "neodns.record.read",
+  "neodns.record.write",
+  "neodns.settings.read",
+  "neodns.settings.write",
+  "neodns.admin",
+]
+
+[sessions]
+key_file = "/run/secrets/session_key"
+ttl_hours = 12
+
+[logging]
+filter = "neodns=info,tower_http=info"

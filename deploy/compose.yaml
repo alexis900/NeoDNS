@@ -1,0 +1,67 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: neodns
+      POSTGRES_USER: neodns
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neodns -d neodns"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  neodns:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      NEO_DNS_ENV: production
+      NEO_DNS_CONFIG: /etc/neodns/neodns.toml
+      NEO_DNS_DATABASE_URL_FILE: /run/secrets/database_url
+      NEO_DNS_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      NEO_DNS_SESSION_KEY_FILE: /run/secrets/session_key
+      RUST_LOG: neodns=info,tower_http=info
+    secrets:
+      - database_url
+      - oidc_client_secret
+      - session_key
+    volumes:
+      - ./neodns.toml:/etc/neodns/neodns.toml:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../web/dist:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - neodns
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  database_url:
+    file: ./secrets/database_url
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret
+  session_key:
+    file: ./secrets/session_key
+
+volumes:
+  db:
+  caddy_data:
+  caddy_config:

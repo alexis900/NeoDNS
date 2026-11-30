@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { after, before, describe, it } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { JSDOM } from 'jsdom';
+import { createServer } from 'vite';
+
+const require = createRequire(import.meta.url);
+const axe = require('axe-core');
+
+let server;
+let LoginScreen;
+let ZoneDialog;
+let RecordDialog;
+let I18nProvider;
+let ToastProvider;
+let es;
+let en;
+
+before(async () => {
+  server = await createServer({
+    configFile: new URL('../vite.config.ts', import.meta.url).pathname,
+    root: new URL('..', import.meta.url).pathname,
+    server: { middlewareMode: true },
+    appType: 'custom',
+  });
+  ({ LoginScreen } = await server.ssrLoadModule('./src/App.tsx'));
+  ({ ZoneDialog } = await server.ssrLoadModule('./src/zones/ZoneDialog.tsx'));
+  ({ RecordDialog } = await server.ssrLoadModule('./src/zones/RecordDialog.tsx'));
+  ({ I18nProvider } = await server.ssrLoadModule('./src/i18n.tsx'));
+  ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
+  ({ es } = await server.ssrLoadModule('./src/locales/es.ts'));
+  ({ en } = await server.ssrLoadModule('./src/locales/en.ts'));
+});
+
+after(async () => {
+  await server?.close();
+});
+
+function wrap(children) {
+  return React.createElement(
+    I18nProvider,
+    null,
+    React.createElement(ToastProvider, { regionLabel: 'Notificaciones', closeLabel: 'Cerrar' }, children),
+  );
+}
+
+async function accessibility(html) {
+  const dom = new JSDOM(`<!doctype html><html lang="es"><body>${html}</body></html>`);
+  const results = await axe.run(dom.window.document.body, {
+    rules: { 'color-contrast': { enabled: false } },
+  });
+  return results.violations;
+}
+
+describe('locale catalogs', () => {
+  it('define the same keys', () => {
+    assert.deepEqual(Object.keys(en).sort(), Object.keys(es).sort());
+  });
+});
+
+describe('login screen', () => {
+  it('renders the NeoID call to action', () => {
+    const html = renderToStaticMarkup(wrap(React.createElement(LoginScreen)));
+    assert.match(html, /Inicia sesión con NeoID/);
+    assert.match(html, /Continuar con NeoID/);
+  });
+
+  it('has no detectable accessibility violations', async () => {
+    const html = renderToStaticMarkup(wrap(React.createElement(LoginScreen)));
+    assert.deepEqual(await accessibility(html), []);
+  });
+});
+
+describe('dialogs', () => {
+  it('renders the zone editor with labelled fields', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(ZoneDialog, {
+          open: true,
+          zone: null,
+          pending: false,
+          error: null,
+          onClose: () => {},
+          onSubmit: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /Nueva zona/);
+    assert.match(html, /Nombre absoluto/);
+  });
+
+  it('renders SRV fields only for SRV', () => {
+    const a = renderToStaticMarkup(
+      wrap(
+        React.createElement(RecordDialog, {
+          open: true,
+          record: null,
+          pending: false,
+          error: null,
+          onClose: () => {},
+          onSubmit: () => {},
+        }),
+      ),
+    );
+    assert.doesNotMatch(a, /Peso/);
+    const srv = renderToStaticMarkup(
+      wrap(
+        React.createElement(RecordDialog, {
+          open: true,
+          record: {
+            id: '1',
+            zone_id: 'z',
+            name: '_http._tcp',
+            type: 'SRV',
+            ttl: null,
+            value: 'host.example',
+            priority: 0,
+            weight: 5,
+            port: 443,
+            created_at: '',
+            updated_at: '',
+          },
+          pending: false,
+          error: null,
+          onClose: () => {},
+          onSubmit: () => {},
+        }),
+      ),
+    );
+    assert.match(srv, /Peso/);
+    assert.match(srv, /Puerto/);
+  });
+});

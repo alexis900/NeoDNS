@@ -1,0 +1,70 @@
+import { Button, PageHeader, ProfileSummary } from '@neoui/react';
+import type { Session, SystemInfo } from '../api/types.js';
+import { useI18n } from '../i18n.js';
+
+export function AccountView({
+  session,
+  info,
+  onLogout,
+}: {
+  session: Session;
+  info: SystemInfo | null;
+  onLogout: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const issuer = info?.issuer?.replace(/\/+$/, '');
+  const neoIdUrl = issuer ? `${issuer}/app/` : null;
+  const displayName = session.display_name ?? session.email ?? session.subject_id;
+  const expires = new Date(session.expires_at).toLocaleString(locale);
+  const methods = session.amr.length > 0 ? session.amr.join(', ') : t('account.none');
+
+  return (
+    <div className="neodns-main">
+      <PageHeader
+        title={t('account.title')}
+        description={t('account.description')}
+        actions={
+          <div className="neodns-actions">
+            <Button
+              variant="secondary"
+              disabled={!neoIdUrl}
+              onClick={() => {
+                if (neoIdUrl) {
+                  window.open(neoIdUrl, '_blank', 'noopener,noreferrer');
+                }
+              }}
+            >
+              {t('account.neoid')}
+            </Button>
+            <Button variant="tertiary" onClick={onLogout}>
+              {t('logout')}
+            </Button>
+          </div>
+        }
+      />
+
+      <ProfileSummary
+        details={[
+          { term: t('account.identity'), description: displayName },
+          { term: t('account.email'), description: session.email ?? t('account.none') },
+          { term: t('account.organization'), description: session.organization },
+          {
+            term: t('account.subject'),
+            description: <code className="neodns-account__subject">{session.subject_id}</code>,
+          },
+          { term: t('account.aal'), description: `AAL ${session.aal}` },
+          { term: t('account.amr'), description: methods },
+          { term: t('account.expires'), description: expires },
+          {
+            term: t('account.version'),
+            description: info ? `${info.name} ${info.version}` : t('account.none'),
+          },
+        ]}
+        permissionsLabel={t('account.permissions')}
+        permissions={session.permissions}
+        permissionsEmptyLabel={t('account.none')}
+        notice={t('account.manage')}
+      />
+    </div>
+  );
+}

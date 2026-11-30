@@ -1,0 +1,43 @@
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Marvin affects RSA PKCS#1 v1.5 decryption. NeoDNS only verifies RS256 ID tokens and never decrypts RSA ciphertext. Revisit if that changes." },
+]
+
+[licenses]
+version = 2
+# Workspace crates are private and unpublished; do not require a license field.
+private = { ignore = true }
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+    "MPL-2.0",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal workspace crates are never published, so path-only dependencies are fine.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

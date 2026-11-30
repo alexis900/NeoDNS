@@ -1,0 +1,152 @@
+import type {
+  ApiClient,
+  DnsRecord,
+  RecordInput,
+  RecordUpdate,
+  Session,
+  SystemInfo,
+  Zone,
+  ZoneInput,
+} from './types.js';
+
+function readCookie(name: string): string | null {
+  if (typeof document === 'undefined') return null;
+  for (const part of document.cookie.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) return decodeURIComponent(rest.join('='));
+  }
+  return null;
+}
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function request(path: string, init?: RequestInit): Promise<Response> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+  const csrf = mutating ? readCookie('neodns_csrf') : null;
+  return fetch(path, {
+    ...init,
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+}
+
+async function json<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await request(path, init);
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const problem = (await response.json()) as { detail?: unknown };
+      if (typeof problem.detail === 'string') detail = problem.detail;
+    } catch {
+      // Keep the status fallback.
+    }
+    throw new ApiRequestError(response.status, detail);
+  }
+  return (await response.json()) as T;
+}
+
+async function empty(path: string, init?: RequestInit): Promise<void> {
+  const response = await request(path, init);
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const problem = (await response.json()) as { detail?: unknown };
+      if (typeof problem.detail === 'string') detail = problem.detail;
+    } catch {
+      // Keep the status fallback.
+    }
+    throw new ApiRequestError(response.status, detail);
+  }
+}
+
+function recordBody(input: RecordInput | RecordUpdate): string {
+  return JSON.stringify({
+    name: input.name,
+    ttl: input.ttl,
+    value: input.value,
+    priority: input.priority,
+    weight: input.weight,
+    port: input.port,
+    ...('type' in input ? { type: input.type } : {}),
+  });
+}
+
+export const httpClient: ApiClient = {
+  async getSession(): Promise<Session | null> {
+    const response = await request('/v1/auth/session');
+    if (response.status === 401) return null;
+    if (!response.ok) throw new ApiRequestError(response.status, 'session');
+    return (await response.json()) as Session;
+  },
+
+  getSystemInfo(): Promise<SystemInfo> {
+    return json<SystemInfo>('/v1/system/info');
+  },
+
+  async logout(): Promise<string | null> {
+    const body = await json<{ logout_url: string | null }>('/v1/auth/logout', {
+      method: 'POST',
+    });
+    return body.logout_url;
+  },
+
+  listZones(search?: string): Promise<Zone[]> {
+    const query = search ? `?search=${encodeURIComponent(search)}` : '';
+    return json<Zone[]>(`/v1/zones${query}`);
+  },
+
+  createZone(input: ZoneInput): Promise<Zone> {
+    return json<Zone>('/v1/zones', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  updateZone(id: string, input: ZoneInput): Promise<Zone> {
+    return json<Zone>(`/v1/zones/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteZone(id: string): Promise<void> {
+    return empty(`/v1/zones/${id}`, { method: 'DELETE' });
+  },
+
+  listRecords(zoneId: string): Promise<DnsRecord[]> {
+    return json<DnsRecord[]>(`/v1/zones/${zoneId}/records`);
+  },
+
+  createRecord(zoneId: string, input: RecordInput): Promise<DnsRecord> {
+    return json<DnsRecord>(`/v1/zones/${zoneId}/records`, {
+      method: 'POST',
+      body: recordBody(input),
+    });
+  },
+
+  updateRecord(id: string, input: RecordUpdate): Promise<DnsRecord> {
+    return json<DnsRecord>(`/v1/records/${id}`, {
+      method: 'PUT',
+      body: recordBody(input),
+    });
+  },
+
+  deleteRecord(id: string): Promise<void> {
+    return empty(`/v1/records/${id}`, { method: 'DELETE' });
+  },
+};

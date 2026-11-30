@@ -1,0 +1,71 @@
+name: neodns-lan
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: neodns
+      POSTGRES_USER: neodns
+      POSTGRES_PASSWORD_FILE: /run/secrets/database_password
+    secrets:
+      - database_password
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neodns -d neodns"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  neodns:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: neodns:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NEO_DNS_CONFIG: /etc/neodns/neodns.lan.toml
+      NEO_DNS_DATABASE_URL_FILE: /run/secrets/database_url
+      NEO_DNS_SESSION_KEY_FILE: /run/secrets/session_key
+      SSL_CERT_FILE: /run/ca/myhomeca.crt
+      RUST_LOG: neodns=info,tower_http=info
+    secrets:
+      - database_url
+      - session_key
+    volumes:
+      - ./neodns.lan.toml:/etc/neodns/neodns.lan.toml:ro
+      - /home/amartinper/cert_generator/myCA/ca.crt:/run/ca/myhomeca.crt:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "10.0.1.10:8444:8444"
+    volumes:
+      - ./Caddyfile.lan:/etc/caddy/Caddyfile:ro
+      - ../web/dist:/srv/web:ro
+      - ./tls:/etc/caddy/tls:ro
+    depends_on:
+      - neodns
+
+secrets:
+  database_password:
+    file: ./secrets/database_password
+  database_url:
+    file: ./secrets/database_url
+  session_key:
+    file: ./secrets/session_key
+
+volumes:
+  db-data:

@@ -1,0 +1,136 @@
+# Arquitectura
+
+## Principios
+
+NeoDNS es un monolito modular con cuatro crates y una consola. La dirección de
+dependencias es estricta:
+
+```text
+neodns-server -> neodns-api -> neodns-auth -> neodns-core
+                     \------------^
+```
+
+- `neodns-core` no conoce HTTP ni OIDC.
+- `neodns-auth` conoce OIDC y sesiones, pero no rutas.
+- `neodns-api` compone handlers y extractores.
+- `neodns-server` lee configuración, conecta PostgreSQL y arranca.
+
+Cada crate posee sus tablas. `neodns-core` escribe `zones`, `records` y
+`audit_events`; `neodns-auth` escribe `auth_sessions` y `login_requests`. Ningún
+crate escribe tablas de otro.
+
+## Modelo de datos
+
+```text
+zones
+  id, organization_id, organization_slug, name, description,
+  default_ttl, created_by, created_at, updated_at
+  unique (organization_id, lower(name))
+
+records
+  id, zone_id -> zones(id) ON DELETE CASCADE,
+  organization_id, name, type, ttl, value, priority, weight, port,
+  created_by, created_at, updated_at
+  unique (zone_id, lower(name), type, value, priority, weight, port)
+
+auth_sessions
+  id, token_hash, csrf_token, subject_id, organization_id, organization_slug,
+  display_name, email, permissions, aal, amr, tokens_ciphertext, tokens_nonce,
+  access_expires_at, created_at, last_seen_at, expires_at, revoked_at
+
+login_requests
+  state_hash (PK), nonce, verifier_ciphertext, verifier_nonce, created_at, expires_at
+
+audit_events
+  id, occurred_at, organization_id, organization_slug, actor_id, actor_email,
+  action, resource_type, resource_id, details
+```
+
+`organization_id` se denormaliza en `records` para que toda consulta pueda
+filtrar por tenant sin un `JOIN`. La clave única de registros usa
+`NULLS NOT DISTINCT` para que dos registros idénticos con `priority` nula no se
+dupliquen.
+
+## Flujo de login
+
+1. `GET /v1/auth/login` genera PKCE S256, `state` y `nonce`, guarda el verifier
+   cifrado y responde con un redirect 303 a NeoID.
+2. NeoID autentica, aplica `access_policy = roles`, muestra consentimiento y
+   redirige a `/v1/auth/callback` con el código.
+3. El callback comprueba que `state` coincide con la cookie, consume el
+   `login_request` y canjea el código.
+4. `openidconnect` valida la firma, emisor, audiencia y `nonce` del ID token.
+5. `GET /oauth2/userinfo` con el access token devuelve `sub`, `org`, `org_id`,
+   `permissions`, `aal` y `amr`. NeoID comprueba ahí firma, revocación y sesión
+   viva.
+6. NeoDNS crea una sesión local: cookie opaca `neodns_session`, cookie CSRF
+   legible `neodns_csrf`, tokens cifrados en la fila.
+
+## Flujo de una petición
+
+```text
+Cookie neodns_session
+  -> CurrentSession (extractor)
+     -> hash SHA-256 del token
+     -> SELECT ... WHERE revoked_at IS NULL AND expires_at > now()
+     -> descifra tokens con AES-256-GCM y AAD = id de sesión
+     -> si el access token caduca, refresca y actualiza UserInfo
+     -> si el método muta, compara X-CSRF-Token con la cookie CSRF
+  -> handler
+     -> principal.require(Permission::…)
+     -> servicio de dominio con organization_id de la sesión
+```
+
+No existe ningún endpoint que reciba `organization_id`. Los servicios de
+dominio reciben el tenant como parámetro obligatorio y filtran todas las
+consultas por él. Un recurso de otra organización se comporta como inexistente
+(`404`), no como prohibido, para no filtrar su existencia.
+
+## Sesiones
+
+- Cookie de sesión: 32 bytes aleatorios en base64url; en base de datos solo se
+  guarda su SHA-256.
+- CSRF: doble envío. La cookie `neodns_csrf` es legible por la SPA; la cabecera
+  `X-CSRF-Token` debe coincidir. Se exige en `POST`, `PUT`, `PATCH` y `DELETE`.
+- Tokens: JSON `{access_token, refresh_token, id_token, access_expires_at}`
+  cifrado con AES-256-GCM. El AAD es el UUID de la sesión, de modo que un
+  ciphertext movido a otra fila no descifra.
+- Renovación: cuando faltan menos de 30 segundos, se canjea el refresh token.
+  NeoID lo rota; NeoDNS guarda el nuevo y actualiza permisos y organización. Si
+  la organización cambia, la sesión se revoca.
+- Logout: revoca la fila local, revoca el refresh token en NeoID y devuelve la
+  URL de `end_session` con `id_token_hint` para cerrar también la sesión del OP.
+
+## Permisos
+
+| Permiso | Uso |
+|---|---|
+| `neodns.zone.read` | Listar y consultar zonas |
+| `neodns.zone.write` | Crear, actualizar y eliminar zonas |
+| `neodns.record.read` | Listar y consultar registros |
+| `neodns.record.write` | Crear, actualizar y eliminar registros |
+| `neodns.settings.read` | Consultar configuración y auditoría |
+| `neodns.settings.write` | Modificar configuración (reservado) |
+| `neodns.admin` | Administración avanzada (reservado) |
+
+Los permisos efectivos los calcula NeoID. NeoDNS no amplía permisos: un
+`neodns.admin` sin `neodns.zone.write` no puede escribir zonas. La matriz de
+roles documentada es `role_permissions` en `neodns-core`.
+
+## Validación DNS
+
+- Nombres ASCII, etiquetas de 1 a 63 caracteres, nombre completo de hasta 253.
+- Zona normalizada a minúsculas y sin punto final.
+- Registro relativo a la zona; `@` o vacío para el ápice.
+- Comodín solo como primera etiqueta y nunca solo (`*` no; `*.apps` sí).
+- Etiquetas `_service` solo para SRV.
+- A/AAAA canónicas con `std::net`; CNAME/NS/MX/SRV exigen hostname válido.
+- CNAME no puede estar en el ápice ni convivir con otro registro del mismo
+  nombre.
+- TTL entre 0 y 604800; TXT hasta 4096 bytes y sin NUL.
+
+## Auditoría
+
+Cada escritura y cada login/logout inserta en `audit_events` dentro de la misma
+transacción que el cambio. La tabla tiene un trigger que rechaza `UPDATE` y
+`DELETE`. La cadena de hashes SHA-256 y la verificación offline llegan en 0.2.

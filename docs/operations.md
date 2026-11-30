@@ -1,0 +1,152 @@
+# Operación
+
+## Requisitos
+
+- PostgreSQL 17 con una base y un rol dedicados.
+- El binario `neodns-server` y la consola compilada (`web/dist`).
+- Un cliente OIDC confidencial registrado en NeoID.
+- Un proxy TLS delante de la consola y de la API.
+
+## Instalación
+
+```bash
+cp neodns.toml.example neodns.toml
+mkdir -p deploy/secrets && chmod 700 deploy/secrets
+cargo run -q -p neodns-server -- keygen > deploy/secrets/session_key
+printf '%s\n' '<secreto-del-cliente-neodns>' > deploy/secrets/oidc_client_secret
+chmod 600 deploy/secrets/*
+cargo run -p neodns-server -- migrate
+cargo run -p neodns-server -- serve
+```
+
+La consola se compila aparte:
+
+```bash
+git submodule update --init --recursive
+npx pnpm@11.25.0 --dir web install --frozen-lockfile
+npx pnpm@11.25.0 --dir web build
+```
+
+Sirve `web/dist` con el proxy y envía `/v1/*` y `/healthz` al proceso NeoDNS.
+No publiques PostgreSQL ni el puerto interno del binario.
+
+## Docker Compose
+
+### Despliegue LAN actual (IP)
+
+```bash
+cd /home/amartinper/NeoDNS
+mkdir -p deploy/secrets deploy/tls && chmod 700 deploy/secrets
+cargo run -q -p neodns-server -- keygen > deploy/secrets/session_key
+openssl rand -hex 24 > deploy/secrets/database_password
+printf 'postgres://neodns:%s@db:5432/neodns\n' \
+  "$(cat deploy/secrets/database_password)" > deploy/secrets/database_url
+chmod 644 deploy/secrets/*   # Compose los monta y el contenedor corre como UID 65532
+cp /home/amartinper/cert_generator/certs/neodns.home.arpa/neodns.home.arpa.fullchain.crt \
+  deploy/tls/neodns.home.arpa.crt
+cp /home/amartinper/cert_generator/certs/neodns.home.arpa/neodns.home.arpa.key \
+  deploy/tls/neodns.home.arpa.key
+chmod 600 deploy/tls/neodns.home.arpa.key
+docker compose -f deploy/compose.lan.yaml build
+docker compose -f deploy/compose.lan.yaml up -d db
+docker compose -f deploy/compose.lan.yaml run --rm neodns migrate
+docker compose -f deploy/compose.lan.yaml up -d neodns caddy
+```
+
+La URL es `https://10.0.1.10:8444`. El navegador debe confiar en `MyHomeCA`.
+`deploy/neodns.lan.toml` fija el issuer `https://10.0.1.10` y la redirect URI
+`https://10.0.1.10:8444/v1/auth/callback`. El contenedor confía en la CA interna
+mediante `SSL_CERT_FILE=/run/ca/myhomeca.crt`.
+
+### Despliegue con secretos de producción
+
+```bash
+mkdir -p deploy/secrets
+chmod 700 deploy/secrets
+cargo run -q -p neodns-server -- keygen > deploy/secrets/session_key
+openssl rand -base64 32 > deploy/secrets/oidc_client_secret   # sustitúyelo por el secreto real de NeoID
+printf '%s\n' 'postgres://neodns:CHANGE-ME@db:5432/neodns' > deploy/secrets/database_url
+chmod 600 deploy/secrets/*
+VITE_BASE=/ npx pnpm@11.25.0 --dir web build
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml ps
+```
+
+- `deploy/secrets/session_key` y `deploy/secrets/oidc_client_secret` se montan
+  como secretos; nunca se copian a la imagen.
+- `deploy/compose.yaml` usa `NEO_DNS_ENV=production`; ajusta el issuer, la URL
+  pública y las redirect URIs antes de arrancar.
+- Caddy sirve `web/dist` y proxyfica `/v1/*`.
+
+## Migraciones
+
+- Las migraciones son forward-only y van embebidas en el binario.
+- El servidor **no** migra al arrancar. `serve` comprueba la versión aplicada y
+  falla con un mensaje claro si falta una migración.
+- Antes de actualizar: copia de seguridad, `neodns-server migrate`, luego
+  reinicia.
+- Un cambio destructivo se hace en dos releases (expand/contract).
+
+## Copias de seguridad
+
+Copia la base completa; incluye `zones`, `records`, `auth_sessions`,
+`login_requests` y `audit_events`.
+
+```bash
+pg_dump --format=custom --file=neodns-$(date +%F).dump "$NEO_DNS_DATABASE_URL"
+pg_restore --clean --if-exists --dbname="$NEO_DNS_DATABASE_URL" neodns-YYYY-MM-DD.dump
+```
+
+La clave de sesión no está en la base de datos. Si se pierde, las sesiones
+existentes dejan de descifrarse y los usuarios deben volver a iniciar sesión.
+Guárdala en el gestor de secretos, no junto al dump.
+
+## Limpieza
+
+```bash
+cargo run -p neodns-server -- cleanup
+```
+
+Purga `login_requests` caducados y sesiones caducadas o revocadas con más de
+7 días. No purga auditoría. Programar a diario.
+
+## Healthcheck
+
+```bash
+curl -fsS https://neodns.home.arpa/healthz
+```
+
+Devuelve `200 {"status":"ok","version":"0.1.0"}` cuando PostgreSQL responde.
+
+## Logs
+
+- Formato de texto con `tracing`; `RUST_LOG=neodns=info,tower_http=info`.
+- Se registran errores de configuración, base de datos y OIDC.
+- No se registran tokens, secretos ni cuerpos de petición.
+
+## Problemas frecuentes
+
+| Síntoma | Causa probable |
+|---|---|
+| `database is not initialized` | Falta `neodns-server migrate` |
+| `database schema is outdated` | Migración nueva sin aplicar |
+| `cannot discover the NeoID OpenID configuration` | Issuer incorrecto, NeoID caído o TLS no confiable |
+| `invalid or expired login state` | Cookie de login caducada, reloj desfasado o callback repetido |
+| `the token belongs to a different organization` | `oidc.organization` no coincide con la organización activa en NeoID |
+| Bucle de login | Redirect URI distinta, cookies `Secure` en HTTP o `SameSite` bloqueado |
+| `missing permission neodns.zone.write` | El rol asignado en NeoID no concede el permiso |
+| La sesión caduca al instante | `sessions.key` cambió o el refresh token fue revocado |
+
+## Rotación de secretos
+
+- **Clave de sesión:** genera una nueva con `keygen`, despliega y acepta que
+  todos los usuarios vuelvan a iniciar sesión.
+- **Secreto OIDC:** rota en NeoID, actualiza el archivo y reinicia; revoca el
+  anterior.
+- **Contraseña de PostgreSQL:** cámbiala en el rol, actualiza el secreto y
+  reinicia NeoDNS.
+
+## Capacidad
+
+La 0.1 no pagina. Para miles de registros por zona, añade paginación antes de
+usarla como catálogo grande. El pool por defecto es de 10 conexiones.

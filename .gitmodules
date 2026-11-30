@@ -1,0 +1,3 @@
+[submodule "web/vendor/neoui"]
+	path = web/vendor/neoui
+	url = https://github.com/alexis900/NeoUI.git

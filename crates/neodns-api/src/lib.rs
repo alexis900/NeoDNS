@@ -1,0 +1,15 @@
+//! NeoDNS HTTP API.
+
+pub mod auth;
+pub mod dto;
+pub mod error;
+pub mod openapi;
+pub mod records;
+pub mod routes;
+pub mod state;
+pub mod system;
+pub mod zones;
+
+pub use error::ApiError;
+pub use routes::router;
+pub use state::{ApiConfig, AppState};

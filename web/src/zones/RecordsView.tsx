@@ -1,0 +1,251 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Alert,
+  Badge,
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  LoadingState,
+  PageHeader,
+  Stack,
+  Table,
+  useToast,
+  type TableColumn,
+} from '@neoui/react';
+import type { ApiClient, DnsRecord, RecordInput, RecordUpdate, Zone } from '../api/types.js';
+import { ApiRequestError } from '../api/http.js';
+import { useI18n } from '../i18n.js';
+import { RecordDialog } from './RecordDialog.js';
+
+export function RecordsView({
+  client,
+  zone,
+  canWrite,
+  onSessionExpired,
+  onEditZone,
+  onDeleteZone,
+}: {
+  client: ApiClient;
+  zone: Zone;
+  canWrite: boolean;
+  onSessionExpired: () => void;
+  onEditZone: () => void;
+  onDeleteZone: () => void;
+}) {
+  const { t } = useI18n();
+  const { notify } = useToast();
+  const [records, setRecords] = useState<DnsRecord[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editing, setEditing] = useState<DnsRecord | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<DnsRecord | null>(null);
+
+  const handleError = useCallback(
+    (error: unknown, fallback: string) => {
+      if (error instanceof ApiRequestError && error.status === 401) {
+        notify({ title: t('error.session'), tone: 'error' });
+        onSessionExpired();
+        return;
+      }
+      const description =
+        error instanceof ApiRequestError && error.status === 403
+          ? t('common.permissionDenied')
+          : error instanceof Error
+            ? error.message
+            : undefined;
+      notify({ title: fallback, description, tone: 'error' });
+    },
+    [notify, onSessionExpired, t],
+  );
+
+  const load = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setRecords(await client.listRecords(zone.id));
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      setLoadError(t('error.load'));
+    }
+  }, [client, onSessionExpired, t, zone.id]);
+
+  useEffect(() => {
+    setRecords(null);
+    void load();
+  }, [load]);
+
+  function openCreate() {
+    setEditing(null);
+    setFormError(null);
+    setDialogOpen(true);
+  }
+
+  function openEdit(record: DnsRecord) {
+    setEditing(record);
+    setFormError(null);
+    setDialogOpen(true);
+  }
+
+  async function submit(input: RecordInput | RecordUpdate) {
+    setPending(true);
+    setFormError(null);
+    try {
+      if (editing) {
+        await client.updateRecord(editing.id, input as RecordUpdate);
+        notify({ title: t('records.updated'), tone: 'success' });
+      } else {
+        await client.createRecord(zone.id, input as RecordInput);
+        notify({ title: t('records.created'), tone: 'success' });
+      }
+      setDialogOpen(false);
+      await load();
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      setFormError(error instanceof Error ? error.message : t('error.save'));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function remove(record: DnsRecord) {
+    setPending(true);
+    try {
+      await client.deleteRecord(record.id);
+      setDeleteTarget(null);
+      notify({ title: t('records.deleted'), tone: 'success' });
+      await load();
+    } catch (error) {
+      handleError(error, t('error.delete'));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const columns: TableColumn<DnsRecord>[] = [
+    { key: 'name', header: t('common.name'), render: (row) => row.name },
+    {
+      key: 'type',
+      header: t('common.type'),
+      render: (row) => <Badge tone="info">{row.type}</Badge>,
+      width: '6rem',
+    },
+    {
+      key: 'value',
+      header: t('common.value'),
+      render: (row) => <span className="neodns-record-value">{row.value}</span>,
+    },
+    {
+      key: 'ttl',
+      header: t('common.ttl'),
+      render: (row) => (row.ttl == null ? t('common.none') : row.ttl),
+      width: '8rem',
+    },
+    ...(canWrite
+      ? [
+          {
+            key: 'actions',
+            header: t('common.actions'),
+            align: 'end' as const,
+            render: (row: DnsRecord) => (
+              <div className="neodns-actions">
+                <Button size="sm" variant="secondary" onClick={() => openEdit(row)}>
+                  {t('common.edit')}
+                </Button>
+                <Button size="sm" variant="tertiary" onClick={() => setDeleteTarget(row)}>
+                  {t('common.delete')}
+                </Button>
+              </div>
+            ),
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <div className="neodns-main">
+      <PageHeader
+        title={t('records.title', { zone: zone.name })}
+        description={
+          zone.description ||
+          `${zone.organization} · ${t('common.ttl')}: ${zone.default_ttl}`
+        }
+        actions={
+          <div className="neodns-actions">
+            {canWrite ? (
+              <Button onClick={openCreate}>{t('records.new')}</Button>
+            ) : null}
+            <Button variant="secondary" onClick={onEditZone} disabled={!canWrite}>
+              {t('zones.editor.edit')}
+            </Button>
+            <Button variant="tertiary" onClick={onDeleteZone} disabled={!canWrite}>
+              {t('common.delete')}
+            </Button>
+          </div>
+        }
+      />
+
+      {!canWrite ? <Alert tone="info">{t('permissions.readonly')}</Alert> : null}
+
+      {loadError ? (
+        <Alert tone="error" title={loadError}>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t('common.retry')}
+          </Button>
+        </Alert>
+      ) : records === null ? (
+        <LoadingState label={t('common.loading')} />
+      ) : records.length === 0 ? (
+        <EmptyState
+          title={t('records.empty.title')}
+          description={t('records.empty.body')}
+        />
+      ) : (
+        <Table
+          rows={records}
+          columns={columns}
+          getRowId={(row) => row.id}
+          caption={t('records.title', { zone: zone.name })}
+        />
+      )}
+
+      {canWrite ? (
+        <Stack>
+          <RecordDialog
+            open={dialogOpen}
+            record={editing}
+            pending={pending}
+            error={formError}
+            onClose={() => setDialogOpen(false)}
+            onSubmit={(input) => void submit(input)}
+          />
+          <ConfirmDialog
+            open={deleteTarget !== null}
+            title={t('records.delete.title')}
+            closeLabel={t('common.close')}
+            confirmLabel={t('common.delete')}
+            cancelLabel={t('common.cancel')}
+            pendingLabel={t('common.loading')}
+            pending={pending}
+            tone="danger"
+            onClose={() => setDeleteTarget(null)}
+            onConfirm={() => deleteTarget && void remove(deleteTarget)}
+          >
+            <p>{t('records.delete.body')}</p>
+            {deleteTarget ? (
+              <p className="neodns-record-value">
+                {deleteTarget.name} {deleteTarget.type} {deleteTarget.value}
+              </p>
+            ) : null}
+          </ConfirmDialog>
+        </Stack>
+      ) : null}
+    </div>
+  );
+}

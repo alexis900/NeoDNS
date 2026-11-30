@@ -1,0 +1,42 @@
+# NeoDNS LAN deployment. The NeoID issuer is reached by IP because the LAN DNS
+# does not publish a NeoID hostname. The console and API share this origin.
+
+[server]
+bind = "0.0.0.0:8081"
+public_url = "https://10.0.1.10:8444"
+cookie_secure = true
+post_login_redirect = "/"
+body_limit = 262144
+
+[database]
+# Overridden by NEO_DNS_DATABASE_URL_FILE.
+url = "postgres://neodns:unused@db:5432/neodns"
+max_connections = 10
+
+[oidc]
+issuer = "https://10.0.1.10"
+client_id = "neodns"
+redirect_uri = "https://10.0.1.10:8444/v1/auth/callback"
+post_logout_redirect_uri = "https://10.0.1.10:8444/"
+organization = "homelab"
+scopes = [
+  "openid",
+  "profile",
+  "email",
+  "offline_access",
+  "neoid.permissions",
+  "neodns.zone.read",
+  "neodns.zone.write",
+  "neodns.record.read",
+  "neodns.record.write",
+  "neodns.settings.read",
+  "neodns.settings.write",
+  "neodns.admin",
+]
+
+[sessions]
+key_file = "/run/secrets/session_key"
+ttl_hours = 12
+
+[logging]
+filter = "neodns=info,tower_http=info"

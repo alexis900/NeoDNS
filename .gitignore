@@ -1,0 +1,11 @@
+/target
+/neodns.toml
+/.env
+/deploy/secrets/
+/deploy/tls
+/web/dist
+/web/node_modules
+*.key
+*.crt
+*.pem
+.DS_Store

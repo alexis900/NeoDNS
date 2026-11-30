@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "@neoui/react": ["vendor/neoui/packages/react/src/index.ts"],
+      "@neoui/tokens": ["vendor/neoui/packages/tokens/src/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

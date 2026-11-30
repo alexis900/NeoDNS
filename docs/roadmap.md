@@ -1,0 +1,43 @@
+# Roadmap
+
+## 0.1 — Base funcional (actual)
+
+- Login OIDC contra NeoID y sesiones de servidor.
+- CRUD de zonas y registros con permisos `neodns.*`.
+- Aislamiento por organización, auditoría append-only y OpenAPI.
+- Consola NeoUI con ES/EN.
+
+## 0.2 — Motor DNS
+
+- Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
+  reconciliación de zonas.
+- Importación y exportación de zonas en formato BIND.
+- Estado de publicación por zona: `draft`, `published`, `error`.
+- Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
+- Paginación y búsqueda en zonas, registros y auditoría.
+- Revalidación de sesión en cada petición o introspección, para revocación
+  inmediata.
+- Rate limiting de login y API.
+
+## 0.3 — Operación
+
+- Métricas Prometheus y trazas OpenTelemetry.
+- Rotación versionada de la clave de sesión.
+- Step-up para borrados y cambios de zona.
+- Historial de versiones de registros con diff y restauración.
+- Notificaciones de cambios por correo o webhook.
+
+## 1.0 — Estable
+
+- Contrato OpenAPI congelado y versionado.
+- Migraciones con garantía expand/contract documentada.
+- Despliegue probado en Linux con proxy TLS y copias verificadas.
+- Auditoría verificable de extremo a extremo.
+- Documentación de recuperación ante desastres.
+
+## Fuera de alcance
+
+- Ser un resolutor recursivo.
+- Gestionar DNSSEC por debajo del motor DNS elegido.
+- Sustituir a NeoID como proveedor de identidad.
+- Almacenar contraseñas, MFA o sesiones de identidad de usuarios.
