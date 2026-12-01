@@ -305,7 +305,12 @@ impl FilePublisher {
             }
         };
         let active_name = active.as_ref().map(|(name, _)| name.clone());
-        self.prune(active_name.as_deref(), None)?;
+        if active_name.is_some() {
+            self.prune(active_name.as_deref(), None)?;
+        }
+        // With no recoverable active release, keep candidates: one of them may
+        // be the release the engine is still serving. A later publication will
+        // prune them safely.
         let active_version = active
             .as_ref()
             .and_then(|(_, directory)| read_manifest_version(directory).ok());
@@ -450,6 +455,14 @@ impl FilePublisher {
 
     /// Marks the release as verified by the engine.
     pub fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
+        if let Some(existing) = marker_version(&activation.directory, VERIFIED)
+            && existing != activation.version
+        {
+            return Err(PublishError::Engine(format!(
+                "release {} is marked verified for {existing:?}, expected {:?}",
+                activation.release_name, activation.version
+            )));
+        }
         Self::write_marker(&activation.directory, VERIFIED, &activation.version)
     }
 
@@ -468,10 +481,19 @@ impl FilePublisher {
             }
             None => Self::write_marker(&activation.directory, CONFIRMED, &activation.version)?,
         }
-        self.prune(
+        if let Err(error) = self.prune(
             Some(&activation.release_name),
             activation.previous.as_ref().map(|(name, _)| name.as_str()),
-        )
+        ) {
+            // The confirmation marker is already durable. Old releases left
+            // behind are harmless and can be pruned by a later recovery.
+            tracing::warn!(
+                error = %error,
+                release = %activation.release_name,
+                "cannot prune old releases after confirmation"
+            );
+        }
+        Ok(())
     }
 
     /// Confirms the active release after a restart when its version matches.
@@ -1409,10 +1431,27 @@ mod tests {
     }
 
     #[test]
-    fn recovery_removes_abandoned_candidates() {
+    fn recovery_without_current_keeps_the_only_release() {
         let directory = tempfile::tempdir().unwrap();
         let publisher = publisher(directory.path());
         let pending = publisher.stage(&snapshot()).unwrap();
+        let release = pending.directory().to_path_buf();
+        drop(pending);
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.active_version.is_none());
+        assert!(release.exists());
+    }
+
+    #[test]
+    fn recovery_removes_abandoned_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&activation).unwrap();
+        let pending = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
         let abandoned = pending.directory().to_path_buf();
         drop(pending);
         assert!(abandoned.is_dir());
@@ -1493,6 +1532,28 @@ mod tests {
                 .map(|(name, _)| name.clone()),
             Some(first_activation.release_name.clone())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prune_failure_does_not_undo_a_durable_confirmation() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        let releases = directory.path().join(RELEASES);
+        fs::set_permissions(&releases, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = publisher.confirm(&second_activation);
+        fs::set_permissions(&releases, fs::Permissions::from_mode(0o755)).unwrap();
+        result.expect("confirmation marker is durable");
+        assert!(second_activation.directory().join(CONFIRMED).is_file());
     }
 
     #[cfg(unix)]

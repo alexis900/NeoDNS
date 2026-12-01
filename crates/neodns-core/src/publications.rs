@@ -360,7 +360,7 @@ impl PublicationService {
                 applied_version = Some((updated_at, serving_version));
                 applied_at = Some(row_applied_at);
             }
-            if state == PublicationState::Failed.as_str() {
+            if state == PublicationState::Failed.as_str() && version == snapshot_version {
                 failed_zones += 1;
                 if let Some(error) = row.try_get::<Option<String>, _>("error")?
                     && last_error
