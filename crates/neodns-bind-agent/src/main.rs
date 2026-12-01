@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
-use neodns_dns::{Activation, FilePublisher, PendingRelease};
+use neodns_dns::{Activation, FilePublisher, PendingRelease, Recovery};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -218,8 +218,11 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(15))
         .build()?;
     let base = validate_base_url(&agent.url, agent.allow_insecure_http)?;
-    if let Err(error) = recover_at_startup(&publisher, &agent) {
+    if let Err(error) = recover_at_startup(&publisher, &agent).await {
         warn!(error = %error, "cannot recover the previous publication at startup");
+    }
+    if let Err(error) = flush_pending_reports(&client, &base, &token, &agent).await {
+        warn!(error = %error, "cannot flush pending publication reports");
     }
     let mut etag: Option<String> = None;
     let mut sync_failed;
@@ -255,7 +258,7 @@ async fn main() -> Result<()> {
 ///
 /// This runs even when NeoDNS is unreachable, so a restart after a crash leaves
 /// BIND pointing to the last confirmed release instead of a dangling symlink.
-fn recover_at_startup(publisher: &FilePublisher, agent: &AgentConfig) -> Result<()> {
+async fn recover_at_startup(publisher: &FilePublisher, agent: &AgentConfig) -> Result<()> {
     let _lock = publisher.lock()?;
     let recovery = publisher.recover()?;
     ensure_current_conf(Path::new(&agent.zones_dir))?;
@@ -264,8 +267,18 @@ fn recover_at_startup(publisher: &FilePublisher, agent: &AgentConfig) -> Result<
             active_version = ?recovery.active_version,
             "repaired the active release pointer at startup"
         );
+        if recovery.active_version.is_some()
+            && let Err(error) = reconfig(agent).await
+        {
+            warn!(error = %error, "cannot reconcile BIND after repairing current");
+        }
     } else if let Some(version) = &recovery.active_version {
-        info!(version = %version, "active release detected at startup");
+        info!(
+            version = %version,
+            verified = recovery.active_verified,
+            confirmed = recovery.active_confirmed,
+            "active release detected at startup"
+        );
     }
     Ok(())
 }
@@ -323,6 +336,7 @@ async fn sync(
     Ok(SyncOutcome::Updated(next_etag))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn publish(
     client: &reqwest::Client,
     base: &str,
@@ -345,6 +359,10 @@ async fn publish(
         );
     } else if let Some(version) = &recovery.active_version {
         info!(version = %version, "active release detected");
+    }
+
+    if apply_already_active(client, base, token, agent, publisher, &recovery, snapshot).await? {
+        return Ok(());
     }
 
     let pending = match publisher.stage(snapshot) {
@@ -400,6 +418,15 @@ async fn publish(
     // zone whose file changed. Reload each zone explicitly before verifying.
     let mut failures = reload_zones(agent, snapshot).await;
     failures.extend(verify_zones(agent, snapshot, &failures).await);
+    if failures.is_empty()
+        && let Some(previous) = activation.previous_directory()
+        && let Err(detail) = verify_removed_zones(agent, previous, snapshot).await
+    {
+        let rollback = restore_previous(agent, publisher, &activation).await;
+        let message = combine_failure(&detail, &rollback);
+        let _ = report_all_failed(client, base, token, agent, snapshot, &message).await;
+        anyhow::bail!("BIND still serves removed zones: {message}");
+    }
     if !failures.is_empty() {
         let detail = failures
             .values()
@@ -412,10 +439,17 @@ async fn publish(
         anyhow::bail!("BIND did not load every zone: {message}");
     }
 
+    if let Err(error) = publisher.mark_verified(&activation) {
+        let rollback = restore_previous(agent, publisher, &activation).await;
+        let message = combine_failure(&format!("cannot persist verification: {error}"), &rollback);
+        let _ = report_all_failed(client, base, token, agent, snapshot, &message).await;
+        anyhow::bail!("cannot persist verification: {message}");
+    }
     if let Err(error) = publisher.confirm(&activation) {
-        // BIND already accepted the release. A missing marker only affects
-        // recovery when the `current` symlink is also lost.
-        warn!(error = %error, "cannot confirm the release; keeping the active configuration");
+        let rollback = restore_previous(agent, publisher, &activation).await;
+        let message = combine_failure(&format!("cannot persist confirmation: {error}"), &rollback);
+        let _ = report_all_failed(client, base, token, agent, snapshot, &message).await;
+        anyhow::bail!("cannot persist confirmation: {message}");
     }
     let states = snapshot
         .zones
@@ -433,6 +467,57 @@ async fn publish(
         "snapshot applied and verified"
     );
     Ok(())
+}
+
+/// Finishes a publication that is already active and verified without
+/// reloading BIND. Returns `true` when the snapshot was handled here.
+async fn apply_already_active(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+    publisher: &FilePublisher,
+    recovery: &Recovery,
+    snapshot: &Snapshot,
+) -> Result<bool> {
+    if recovery.active_version.as_deref() != Some(snapshot.version.as_str())
+        || !recovery.active_verified
+    {
+        return Ok(false);
+    }
+    let verification = verify_zones(agent, snapshot, &std::collections::HashMap::new()).await;
+    if !verification.is_empty() {
+        // The release was already verified once. Do not turn a temporary rndc
+        // or BIND outage into a failed report for a snapshot that is active on
+        // disk; retry on the next cycle instead.
+        let detail = verification
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("active release does not currently match BIND: {detail}");
+    }
+    if !recovery.active_confirmed
+        && let Err(error) = publisher.confirm_active(&snapshot.version)
+    {
+        let detail = format!("cannot confirm the active release: {error}");
+        let _ = report_all_failed(client, base, token, agent, snapshot, &detail).await;
+        anyhow::bail!("{detail}");
+    }
+    let states = snapshot
+        .zones
+        .iter()
+        .map(|_| ("applied".to_owned(), None))
+        .collect::<Vec<_>>();
+    if let Err(error) = report_zones(client, base, token, agent, snapshot, states).await {
+        anyhow::bail!("cannot report publication: {error}");
+    }
+    info!(
+        version = %snapshot.version,
+        zones = snapshot.zones.len(),
+        "snapshot already applied and verified"
+    );
+    Ok(true)
 }
 
 fn combine_failure(detail: &str, rollback: &std::result::Result<String, String>) -> String {
@@ -469,17 +554,29 @@ async fn restore_previous(
     }
     reconfig(agent).await?;
     match rndc(agent, &["reload"]).await {
-        Ok(output) if output.status.success() => {
-            Ok("previous release restored and reloaded".to_owned())
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            return Err(format!(
+                "previous release restored but rndc reload failed: {}",
+                command_detail(&output)
+            ));
         }
-        Ok(output) => Err(format!(
-            "previous release restored but rndc reload failed: {}",
-            command_detail(&output)
-        )),
-        Err(error) => Err(format!(
-            "previous release restored but rndc reload could not run: {error}"
-        )),
+        Err(error) => {
+            return Err(format!(
+                "previous release restored but rndc reload could not run: {error}"
+            ));
+        }
     }
+    let Some(previous) = activation.previous_directory() else {
+        return Ok("previous release restored and reloaded".to_owned());
+    };
+    verify_release(
+        agent,
+        previous,
+        Duration::from_secs(agent.status_timeout_seconds),
+    )
+    .await?;
+    Ok("previous release restored, reloaded and verified".to_owned())
 }
 
 async fn validate_candidate(
@@ -606,6 +703,68 @@ async fn verify_zones(
     failures
 }
 
+async fn verify_removed_zones(
+    agent: &AgentConfig,
+    previous: &Path,
+    snapshot: &Snapshot,
+) -> std::result::Result<(), String> {
+    let raw = std::fs::read_to_string(previous.join("manifest.json"))
+        .map_err(|error| format!("cannot read previous manifest: {error}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("invalid previous manifest: {error}"))?;
+    let previous_zones = manifest
+        .get("zones")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "previous manifest has no zone list".to_owned())?;
+    let current: std::collections::HashSet<&str> = snapshot
+        .zones
+        .iter()
+        .map(|zone| zone.name.as_str())
+        .collect();
+    for name in previous_zones {
+        let Some(name) = name.as_str() else {
+            continue;
+        };
+        if current.contains(name) {
+            continue;
+        }
+        if let Ok(output) = rndc(agent, &["zonestatus", name]).await
+            && output.status.success()
+        {
+            return Err(format!(
+                "zone {name:?} is still loaded after reconfiguration"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_release(
+    agent: &AgentConfig,
+    directory: &Path,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let raw = std::fs::read_to_string(directory.join("manifest.json"))
+        .map_err(|error| format!("cannot read rollback manifest: {error}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("invalid rollback manifest: {error}"))?;
+    let Some(serials) = manifest
+        .get("zone_serials")
+        .and_then(serde_json::Value::as_object)
+    else {
+        // Releases written before this field existed cannot be verified by
+        // serial. The reload itself already succeeded.
+        return Ok(());
+    };
+    for (name, serial) in serials {
+        let Some(serial) = serial.as_u64().and_then(|value| u32::try_from(value).ok()) else {
+            return Err(format!("invalid rollback serial for zone {name:?}"));
+        };
+        verify_zone(agent, name, serial, timeout).await?;
+    }
+    Ok(())
+}
+
 async fn verify_zone(
     agent: &AgentConfig,
     zone: &str,
@@ -724,14 +883,14 @@ struct HeartbeatResponse {
     refresh_requested: bool,
 }
 
-#[derive(Serialize)]
-struct PublicationBody<'a> {
-    engine: &'a str,
-    version: &'a str,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PublicationBody {
+    engine: String,
+    version: String,
     zones: Vec<PublicationZoneBody>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PublicationZoneBody {
     zone_id: Uuid,
     state: String,
@@ -740,9 +899,60 @@ struct PublicationZoneBody {
 
 const REPORT_ATTEMPTS: u32 = 3;
 
-/// Sends one publication report. It is retried with a bounded backoff so a
-/// transient network failure does not lose the state. The caller must only
-/// commit the snapshot ETag when this returns `Ok`.
+fn report_directory(agent: &AgentConfig) -> std::path::PathBuf {
+    Path::new(&agent.zones_dir).join(".reports")
+}
+
+fn report_path(agent: &AgentConfig, version: &str) -> std::path::PathBuf {
+    let safe: String = version
+        .chars()
+        .take(96)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    report_directory(agent).join(format!("report-{safe}.json"))
+}
+
+fn persist_report(
+    agent: &AgentConfig,
+    body: &PublicationBody,
+) -> std::result::Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = report_directory(agent);
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create report directory: {error}"))?;
+    let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    let path = report_path(agent, &body.version);
+    let temporary = directory.join(format!(".report-{}.tmp", Uuid::now_v7().simple()));
+    let bytes = serde_json::to_vec(body)
+        .map_err(|error| format!("cannot encode publication report: {error}"))?;
+    write_synced_file(&temporary, &bytes)
+        .map_err(|error| format!("cannot persist publication report: {error}"))?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|error| format!("cannot publish report file: {error}"))?;
+    sync_directory(&directory).map_err(|error| format!("cannot sync report directory: {error}"))?;
+    Ok(path)
+}
+
+fn remove_report(path: &Path) -> std::result::Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot remove report {}: {error}", path.display())),
+    }
+    if let Some(directory) = path.parent() {
+        sync_directory(directory)
+            .map_err(|error| format!("cannot sync report directory: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Persists the report before sending it and removes it only after a 2xx.
 async fn report_zones(
     client: &reqwest::Client,
     base: &str,
@@ -751,6 +961,13 @@ async fn report_zones(
     snapshot: &Snapshot,
     states: Vec<(String, Option<String>)>,
 ) -> std::result::Result<(), String> {
+    if states.len() != snapshot.zones.len() {
+        return Err(format!(
+            "publication report has {} states for {} zones",
+            states.len(),
+            snapshot.zones.len()
+        ));
+    }
     let zones = snapshot
         .zones
         .iter()
@@ -762,20 +979,42 @@ async fn report_zones(
         })
         .collect();
     let body = PublicationBody {
-        engine: &agent.engine,
-        version: &snapshot.version,
+        engine: agent.engine.clone(),
+        version: snapshot.version.clone(),
         zones,
     };
+    let path = persist_report(agent, &body)?;
+    send_report(client, base, token, &body, &path).await
+}
+
+async fn send_report(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    body: &PublicationBody,
+    path: &Path,
+) -> std::result::Result<(), String> {
     let mut last = String::from("publication report was not attempted");
     for attempt in 0..REPORT_ATTEMPTS {
         match client
             .post(format!("{base}/v1/dns/publications"))
             .bearer_auth(token)
-            .json(&body)
+            .json(body)
             .send()
             .await
         {
-            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if response.status().is_success() => {
+                remove_report(path)?;
+                return Ok(());
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::CONFLICT => {
+                // The server has a newer snapshot. This report can never be
+                // applied and must not be retried forever.
+                remove_report(path)?;
+                return Err(
+                    "publication report is stale: the server has a newer snapshot".to_owned(),
+                );
+            }
             Ok(response) => last = format!("publication endpoint returned {}", response.status()),
             Err(error) => last = format!("cannot send publication report: {error}"),
         }
@@ -790,6 +1029,43 @@ async fn report_zones(
         }
     }
     Err(last)
+}
+
+/// Re-sends reports persisted by a previous run.
+async fn flush_pending_reports(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+) -> std::result::Result<(), String> {
+    let directory = report_directory(agent);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read report directory: {error}")),
+    };
+    let mut first_error = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read report entry: {error}"))?;
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let raw = std::fs::read(&path)
+            .map_err(|error| format!("cannot read report {}: {error}", path.display()))?;
+        let body: PublicationBody = match serde_json::from_slice(&raw) {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(path = %path.display(), error = %error, "ignoring corrupt pending report");
+                continue;
+            }
+        };
+        if let Err(error) = send_report(client, base, token, &body, &path).await {
+            warn!(version = %body.version, error = %error, "pending report still failing");
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn report_zone_failures(
@@ -1346,11 +1622,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rollback_serial_verification_detects_a_wrong_serial() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("manifest.json"),
+            r#"{"version":"v1","zones":["test.home.arpa"],"zone_serials":{"test.home.arpa":42}}"#,
+        )
+        .unwrap();
+        let mut agent = agent_config();
+        agent.rndc_binary = script(directory.path(), "echo 'serial: 42'; exit 0");
+        verify_release(&agent, directory.path(), Duration::from_millis(200))
+            .await
+            .expect("matching serial");
+        agent.rndc_binary = script(directory.path(), "echo 'serial: 41'; exit 0");
+        assert!(
+            verify_release(&agent, directory.path(), Duration::from_millis(200))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_zones_must_not_remain_loaded() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("manifest.json"),
+            r#"{"version":"v1","zones":["old.home.arpa"]}"#,
+        )
+        .unwrap();
+        let snapshot = single_zone_snapshot();
+        let mut agent = agent_config();
+        agent.rndc_binary = script(directory.path(), "exit 0");
+        assert!(
+            verify_removed_zones(&agent, directory.path(), &snapshot)
+                .await
+                .is_err()
+        );
+        agent.rndc_binary = script(directory.path(), "exit 1");
+        verify_removed_zones(&agent, directory.path(), &snapshot)
+            .await
+            .expect("removed zone is absent");
+    }
+
+    #[tokio::test]
     async fn publication_report_retries_until_accepted() {
         let (base, calls) = report_server(vec![503, 503, 204]).await;
         let client = reqwest::Client::new();
         let snapshot = single_zone_snapshot();
-        let agent = agent_config();
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
         report_zones(
             &client,
             &base,
@@ -1369,7 +1690,9 @@ mod tests {
         let (base, calls) = report_server(vec![500, 500, 500]).await;
         let client = reqwest::Client::new();
         let snapshot = single_zone_snapshot();
-        let agent = agent_config();
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
         let error = report_zones(
             &client,
             &base,
@@ -1382,6 +1705,54 @@ mod tests {
         .expect_err("report must fail");
         assert!(error.contains("500"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn pending_report_survives_and_is_flushed_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        let snapshot = single_zone_snapshot();
+        let client = reqwest::Client::new();
+
+        let (base, _) = report_server(vec![500, 500, 500]).await;
+        report_zones(
+            &client,
+            &base,
+            "token",
+            &agent,
+            &snapshot,
+            vec![("applied".to_owned(), None)],
+        )
+        .await
+        .expect_err("server rejects the report");
+        let pending = report_path(&agent, &snapshot.version);
+        assert!(pending.is_file());
+
+        let (base, _) = report_server(vec![204]).await;
+        flush_pending_reports(&client, &base, "token", &agent)
+            .await
+            .expect("pending report flushed");
+        assert!(!pending.exists());
+    }
+
+    #[tokio::test]
+    async fn report_rejects_a_state_length_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        let snapshot = single_zone_snapshot();
+        let error = report_zones(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:1",
+            "token",
+            &agent,
+            &snapshot,
+            Vec::new(),
+        )
+        .await
+        .expect_err("mismatched states must fail");
+        assert!(error.contains("states for"));
     }
 
     #[tokio::test]

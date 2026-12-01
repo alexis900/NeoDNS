@@ -191,13 +191,20 @@ pub async fn report(
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
+    let snapshot = state
+        .snapshots
+        .load_for_engine(&state.config.dns_engine)
+        .await?;
     state
         .publications
-        .record(&PublicationReport {
-            engine: body.engine,
-            version: body.version,
-            zones,
-        })
+        .record(
+            &PublicationReport {
+                engine: body.engine,
+                version: body.version,
+                zones,
+            },
+            &snapshot.version,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

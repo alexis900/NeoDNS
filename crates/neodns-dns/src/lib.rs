@@ -29,6 +29,8 @@ use uuid::Uuid;
 const RELEASES: &str = "releases";
 /// Symlink that selects the active release. It is the only activation pointer.
 const CURRENT: &str = "current";
+/// Marker written after the agent verified that BIND loaded the release.
+const VERIFIED: &str = "verified";
 /// Marker written only after the engine accepted a release.
 const CONFIRMED: &str = "confirmed";
 /// Number of confirmed releases kept in addition to the active one.
@@ -196,6 +198,14 @@ impl Activation {
             .as_ref()
             .is_some_and(|(_, directory)| directory.is_dir())
     }
+
+    /// Directory of the last confirmed release, when one exists.
+    #[must_use]
+    pub fn previous_directory(&self) -> Option<&Path> {
+        self.previous
+            .as_ref()
+            .map(|(_, directory)| directory.as_path())
+    }
 }
 
 /// Result of startup recovery.
@@ -203,6 +213,12 @@ impl Activation {
 pub struct Recovery {
     /// Version of the release selected by `current`, when it can be read.
     pub active_version: Option<String>,
+    /// Release name selected by `current`.
+    pub active_release: Option<String>,
+    /// Whether the active release has a valid `verified` marker.
+    pub active_verified: bool,
+    /// Whether the active release has a valid `confirmed` marker.
+    pub active_confirmed: bool,
     /// Whether `current` had to be repaired.
     pub restored: bool,
 }
@@ -273,22 +289,10 @@ impl FilePublisher {
         let current = self.current_release();
         let mut restored = false;
         let active = match current {
-            Ok(Some(release)) if release.1.is_dir() && release.1.join(CONFIRMED).is_file() => {
-                Some(release)
-            }
-            Ok(Some(release)) if release.1.is_dir() => {
-                // A release that was activated but never confirmed may be the
-                // result of a crash during rndc/verification. Prefer the last
-                // confirmed release; only keep the candidate when this is the
-                // first publication and there is nothing safer to use.
-                if let Some(newest) = self.newest_confirmed()? {
-                    self.set_current(&newest.0)?;
-                    restored = true;
-                    Some(newest)
-                } else {
-                    Some(release)
-                }
-            }
+            // Never downgrade an existing release just because it has no
+            // confirmation marker: BIND may already be serving it. The agent
+            // reconciles the engine explicitly on the next cycle.
+            Ok(Some(release)) if release.1.is_dir() => Some(release),
             Ok(_) | Err(_) => {
                 self.clear_current()?;
                 restored = true;
@@ -305,8 +309,17 @@ impl FilePublisher {
         let active_version = active
             .as_ref()
             .and_then(|(_, directory)| read_manifest_version(directory).ok());
+        let active_verified = active
+            .as_ref()
+            .is_some_and(|(_, directory)| marker_matches(directory, VERIFIED));
+        let active_confirmed = active
+            .as_ref()
+            .is_some_and(|(_, directory)| marker_matches(directory, CONFIRMED));
         Ok(Recovery {
             active_version,
+            active_release: active_name,
+            active_verified,
+            active_confirmed,
             restored,
         })
     }
@@ -327,6 +340,7 @@ impl FilePublisher {
         let directory = self.root.join(RELEASES).join(&release_name);
         fs::create_dir(&directory)?;
         set_directory_mode(&directory)?;
+        sync_directory(&self.root.join(RELEASES))?;
         let result = self.stage_inner(snapshot, &directory);
         match result {
             Ok((zones, records)) => Ok(PendingRelease {
@@ -356,11 +370,17 @@ impl FilePublisher {
         }
         sync_directory(&zones_dir)?;
 
+        let zone_serials: BTreeMap<&str, u32> = snapshot
+            .zones
+            .iter()
+            .map(|zone| (zone.name.as_str(), zone.soa_serial))
+            .collect();
         let manifest = serde_json::json!({
             "version": snapshot.version,
             "generated_at": snapshot.generated_at,
             "engine": self.engine(),
             "zones": snapshot.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
+            "zone_serials": zone_serials,
             "records": record_count,
         });
         write_new_file(
@@ -376,6 +396,14 @@ impl FilePublisher {
         if pending.directory.parent() != Some(self.root.join(RELEASES).as_path()) {
             return Err(PublishError::Engine(
                 "refusing to discard a directory outside the release store".to_owned(),
+            ));
+        }
+        if self
+            .current_release()?
+            .is_some_and(|(_, directory)| directory == pending.directory)
+        {
+            return Err(PublishError::Engine(
+                "refusing to discard the release referenced by current".to_owned(),
             ));
         }
         match fs::remove_dir_all(&pending.directory) {
@@ -397,11 +425,20 @@ impl FilePublisher {
                 "release directory is not a staged publication".to_owned(),
             ));
         }
-        // Only a confirmed release is a valid rollback target. An activated but
-        // unconfirmed candidate may never have been accepted by the engine.
-        let previous = self
-            .current_release()?
-            .filter(|(_, directory)| directory.is_dir() && directory.join(CONFIRMED).is_file());
+        // Only a confirmed release is a valid rollback target. If the current
+        // pointer is an unconfirmed candidate, fall back to the newest confirmed
+        // release instead of losing the rollback path.
+        let current = self.current_release()?;
+        let previous = match current {
+            Some((name, directory))
+                if directory.is_dir() && marker_matches(&directory, CONFIRMED) =>
+            {
+                Some((name, directory))
+            }
+            current => self
+                .newest_confirmed()?
+                .filter(|(name, _)| current.as_ref().is_none_or(|(current, _)| current != name)),
+        };
         self.set_current(&pending.release_name)?;
         Ok(Activation {
             release_name: pending.release_name.clone(),
@@ -411,15 +448,82 @@ impl FilePublisher {
         })
     }
 
+    /// Marks the release as verified by the engine.
+    pub fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
+        Self::write_marker(&activation.directory, VERIFIED, &activation.version)
+    }
+
     /// Marks the release as accepted and prunes old releases.
+    ///
+    /// Confirming is idempotent: an existing marker with the same version is
+    /// valid. A marker with a different version is corruption and fails closed.
     pub fn confirm(&self, activation: &Activation) -> PublishResult<()> {
-        let marker = activation.directory.join(CONFIRMED);
-        write_new_file(&marker, activation.version.as_bytes())?;
-        sync_directory(&activation.directory)?;
+        match marker_version(&activation.directory, CONFIRMED) {
+            Some(version) if version == activation.version => {}
+            Some(version) => {
+                return Err(PublishError::Engine(format!(
+                    "release {} is marked confirmed for version {version:?}, expected {:?}",
+                    activation.release_name, activation.version
+                )));
+            }
+            None => Self::write_marker(&activation.directory, CONFIRMED, &activation.version)?,
+        }
         self.prune(
             Some(&activation.release_name),
             activation.previous.as_ref().map(|(name, _)| name.as_str()),
         )
+    }
+
+    /// Confirms the active release after a restart when its version matches.
+    ///
+    /// This lets the agent finish a publication that was verified but not
+    /// confirmed, without reloading BIND again.
+    pub fn confirm_active(&self, expected_version: &str) -> PublishResult<()> {
+        let Some((name, directory)) = self.current_release()? else {
+            return Err(PublishError::Engine(
+                "there is no active release".to_owned(),
+            ));
+        };
+        if !directory.is_dir() {
+            return Err(PublishError::Engine("active release is missing".to_owned()));
+        }
+        let version = read_manifest_version(&directory)?;
+        if version != expected_version {
+            return Err(PublishError::Engine(format!(
+                "active release version is {version:?}, expected {expected_version:?}"
+            )));
+        }
+        if !marker_matches(&directory, VERIFIED) {
+            return Err(PublishError::Engine(
+                "active release has not been verified".to_owned(),
+            ));
+        }
+        let previous = self
+            .newest_confirmed()?
+            .filter(|(previous, _)| previous != &name);
+        let activation = Activation {
+            release_name: name,
+            directory,
+            previous,
+            version,
+        };
+        self.confirm(&activation)
+    }
+
+    fn write_marker(directory: &Path, name: &str, version: &str) -> PublishResult<()> {
+        if marker_version(directory, name).as_deref() == Some(version) {
+            return Ok(());
+        }
+        let temporary = directory.join(format!(".{name}-{}", Uuid::now_v7().simple()));
+        write_new_file(&temporary, version.as_bytes())?;
+        match fs::rename(&temporary, directory.join(name)) {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(PublishError::Io(error));
+            }
+        }
+        sync_directory(directory)
     }
 
     /// Restores the release that was active before [`Self::activate`].
@@ -486,10 +590,13 @@ impl FilePublisher {
                 fs::remove_file(&link)?;
                 Ok(())
             }
-            Ok(_) => Err(PublishError::Engine(format!(
-                "{} exists and is not a symlink; refusing to remove it",
-                link.display()
-            ))),
+            Ok(_) => {
+                let backup = self
+                    .root
+                    .join(format!("current.invalid-{}", Uuid::now_v7().simple()));
+                fs::rename(&link, &backup)?;
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(PublishError::Io(error)),
         }
@@ -511,7 +618,7 @@ impl FilePublisher {
             let entry = entry?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_dir() || !path.join(CONFIRMED).is_file() {
+            if !metadata.is_dir() || !marker_matches(&path, CONFIRMED) {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -552,6 +659,7 @@ impl FilePublisher {
                 fs::remove_file(&path)?;
             }
         }
+        sync_directory(&self.root.join(RELEASES))?;
         Ok(())
     }
 
@@ -601,7 +709,10 @@ impl DnsPublisher for FilePublisher {
                 return Err(error);
             }
         };
-        self.confirm(&activation)?;
+        if let Err(error) = self.confirm(&activation) {
+            let _ = self.rollback(&activation);
+            return Err(error);
+        }
         Ok(ApplyReport {
             version: snapshot.version.clone(),
             zones: pending.zones,
@@ -667,10 +778,15 @@ fn validate_snapshot(snapshot: &Snapshot) -> PublishResult<()> {
         if zone.name.is_empty()
             || zone.name == "."
             || zone.name == ".."
-            || zone
-                .name
-                .chars()
-                .any(|character| matches!(character, '/' | '\\' | '\0'))
+            || !zone.name.is_ascii()
+            || zone.name.chars().any(|character| {
+                character.is_control()
+                    || character.is_whitespace()
+                    || matches!(
+                        character,
+                        '/' | '\\' | '\0' | '"' | ';' | '{' | '}' | '$' | '(' | ')'
+                    )
+            })
         {
             return Err(PublishError::Engine(format!(
                 "unsafe zone name {:?}",
@@ -679,9 +795,12 @@ fn validate_snapshot(snapshot: &Snapshot) -> PublishResult<()> {
         }
     }
 
-    let mut owners: BTreeMap<&str, &SnapshotZone> = BTreeMap::new();
+    let mut owners: BTreeMap<String, &SnapshotZone> = BTreeMap::new();
     for zone in &snapshot.zones {
-        if owners.insert(&zone.name, zone).is_some() {
+        if owners
+            .insert(zone.name.to_ascii_lowercase(), zone)
+            .is_some()
+        {
             // Do not include organization ids or slugs here: callers may
             // forward the message to a tenant-facing error channel.
             return Err(PublishError::Engine(format!(
@@ -764,6 +883,18 @@ fn release_from_target(target: &Path) -> Option<String> {
     Some(name.to_owned())
 }
 
+fn marker_version(directory: &Path, name: &str) -> Option<String> {
+    let value = fs::read_to_string(directory.join(name)).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn marker_matches(directory: &Path, name: &str) -> bool {
+    marker_version(directory, name).is_some_and(|version| {
+        read_manifest_version(directory).is_ok_and(|manifest| manifest == version)
+    })
+}
+
 fn read_manifest_version(directory: &Path) -> PublishResult<String> {
     let raw = fs::read(directory.join("manifest.json"))?;
     let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
@@ -812,12 +943,12 @@ fn open_lock_file(path: &Path) -> PublishResult<File> {
 fn write_new_file(path: &Path, bytes: &[u8]) -> PublishResult<()> {
     let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(fs::Permissions::from_mode(0o644))?;
     }
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1182,10 +1313,35 @@ mod tests {
     async fn unsafe_zone_names_cannot_escape_the_release() {
         let directory = tempfile::tempdir().unwrap();
         let publisher = publisher(directory.path());
+        for name in [
+            "../../etc/passwd",
+            "evil\" { }; zone \"x",
+            "evil; zone",
+            "evil name",
+            "münchen.arpa",
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.zones[0].name = name.to_owned();
+            let error = publisher.apply(&snapshot).await.unwrap_err();
+            assert!(
+                error.to_string().contains("unsafe zone name"),
+                "{name:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_zone_names_are_case_insensitive() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
         let mut snapshot = snapshot();
-        snapshot.zones[0].name = "../../etc/passwd".to_owned();
+        let mut other = snapshot.zones[0].clone();
+        other.id = Uuid::now_v7();
+        other.organization_id = Uuid::now_v7();
+        other.name = snapshot.zones[0].name.to_ascii_uppercase();
+        snapshot.zones.push(other);
         let error = publisher.apply(&snapshot).await.unwrap_err();
-        assert!(error.to_string().contains("unsafe zone name"));
+        assert!(error.to_string().contains("duplicate zone name"));
     }
 
     #[test]
@@ -1213,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_prefers_the_last_confirmed_release_over_an_unconfirmed_current() {
+    fn recovery_keeps_an_unconfirmed_active_release_instead_of_reverting_it() {
         let directory = tempfile::tempdir().unwrap();
         let publisher = publisher(directory.path());
         let first = publisher.stage(&snapshot()).unwrap();
@@ -1225,15 +1381,16 @@ mod tests {
             .unwrap();
         let second_directory = second.directory().to_path_buf();
         publisher.activate(&second).unwrap();
-        assert_eq!(
-            publisher.recover().unwrap().active_version.as_deref(),
-            Some("0123456789abcdef")
-        );
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(recovery.active_version.as_deref(), Some("bbbbbbbbbbbbbbbb"));
+        assert!(!recovery.restored);
+        assert!(!recovery.active_confirmed);
+        assert!(!recovery.active_verified);
         assert_eq!(
             publisher.active_version().unwrap().as_deref(),
-            Some("0123456789abcdef")
+            Some("bbbbbbbbbbbbbbbb")
         );
-        assert!(!second_directory.exists());
+        assert!(second_directory.exists());
     }
 
     #[test]
@@ -1283,6 +1440,75 @@ mod tests {
             Some("0123456789abcdef")
         );
         publisher.discard(&second).unwrap();
+    }
+
+    #[test]
+    fn confirmation_is_idempotent_and_validates_the_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        publisher.confirm(&activation).unwrap();
+        publisher
+            .confirm(&activation)
+            .expect("second confirm is a no-op");
+
+        fs::write(activation.directory().join(CONFIRMED), "different").unwrap();
+        assert!(publisher.confirm(&activation).is_err());
+        assert!(!publisher.recover().unwrap().active_confirmed);
+    }
+
+    #[test]
+    fn discard_refuses_to_remove_the_release_current_points_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let directory_to_keep = pending.directory().to_path_buf();
+        publisher.activate(&pending).unwrap();
+        assert!(publisher.discard(&pending).is_err());
+        assert!(directory_to_keep.exists());
+    }
+
+    #[test]
+    fn activating_after_an_unconfirmed_current_rolls_back_to_the_last_confirmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        publisher.activate(&second).unwrap();
+
+        let third = publisher
+            .stage(&snapshot_with_version("cccccccccccccccc"))
+            .unwrap();
+        let third_activation = publisher.activate(&third).unwrap();
+        assert_eq!(
+            third_activation
+                .previous
+                .as_ref()
+                .map(|(name, _)| name.clone()),
+            Some(first_activation.release_name.clone())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_confirmation_write_failure_does_not_confirm_the_release() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        let release = activation.directory().to_path_buf();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = publisher.confirm(&activation);
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert!(!publisher.recover().unwrap().active_confirmed);
     }
 
     #[test]

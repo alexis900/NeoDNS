@@ -135,13 +135,20 @@ impl PublicationService {
         Self { pool }
     }
 
-    /// Records a report. Every zone must belong to an existing zone row.
-    pub async fn record(&self, report: &PublicationReport) -> Result<()> {
+    /// Records a report for the current snapshot. Every zone must belong to an
+    /// existing zone row; zones deleted between snapshot and report are skipped.
+    pub async fn record(&self, report: &PublicationReport, expected_version: &str) -> Result<()> {
         if report.engine.is_empty() || report.engine.len() > 32 {
             return Err(DomainError::validation("invalid engine key"));
         }
         if report.version.is_empty() || report.version.len() > 128 {
             return Err(DomainError::validation("invalid snapshot version"));
+        }
+        if report.version != expected_version {
+            return Err(DomainError::Conflict(format!(
+                "stale publication version {:?}; current snapshot is {:?}",
+                report.version, expected_version
+            )));
         }
         let mut tx = self.pool.begin().await?;
         for zone in &report.zones {
@@ -150,19 +157,26 @@ impl PublicationService {
             }
             let affected = sqlx::query(
                 "INSERT INTO dns_publications (
-                    id, engine, zone_id, organization_id, version, state, applied_at,
-                    error, created_at, updated_at
+                    id, engine, zone_id, organization_id, version, serving_version,
+                    state, applied_at, error, created_at, updated_at
                  )
-                 SELECT $1, $2, z.id, z.organization_id, $4, $5,
+                 SELECT $1, $2, z.id, z.organization_id, $4, $7, $5,
                         CASE WHEN $5 = 'applied' THEN now() ELSE NULL END,
                         $6, now(), now()
                    FROM zones z
                   WHERE z.id = $3
                  ON CONFLICT (engine, zone_id) DO UPDATE
                     SET version = EXCLUDED.version,
+                        serving_version = CASE
+                            WHEN EXCLUDED.state = 'applied' THEN EXCLUDED.version
+                            ELSE dns_publications.serving_version
+                        END,
                         state = EXCLUDED.state,
                         applied_at = CASE
-                            WHEN EXCLUDED.state = 'applied' THEN now()
+                            WHEN EXCLUDED.state = 'applied'
+                             AND (dns_publications.serving_version IS DISTINCT FROM EXCLUDED.version
+                                  OR dns_publications.state <> 'applied')
+                            THEN now()
                             ELSE dns_publications.applied_at
                         END,
                         error = EXCLUDED.error,
@@ -174,10 +188,13 @@ impl PublicationService {
             .bind(&report.version)
             .bind(zone.state.as_str())
             .bind(&zone.error)
+            .bind((zone.state == PublicationState::Applied).then_some(report.version.as_str()))
             .execute(&mut *tx)
             .await?;
             if affected.rows_affected() == 0 {
-                return Err(DomainError::NotFound);
+                // The zone was deleted after the snapshot was generated. Do not
+                // discard the other zone results.
+                continue;
             }
             sqlx::query(
                 "INSERT INTO dns_publication_events (
@@ -185,7 +202,8 @@ impl PublicationService {
                  )
                  SELECT $1, $2, z.id, z.organization_id, $4, $5, $6, now()
                    FROM zones z
-                  WHERE z.id = $3",
+                  WHERE z.id = $3
+                 ON CONFLICT (engine, zone_id, version, state) DO NOTHING",
             )
             .bind(Uuid::now_v7())
             .bind(&report.engine)
@@ -311,7 +329,7 @@ impl PublicationService {
         total_zones: usize,
     ) -> Result<PublicationSummary> {
         let rows = sqlx::query(
-            "SELECT p.version, p.state, p.applied_at, p.error, p.updated_at
+            "SELECT p.version, p.serving_version, p.state, p.applied_at, p.error, p.updated_at
                FROM dns_publications p
                JOIN zones z ON z.id = p.zone_id
               WHERE p.engine = $1 AND z.organization_id = $2",
@@ -329,20 +347,18 @@ impl PublicationService {
 
         for row in rows {
             let version: String = row.try_get("version")?;
+            let serving_version: Option<String> = row.try_get("serving_version")?;
             let state: String = row.try_get("state")?;
             let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
             let row_applied_at: Option<DateTime<Utc>> = row.try_get("applied_at")?;
-            if state == PublicationState::Applied.as_str() {
-                if version == snapshot_version {
-                    applied_zones += 1;
-                }
-                if applied_version
-                    .as_ref()
-                    .is_none_or(|(current, _)| updated_at >= *current)
-                {
-                    applied_version = Some((updated_at, version));
-                    applied_at = row_applied_at;
-                }
+            if state == PublicationState::Applied.as_str() && version == snapshot_version {
+                applied_zones += 1;
+            }
+            if let (Some(serving_version), Some(row_applied_at)) = (serving_version, row_applied_at)
+                && applied_at.is_none_or(|current| row_applied_at >= current)
+            {
+                applied_version = Some((updated_at, serving_version));
+                applied_at = Some(row_applied_at);
             }
             if state == PublicationState::Failed.as_str() {
                 failed_zones += 1;
