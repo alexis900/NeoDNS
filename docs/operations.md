@@ -95,9 +95,10 @@ docker compose -f deploy/compose.yaml ps
   `0008`: las antiguas usan `refresh_requested_at` y las nuevas la secuencia
   `refresh_request_seq`. Para el despliegue, para las instancias antiguas,
   migra y arranca las nuevas.
-- El consumo de refresh es *at-most-once*: si se pierde la respuesta HTTP
-  después de que el servidor marque la solicitud como consumida, el agente debe
-  reiniciarse o recibir otro `retry`. Es una limitación de red, no una carrera.
+- El refresh es *at-least-once*: el servidor devuelve una secuencia y el agente
+  la confirma con `ack_refresh_seq` tras reaplicar. Si se pierde la respuesta o
+  el agente cae antes del ACK, la misma solicitud se vuelve a entregar; reaplicar
+  es idempotente.
 - Un cambio destructivo se hace en dos releases (expand/contract).
 
 ## Copias de seguridad
@@ -273,7 +274,7 @@ dig @192.0.2.53 -p 5354 www.test.example A +short
 curl -fsS https://neodns.example/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.2.2"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.2.3"}` cuando PostgreSQL responde.
 
 ## Logs
 

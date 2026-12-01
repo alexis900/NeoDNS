@@ -105,11 +105,18 @@ pub async fn heartbeat(
             body.engine, state.config.dns_engine
         )));
     }
-    let refresh_requested = state
+    let refresh_request_seq = state
         .publications
-        .heartbeat(&body.engine, body.agent_version.as_deref())
+        .heartbeat(
+            &body.engine,
+            body.agent_version.as_deref(),
+            body.ack_refresh_seq,
+        )
         .await?;
-    Ok(Json(HeartbeatResponse { refresh_requested }))
+    Ok(Json(HeartbeatResponse {
+        refresh_requested: refresh_request_seq.is_some(),
+        refresh_request_seq,
+    }))
 }
 
 /// Requests the agent to reapply the snapshot on its next heartbeat.
@@ -143,6 +150,9 @@ pub struct HeartbeatRequest {
     /// Agent version.
     #[serde(default)]
     pub agent_version: Option<String>,
+    /// Sequence delivered by a previous heartbeat and already applied.
+    #[serde(default)]
+    pub ack_refresh_seq: Option<i64>,
 }
 
 /// Heartbeat response.
@@ -150,6 +160,8 @@ pub struct HeartbeatRequest {
 pub struct HeartbeatResponse {
     /// Whether the agent must clear its ETag and fetch the snapshot again.
     pub refresh_requested: bool,
+    /// Sequence to acknowledge after a successful reapplication.
+    pub refresh_request_seq: Option<i64>,
 }
 
 /// Records the result of applying a snapshot.

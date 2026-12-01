@@ -1,5 +1,6 @@
 import type {
   ApiClient,
+  Changelog,
   DnsRecord,
   DnsSettings,
   DnsSettingsInput,
@@ -100,6 +101,10 @@ export const httpClient: ApiClient = {
 
   getSystemInfo(): Promise<SystemInfo> {
     return json<SystemInfo>('/v1/system/info');
+  },
+
+  getChangelog(): Promise<Changelog> {
+    return json<Changelog>('/v1/system/changelog');
   },
 
   getServices(): Promise<ServicesStatus> {

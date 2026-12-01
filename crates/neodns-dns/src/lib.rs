@@ -358,7 +358,7 @@ impl FilePublisher {
             // confirmation marker: BIND may already be serving it. The agent
             // reconciles the engine explicitly on the next cycle. A corrupt
             // release, however, must never remain selected.
-            Ok(Some(release)) if release.1.is_dir() && release_integrity_ok(&release.1) => {
+            Ok(Some(release)) if release.1.is_dir() && release_is_valid(&release.1) => {
                 Some(release)
             }
             Ok(Some(release)) if release.1.is_dir() => {
@@ -526,7 +526,7 @@ impl FilePublisher {
                 "release directory is not a staged publication".to_owned(),
             ));
         }
-        if !release_integrity_ok(&pending.directory) {
+        if !release_is_valid(&pending.directory) {
             return Err(PublishError::Engine(
                 "staged release failed integrity validation".to_owned(),
             ));
@@ -540,7 +540,7 @@ impl FilePublisher {
             Some((name, directory))
                 if directory.is_dir()
                     && marker_matches(&directory, CONFIRMED)
-                    && release_integrity_ok(&directory) =>
+                    && release_is_valid(&directory) =>
             {
                 Some((name, directory))
             }
@@ -604,9 +604,16 @@ impl FilePublisher {
                 activation.version
             )));
         }
-        if !release_integrity_ok(&activation.directory) {
+        if !release_is_valid(&activation.directory) {
             return Err(PublishError::Engine(
                 "release files do not match the manifest hashes".to_owned(),
+            ));
+        }
+        if manifest_has_file(&activation.directory, "named.conf")
+            && !marker_matches(&activation.directory, VERIFIED)
+        {
+            return Err(PublishError::Engine(
+                "BIND release must be verified before confirmation".to_owned(),
             ));
         }
         if Self::release_sequence(&activation.directory)? == 0 {
@@ -710,7 +717,7 @@ impl FilePublisher {
                 "previous release {name:?} is no longer available"
             )));
         }
-        if !marker_matches(directory, CONFIRMED) || !release_integrity_ok(directory) {
+        if !marker_matches(directory, CONFIRMED) || !release_is_valid(directory) {
             return Err(PublishError::Engine(format!(
                 "previous release {name:?} is corrupt and cannot be restored"
             )));
@@ -862,7 +869,7 @@ impl FilePublisher {
             if !metadata.is_dir() || !marker_matches(&path, CONFIRMED) {
                 continue;
             }
-            if !release_integrity_ok(&path) {
+            if !release_is_valid(&path) {
                 tracing::warn!(release = %path.display(), "ignoring corrupt confirmed release");
                 continue;
             }
@@ -1192,6 +1199,77 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn release_is_valid(directory: &Path) -> bool {
+    upgrade_legacy_manifest(directory) && release_integrity_ok(directory)
+}
+
+fn upgrade_legacy_manifest(directory: &Path) -> bool {
+    let manifest_path = directory.join("manifest.json");
+    let Ok(raw) = fs::read(&manifest_path) else {
+        return false;
+    };
+    let Ok(mut manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if manifest
+        .get("files")
+        .and_then(serde_json::Value::as_object)
+        .is_some()
+    {
+        return true;
+    }
+    let Some(zones) = manifest.get("zones").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if manifest
+        .get("zone_serials")
+        .and_then(serde_json::Value::as_object)
+        .is_none()
+    {
+        return false;
+    }
+    let mut files = serde_json::Map::new();
+    for zone in zones {
+        let Some(zone) = zone.as_str() else {
+            return false;
+        };
+        let relative = format!("zones/{zone}.zone");
+        let Ok(bytes) = fs::read(directory.join(&relative)) else {
+            return false;
+        };
+        files.insert(relative, serde_json::Value::String(sha256_hex(&bytes)));
+    }
+    for relative in ["named.conf", "sequence"] {
+        let path = directory.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let Ok(bytes) = fs::read(&path) else {
+                    return false;
+                };
+                files.insert(
+                    relative.to_owned(),
+                    serde_json::Value::String(sha256_hex(&bytes)),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    manifest["files"] = serde_json::Value::Object(files);
+    let Ok(bytes) = serde_json::to_vec_pretty(&manifest) else {
+        return false;
+    };
+    let temporary = directory.join(format!(".manifest-{}", Uuid::now_v7().simple()));
+    if write_new_file(&temporary, &bytes).is_err() {
+        return false;
+    }
+    if fs::rename(&temporary, &manifest_path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    sync_directory(directory).is_ok()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1960,6 +2038,51 @@ mod tests {
         fs::remove_file(directory.path().join(CURRENT)).unwrap();
         let recovery = publisher.recover().unwrap();
         assert_eq!(recovery.active_version.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn a_bind_release_requires_verified_before_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let named_conf = pending.directory().join("named.conf");
+        fs::write(&named_conf, "options {};").unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["files"]["named.conf"] = serde_json::Value::String(sha256_hex(b"options {};"));
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        assert!(publisher.confirm(&activation).is_err());
+        publisher.mark_verified(&activation).unwrap();
+        publisher.confirm(&activation).unwrap();
+    }
+
+    #[test]
+    fn legacy_manifest_without_hashes_is_upgraded_on_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let named_conf = pending.directory().join("named.conf");
+        fs::write(&named_conf, "options {};").unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["files"]["named.conf"] = serde_json::Value::String(sha256_hex(b"options {};"));
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        publisher.mark_verified(&activation).unwrap();
+        publisher.confirm(&activation).unwrap();
+
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("files");
+        fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.active_confirmed);
+        assert!(release_is_valid(pending.directory()));
     }
 
     #[test]

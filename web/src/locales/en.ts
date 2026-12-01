@@ -42,6 +42,8 @@ export const en: Record<TranslationKey, string> = {
   'account.permissions': 'NeoDNS permissions',
   'account.expires': 'Session valid until',
   'account.version': 'Version',
+  'account.changelog': 'What changed in {version}',
+  'account.changelog.empty': 'No release notes are available.',
   'account.neoid': 'Open NeoID',
   'account.none': '—',
   'account.manage':

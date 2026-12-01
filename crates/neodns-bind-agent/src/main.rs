@@ -226,22 +226,32 @@ async fn main() -> Result<()> {
         warn!(error = %error, "cannot flush pending publication reports");
     }
     let mut etag: Option<String> = None;
+    let mut refresh_pending: Option<i64> = None;
+    let mut refresh_ack: Option<i64> = None;
     let mut sync_failed;
 
     loop {
         sync_failed = false;
-        match heartbeat(&client, &base, &token, &agent).await {
-            Ok(true) => {
-                info!("refresh requested by NeoDNS");
-                etag = None;
+        match heartbeat(&client, &base, &token, &agent, refresh_ack).await {
+            Ok(response) => {
+                refresh_ack = None;
+                if let Some(sequence) = response.refresh_request_seq {
+                    info!(sequence, "refresh requested by NeoDNS");
+                    etag = None;
+                    refresh_pending = Some(sequence);
+                } else {
+                    refresh_pending = None;
+                }
             }
-            Ok(false) => {}
             Err(error) => warn!(error = %error, "heartbeat failed"),
         }
         let outcome = sync(&client, &base, &token, &agent, &publisher, etag.as_deref()).await;
         if let Err(error) = &outcome {
             warn!(error = %error, "snapshot publication failed");
             sync_failed = true;
+        } else if let Some(sequence) = refresh_pending.take() {
+            // Acknowledge only after the refresh was applied successfully.
+            refresh_ack = Some(sequence);
         }
         etag = next_etag(etag, outcome.map_err(|_| ()));
         if agent.once {
@@ -289,21 +299,22 @@ async fn heartbeat(
     base: &str,
     token: &str,
     agent: &AgentConfig,
-) -> Result<bool> {
+    acknowledge: Option<i64>,
+) -> Result<HeartbeatResponse> {
     let response = client
         .post(format!("{base}/v1/dns/heartbeat"))
         .bearer_auth(token)
         .json(&HeartbeatBody {
             engine: &agent.engine,
             agent_version: env!("CARGO_PKG_VERSION"),
+            ack_refresh_seq: acknowledge,
         })
         .send()
         .await?;
     if !response.status().is_success() {
         anyhow::bail!("heartbeat endpoint returned {}", response.status());
     }
-    let body: HeartbeatResponse = response.json().await?;
-    Ok(body.refresh_requested)
+    Ok(response.json().await?)
 }
 
 async fn sync(
@@ -425,7 +436,8 @@ async fn publish(
     // `rndc reconfig` only re-reads the configuration: it does not reload a
     // zone whose file changed. Reload each zone explicitly before verifying.
     let mut failures = reload_zones(agent, snapshot).await;
-    failures.extend(verify_zones(agent, snapshot, &failures).await);
+    failures
+        .extend(verify_zones(agent, snapshot, &failures, Some(activation.release_name())).await);
     if failures.is_empty()
         && let Some(previous) = activation.previous_directory()
         && let Err(detail) = verify_removed_zones(agent, previous, snapshot).await
@@ -493,7 +505,13 @@ async fn apply_already_active(
     {
         return Ok(false);
     }
-    let mut verification = verify_zones(agent, snapshot, &std::collections::HashMap::new()).await;
+    let mut verification = verify_zones(
+        agent,
+        snapshot,
+        &std::collections::HashMap::new(),
+        recovery.active_release.as_deref(),
+    )
+    .await;
     if !verification.is_empty() {
         // The release was already verified once. Try to reconcile BIND without
         // staging another release. A transport error must not turn an applied
@@ -508,7 +526,13 @@ async fn apply_already_active(
         if let Err(error) = reload_all(agent).await {
             anyhow::bail!("cannot reload zones for the active release: {error}");
         }
-        verification = verify_zones(agent, snapshot, &std::collections::HashMap::new()).await;
+        verification = verify_zones(
+            agent,
+            snapshot,
+            &std::collections::HashMap::new(),
+            recovery.active_release.as_deref(),
+        )
+        .await;
         if !verification.is_empty() {
             let detail = verification
                 .values()
@@ -720,6 +744,7 @@ async fn verify_zones(
     agent: &AgentConfig,
     snapshot: &Snapshot,
     skip: &std::collections::HashMap<Uuid, String>,
+    release_name: Option<&str>,
 ) -> std::collections::HashMap<Uuid, String> {
     let mut failures = std::collections::HashMap::new();
     let timeout = Duration::from_secs(agent.status_timeout_seconds);
@@ -728,7 +753,22 @@ async fn verify_zones(
             continue;
         }
         let expected_serial = zone.soa_serial;
-        if let Err(error) = verify_zone(agent, &zone.name, expected_serial, timeout).await {
+        let expected_file = release_name.map(|release| {
+            format!(
+                "{}/releases/{release}/zones/{}.zone",
+                agent.bind_zones_dir().trim_end_matches('/'),
+                zone.name
+            )
+        });
+        if let Err(error) = verify_zone(
+            agent,
+            &zone.name,
+            expected_serial,
+            expected_file.as_deref(),
+            timeout,
+        )
+        .await
+        {
             failures.insert(zone.id, error);
         }
     }
@@ -840,7 +880,16 @@ async fn verify_release(
         let Some(serial) = serial.as_u64().and_then(|value| u32::try_from(value).ok()) else {
             return Err(format!("invalid rollback serial for zone {name:?}"));
         };
-        verify_zone(agent, name, serial, timeout).await?;
+        let expected_file = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|release| {
+                format!(
+                    "{}/releases/{release}/zones/{name}.zone",
+                    agent.bind_zones_dir().trim_end_matches('/')
+                )
+            });
+        verify_zone(agent, name, serial, expected_file.as_deref(), timeout).await?;
     }
     Ok(())
 }
@@ -849,6 +898,7 @@ async fn verify_zone(
     agent: &AgentConfig,
     zone: &str,
     expected_serial: u32,
+    expected_file: Option<&str>,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -857,7 +907,11 @@ async fn verify_zone(
         match rndc(agent, &["zonestatus", zone]).await {
             Ok(output) if output.status.success() => {
                 let text = command_output(&output);
-                if parse_serial(&text) == Some(expected_serial) {
+                if parse_serial(&text) == Some(expected_serial)
+                    && expected_file.is_none_or(|expected| {
+                        parse_file(&text).is_none_or(|loaded| loaded == expected)
+                    })
+                {
                     return Ok(());
                 }
                 last = format!("expected serial {expected_serial}; got: {text}");
@@ -931,6 +985,12 @@ fn command_output(output: &std::process::Output) -> String {
     )
 }
 
+fn parse_file(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("file:").map(str::trim))
+}
+
 fn parse_serial(output: &str) -> Option<u32> {
     output.lines().find_map(|line| {
         line.trim()
@@ -955,12 +1015,13 @@ fn truncate_error(error: &str) -> String {
 struct HeartbeatBody<'a> {
     engine: &'a str,
     agent_version: &'a str,
+    ack_refresh_seq: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct HeartbeatResponse {
     #[serde(default)]
-    refresh_requested: bool,
+    refresh_request_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1790,6 +1851,26 @@ exit 0"#,
         let body = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(body.contains("applied"));
         assert!(state.exists(), "the fake rndc must have been called");
+    }
+
+    #[tokio::test]
+    async fn verification_rejects_a_different_loaded_zone_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.rndc_binary = script(
+            directory.path(),
+            "printf 'serial: 1\\nfile: /other/release/zone.zone\\n'; exit 0",
+        );
+        let error = verify_zone(
+            &agent,
+            "test.home.arpa",
+            1,
+            Some("/zones/releases/expected/zones/test.home.arpa.zone"),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("different file must fail");
+        assert!(error.contains("expected serial"));
     }
 
     #[tokio::test]

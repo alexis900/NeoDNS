@@ -40,6 +40,8 @@ export const es = {
   'account.permissions': 'Permisos de NeoDNS',
   'account.expires': 'Sesión válida hasta',
   'account.version': 'Versión',
+  'account.changelog': 'Novedades de la versión {version}',
+  'account.changelog.empty': 'No hay notas de versión disponibles.',
   'account.neoid': 'Abrir NeoID',
   'account.none': '—',
   'account.manage':

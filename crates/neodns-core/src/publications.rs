@@ -222,7 +222,12 @@ impl PublicationService {
     ///
     /// The read and the clear happen in one statement so a concurrent
     /// `request_refresh` cannot be lost between them.
-    pub async fn heartbeat(&self, engine: &str, agent_version: Option<&str>) -> Result<bool> {
+    pub async fn heartbeat(
+        &self,
+        engine: &str,
+        agent_version: Option<&str>,
+        acknowledge: Option<i64>,
+    ) -> Result<Option<i64>> {
         sqlx::query(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
@@ -238,18 +243,31 @@ impl PublicationService {
         .bind(agent_version)
         .execute(&self.pool)
         .await?;
-        let requested: Option<i64> = sqlx::query_scalar(
-            "UPDATE dns_agents
-                SET refresh_consumed_seq = refresh_request_seq,
-                    refresh_requested_at = NULL,
-                    updated_at = now()
-              WHERE engine = $1 AND refresh_request_seq > refresh_consumed_seq
-              RETURNING refresh_request_seq",
+        if let Some(acknowledge) = acknowledge {
+            sqlx::query(
+                "UPDATE dns_agents
+                    SET refresh_consumed_seq = GREATEST(
+                            refresh_consumed_seq,
+                            LEAST($2, refresh_request_seq)
+                        ),
+                        refresh_requested_at = NULL,
+                        updated_at = now()
+                  WHERE engine = $1",
+            )
+            .bind(engine)
+            .bind(acknowledge)
+            .execute(&self.pool)
+            .await?;
+        }
+        let pending: Option<i64> = sqlx::query_scalar(
+            "SELECT refresh_request_seq
+               FROM dns_agents
+              WHERE engine = $1 AND refresh_request_seq > refresh_consumed_seq",
         )
         .bind(engine)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(requested.is_some())
+        Ok(pending)
     }
 
     /// Requests a full refresh on the next heartbeat.

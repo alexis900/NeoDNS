@@ -695,6 +695,22 @@ async fn record_types_come_from_the_catalogue_and_extended_types_are_accepted() 
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn changelog_exposes_the_running_version() {
+    let admin = harness(ALL).await;
+    let (status, body) = admin.call("GET", "/v1/system/changelog", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.expect("changelog");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        body["markdown"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("## [{}]", env!("CARGO_PKG_VERSION")))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn anonymous_requests_are_rejected() {
     let harness = harness(ALL).await;
     let request = Request::builder()
@@ -1064,13 +1080,31 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(response.unwrap()["refresh_requested"], true);
+    let response = response.unwrap();
+    assert_eq!(response["refresh_requested"], true);
+    let sequence = response["refresh_request_seq"].as_i64().unwrap();
 
+    // Without ACK the request is still pending.
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        body,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_request_seq"], sequence);
+
+    let ack = json!({
+        "engine": "bind",
+        "agent_version": "test",
+        "ack_refresh_seq": sequence,
+    });
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        ack,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1122,18 +1156,24 @@ async fn concurrent_heartbeats_consume_a_refresh_only_once() {
     let ((status_a, response_a), (status_b, response_b)) = tokio::join!(first, second);
     assert_eq!(status_a, StatusCode::OK);
     assert_eq!(status_b, StatusCode::OK);
-    let delivered = [response_a, response_b]
+    let sequences: Vec<i64> = [response_a, response_b]
         .into_iter()
         .flatten()
-        .filter(|response| response["refresh_requested"] == true)
-        .count();
-    assert_eq!(delivered, 1);
+        .filter_map(|response| response["refresh_request_seq"].as_i64())
+        .collect();
+    assert!(!sequences.is_empty());
+    assert!(sequences.iter().all(|sequence| *sequence == sequences[0]));
 
+    let ack = json!({
+        "engine": "bind",
+        "agent_version": "test",
+        "ack_refresh_seq": sequences[0],
+    });
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        body,
+        ack,
     )
     .await;
     assert_eq!(status, StatusCode::OK);

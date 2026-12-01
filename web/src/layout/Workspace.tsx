@@ -18,7 +18,14 @@ import {
   SidebarItem,
   useToast,
 } from '@neoui/react';
-import type { ApiClient, Session, SystemInfo, Zone, ZoneInput } from '../api/types.js';
+import type {
+  ApiClient,
+  Changelog,
+  Session,
+  SystemInfo,
+  Zone,
+  ZoneInput,
+} from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { AccountView } from '../account/AccountView.js';
@@ -42,6 +49,7 @@ export function Workspace({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<'zones' | 'account' | 'services'>('zones');
   const [info, setInfo] = useState<SystemInfo | null>(null);
+  const [changelog, setChangelog] = useState<Changelog | null>(null);
   const [search, setSearch] = useState('');
   const [zoneDialogOpen, setZoneDialogOpen] = useState(false);
   const [editingZone, setEditingZone] = useState<Zone | null>(null);
@@ -91,6 +99,10 @@ export function Workspace({
     client
       .getSystemInfo()
       .then((value) => active && setInfo(value))
+      .catch(() => {});
+    client
+      .getChangelog()
+      .then((value) => active && setChangelog(value))
       .catch(() => {});
     return () => {
       active = false;
@@ -304,7 +316,12 @@ export function Workspace({
       closeNavigationLabel={t('navigation.close')}
     >
       {view === 'account' ? (
-        <AccountView session={session} info={info} onLogout={() => void logout()} />
+        <AccountView
+          session={session}
+          info={info}
+          changelog={changelog}
+          onLogout={() => void logout()}
+        />
       ) : view === 'services' ? (
         <ServicesView
           client={client}

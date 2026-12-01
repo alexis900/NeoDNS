@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(records::delete_record),
         )
         .route("/v1/system/info", get(system::info))
+        .route("/v1/system/changelog", get(system::changelog))
         .route("/v1/audit", get(system::audit))
         .route("/v1/dns/snapshot", get(snapshot::snapshot))
         .route("/v1/dns/publications", post(publications::report))

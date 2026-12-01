@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.2"
+    "version": "0.2.3"
   },
   "paths": {
     "/healthz": {
@@ -732,6 +732,26 @@
         }
       }
     },
+    "/v1/system/changelog": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Changelog for the running version.",
+        "operationId": "changelog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangelogDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/system/info": {
       "get": {
         "tags": [
@@ -1264,6 +1284,24 @@
           }
         }
       },
+      "ChangelogDto": {
+        "type": "object",
+        "description": "Changelog response.",
+        "required": [
+          "version",
+          "markdown"
+        ],
+        "properties": {
+          "markdown": {
+            "type": "string",
+            "description": "Markdown for this version."
+          },
+          "version": {
+            "type": "string",
+            "description": "Running version."
+          }
+        }
+      },
       "CreateRecordRequest": {
         "type": "object",
         "description": "Record creation body.",
@@ -1370,6 +1408,14 @@
           "engine"
         ],
         "properties": {
+          "ack_refresh_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sequence delivered by a previous heartbeat and already applied."
+          },
           "agent_version": {
             "type": [
               "string",
@@ -1390,6 +1436,14 @@
           "refresh_requested"
         ],
         "properties": {
+          "refresh_request_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sequence to acknowledge after a successful reapplication."
+          },
           "refresh_requested": {
             "type": "boolean",
             "description": "Whether the agent must clear its ETag and fetch the snapshot again."

@@ -7,6 +7,8 @@ use serde::Serialize;
 
 use crate::auth::CurrentSession;
 use crate::dto::{AuditDto, AuditQuery};
+
+const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 use crate::error::{ApiError, Problem};
 use crate::state::AppState;
 
@@ -70,6 +72,54 @@ pub struct InfoDto {
     pub version: &'static str,
     /// NeoID issuer, for account links.
     pub issuer: String,
+}
+
+/// Changelog for the running version.
+#[utoipa::path(
+    get,
+    path = "/v1/system/changelog",
+    tag = "system",
+    responses((status = 200, body = ChangelogDto))
+)]
+pub async fn changelog() -> Json<ChangelogDto> {
+    let version = env!("CARGO_PKG_VERSION");
+    Json(ChangelogDto {
+        version,
+        markdown: current_section(version),
+    })
+}
+
+/// Changelog response.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ChangelogDto {
+    /// Running version.
+    pub version: &'static str,
+    /// Markdown for this version.
+    pub markdown: String,
+}
+
+fn current_section(version: &str) -> String {
+    let header = format!("## [{version}]");
+    let mut section = Vec::new();
+    let mut in_section = false;
+    for line in CHANGELOG.lines() {
+        if line.starts_with(&header) {
+            in_section = true;
+            section.push(line);
+            continue;
+        }
+        if in_section {
+            if line.starts_with("## [") {
+                break;
+            }
+            section.push(line);
+        }
+    }
+    if section.is_empty() {
+        format!("## [{version}]\n\nNo changelog entry for this version.")
+    } else {
+        section.join("\n").trim().to_owned()
+    }
 }
 
 /// Lists recent audit events of the session's organization.
