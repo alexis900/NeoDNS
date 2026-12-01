@@ -909,6 +909,90 @@ async fn publication_reports_drive_services_status() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn publication_reports_are_idempotent_and_reject_stale_versions() {
+    let admin = harness(ALL).await;
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "idempotent.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, snapshot, _) =
+        snapshot_call(admin.app.clone(), Some("test-snapshot-token"), None).await;
+    let snapshot = snapshot.expect("snapshot");
+    let version = snapshot["version"].as_str().unwrap().to_owned();
+    let zones: Vec<Value> = snapshot["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| json!({ "zone_id": zone["id"], "state": "applied" }))
+        .collect();
+    let body = json!({ "engine": "bind", "version": version, "zones": zones });
+
+    assert_eq!(
+        publication_call(admin.app.clone(), "test-snapshot-token", body.clone()).await,
+        StatusCode::NO_CONTENT
+    );
+    let first_applied: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT applied_at FROM dns_publications WHERE engine = 'bind' AND version = $1 LIMIT 1",
+    )
+    .bind(&version)
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        publication_call(admin.app.clone(), "test-snapshot-token", body.clone()).await,
+        StatusCode::NO_CONTENT
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dns_publication_events WHERE engine = 'bind' AND version = $1",
+    )
+    .bind(&version)
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        i64::try_from(snapshot["zones"].as_array().unwrap().len()).unwrap()
+    );
+    let second_applied: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT applied_at FROM dns_publications WHERE engine = 'bind' AND version = $1 LIMIT 1",
+    )
+    .bind(&version)
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert_eq!(first_applied, second_applied);
+
+    let stale = json!({
+        "engine": "bind",
+        "version": "stale-version",
+        "zones": body["zones"].clone(),
+    });
+    assert_eq!(
+        publication_call(admin.app.clone(), "test-snapshot-token", stale).await,
+        StatusCode::CONFLICT
+    );
+
+    let mut partial = body["zones"].as_array().unwrap().clone();
+    partial.push(json!({ "zone_id": Uuid::now_v7(), "state": "applied" }));
+    assert_eq!(
+        publication_call(
+            admin.app.clone(),
+            "test-snapshot-token",
+            json!({ "engine": "bind", "version": version, "zones": partial }),
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+}
+
 async fn service_post_json(
     app: Router,
     path: &str,

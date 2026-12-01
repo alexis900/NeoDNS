@@ -6,6 +6,21 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Fixed
+
+- El agente ya no reporta `applied` si falla la confirmación persistente de la
+  release; en ese caso revierte y reporta el fallo.
+- `recover()` conserva una release activa aunque no tenga confirmación y no
+  borra la release a la que apunta `current`.
+- Los marcadores `verified` y `confirmed` se validan contra el manifiesto y se
+  escriben de forma idempotente y atómica.
+- El rollback se verifica con los seriales de la release anterior y comprueba
+  que las zonas eliminadas ya no están cargadas.
+- Los reportes pendientes se persisten en `.reports/` y se reintentan tras un
+  reinicio.
+- El servidor rechaza reportes de versiones atrasadas, deduplica eventos y
+  conserva la versión realmente servida frente a intentos fallidos.
+
 ### Added
 
 - Tipos de registro CAA, PTR, TLSA, SSHFP y DS con validación canónica y

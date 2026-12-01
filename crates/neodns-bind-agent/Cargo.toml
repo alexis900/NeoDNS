@@ -13,6 +13,7 @@ neodns-dns.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true

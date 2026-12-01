@@ -211,12 +211,29 @@ DnsPublisher
   juntos. No hay ventana de conjunto parcialmente activo.
 - Concurrencia y recuperación: el agente toma un `flock` exclusivo (`.publish.lock`),
   conserva la release anterior hasta confirmar, elimina candidatos abandonados
-  al arrancar y repara `current` desde la release confirmada más reciente.
+  al arrancar y repara `current` desde la release confirmada más reciente cuando
+  el puntero está roto. Si `current` apunta a una release válida pero sin
+  confirmar, **no la revierte**: BIND puede estar sirviéndola y el agente
+  reconcilia el motor en el siguiente ciclo.
+- Marcadores persistentes por release: `verified` se escribe tras comprobar el
+  serial en BIND y `confirmed` solo después. Ambos se validan contra el
+  `manifest.json`; un marcador vacío o de otra versión no cuenta. `confirm` es
+  idempotente y se escribe con archivo temporal + `rename` + `fsync`.
+- Una release ya activa, verificada y con la misma versión no se vuelve a
+  recargar: el agente confirma si falta y reenvía el reporte.
+- Los reportes se persisten antes de enviarse en `<zones>/.reports/` y solo se
+  eliminan tras un 2xx. Al arrancar se reintentan los pendientes. El servidor
+  rechaza reportes de versiones atrasadas y conserva `serving_version` separada
+  de la versión del último intento.
+- La historia de publicación es idempotente por
+  `(engine, zone_id, version, state)`; los reintentos no duplican eventos.
 - Antes de `rndc`, valida cada zona con `named-checkzone` y el `named.conf`
   completo con `named-checkconf`. Después verifica el serial cargado con
   `rndc zonestatus`; `applied` implica que BIND cargó esa versión, no solo que
   `rndc` respondió. Un fallo de activación, recarga o verificación restaura la
-  release anterior y vuelve a cargarla.
+  release anterior, la recarga y verifica sus seriales antes de darla por
+  recuperada. `applied` solo se reporta después de que `verified` y `confirmed`
+  estén persistidos.
 - El agente se ejecuta como UID `65532` y el volumen de zonas se prepara con ese
   propietario.
 - El snapshot es de instalación completa: incluye todas las organizaciones. Si
