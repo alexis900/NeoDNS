@@ -515,6 +515,7 @@ async fn apply_already_active(
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join("; ");
+            report_generic_failure(client, base, token, agent, snapshot).await;
             anyhow::bail!("active release still does not match BIND: {detail}");
         }
     }
@@ -635,13 +636,7 @@ async fn validate_candidate(
     }
 
     let config = pending.directory().join("named.conf");
-    validate_config(
-        agent,
-        &config,
-        Path::new(&agent.zones_dir),
-        pending.directory(),
-    )
-    .await?;
+    validate_config(agent, &config, Path::new(&agent.zones_dir)).await?;
     Ok(failures)
 }
 
@@ -652,7 +647,6 @@ async fn validate_config(
     agent: &AgentConfig,
     config: &Path,
     filesystem_root: &Path,
-    release_directory: &Path,
 ) -> std::result::Result<(), String> {
     let bind_root = agent.bind_zones_dir().trim_end_matches('/');
     let filesystem_root = filesystem_root.display().to_string();
@@ -664,7 +658,10 @@ async fn validate_config(
         let body = std::fs::read_to_string(config)
             .map_err(|error| format!("cannot read {}: {error}", config.display()))?;
         let rewritten = body.replace(&format!("{bind_root}/"), &format!("{filesystem_root}/"));
-        let temporary = release_directory.join("named.check.conf");
+        let temporary = std::env::temp_dir().join(format!(
+            "neodns-check-{}.conf",
+            uuid::Uuid::now_v7().simple()
+        ));
         std::fs::write(&temporary, rewritten)
             .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
         (temporary.clone(), Some(temporary))
@@ -672,8 +669,10 @@ async fn validate_config(
     let mut command = Command::new(&agent.checkconf_binary);
     command.arg(&path);
     let output = output_with_timeout(command, command_timeout(agent)).await;
-    if let Some(temporary) = temporary {
-        let _ = std::fs::remove_file(temporary);
+    if let Some(temporary) = temporary
+        && let Err(error) = std::fs::remove_file(&temporary)
+    {
+        warn!(path = %temporary.display(), error = %error, "cannot remove temporary check file");
     }
     match output {
         Ok(output) if output.status.success() => Ok(()),
@@ -1144,7 +1143,9 @@ async fn flush_pending_reports(
         let body: PublicationBody = match serde_json::from_slice(&raw) {
             Ok(body) => body,
             Err(error) => {
-                warn!(path = %path.display(), error = %error, "ignoring corrupt pending report");
+                let bad = path.with_extension("bad");
+                let _ = std::fs::rename(&path, &bad);
+                warn!(path = %bad.display(), error = %error, "quarantined corrupt pending report");
                 continue;
             }
         };
@@ -1174,7 +1175,9 @@ async fn report_zone_failures(
             )
         })
         .collect::<Vec<_>>();
-    let _ = report_zones(client, base, token, agent, snapshot, states).await;
+    if let Err(error) = report_zones(client, base, token, agent, snapshot, states).await {
+        warn!(error = %error, "cannot report zone failures");
+    }
 }
 
 async fn report_generic_failure(
@@ -1184,7 +1187,7 @@ async fn report_generic_failure(
     agent: &AgentConfig,
     snapshot: &Snapshot,
 ) {
-    let _ = report_all_failed(
+    if let Err(error) = report_all_failed(
         client,
         base,
         token,
@@ -1192,7 +1195,10 @@ async fn report_generic_failure(
         snapshot,
         GENERIC_PUBLICATION_ERROR,
     )
-    .await;
+    .await
+    {
+        warn!(error = %error, "cannot report publication failure");
+    }
 }
 
 async fn report_all_failed(
@@ -1261,6 +1267,9 @@ fn write_named_conf(
     let defaults = EngineSettings::defaults("bind");
     let settings = snapshot.settings.as_ref().unwrap_or(&defaults);
     let bind_root = agent.bind_zones_dir().trim_end_matches('/');
+    if !safe_path(bind_root) {
+        anyhow::bail!("unsafe bind_zones_dir {:?}", agent.bind_zones_dir());
+    }
     if !safe_path(&agent.bind_directory) {
         anyhow::bail!("unsafe bind_directory {:?}", agent.bind_directory);
     }
@@ -1800,6 +1809,38 @@ exit 0"#,
         agent.rndc_binary = script(directory.path(), &script_body);
         reconfig(&agent).await.expect("third attempt succeeds");
         assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "3");
+    }
+
+    #[tokio::test]
+    async fn persistent_fast_path_mismatch_is_reported_as_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let locked = publisher.locked().unwrap();
+        let snapshot = single_zone_snapshot();
+        let pending = locked.stage(&snapshot).unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+        agent.rndc_binary = script(directory.path(), "echo 'serial: 999'; exit 0");
+        let (base, captured) = capture_server().await;
+        let recovery = locked.recover().unwrap();
+        let error = apply_already_active(
+            &reqwest::Client::new(),
+            &base,
+            "token",
+            &agent,
+            &locked,
+            &recovery,
+            &snapshot,
+        )
+        .await
+        .expect_err("persistent mismatch must fail");
+        assert!(error.to_string().contains("still does not match"));
+        let body = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(body.contains("publication rejected"));
     }
 
     #[tokio::test]

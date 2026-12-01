@@ -232,6 +232,16 @@ DnsPublisher
   eliminan tras un 2xx. Al arrancar se reintentan los pendientes. El servidor
   rechaza reportes de versiones atrasadas y conserva `serving_version` separada
   de la versión del último intento.
+- La integridad de una release se valida completa: manifiesto, versión, hashes
+  SHA-256, rutas relativas, ficheros regulares, ausencia de symlinks, ficheros
+  no listados y marcadores. Las releases corruptas se excluyen de recuperación,
+  rollback y pruning.
+- Las solicitudes de refresco se consumen con una secuencia monotónica
+  (`refresh_request_seq` > `refresh_consumed_seq`) en una sola sentencia SQL.
+  `refresh_requested_at` se conserva solo como compatibilidad/observabilidad y
+  no decide el consumo.
+- `next_sequence` usa `checked_add`: un desbordamiento o secuencia corrupta es
+  un error explícito y no reescribe el valor anterior.
 - La historia de publicación es idempotente por
   `(engine, zone_id, version, state)`; los reintentos no duplican eventos.
 - Antes de `rndc`, valida cada zona con `named-checkzone` y el `named.conf`

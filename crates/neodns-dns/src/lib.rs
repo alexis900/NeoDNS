@@ -277,7 +277,7 @@ impl LockedPublisher<'_> {
 
     /// Marks the release as verified by the engine.
     pub fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
-        FilePublisher::mark_verified(activation)
+        self.inner.mark_verified(activation)
     }
 
     /// Marks the release as accepted and prunes old releases.
@@ -356,8 +356,25 @@ impl FilePublisher {
         let active = match current {
             // Never downgrade an existing release just because it has no
             // confirmation marker: BIND may already be serving it. The agent
-            // reconciles the engine explicitly on the next cycle.
-            Ok(Some(release)) if release.1.is_dir() => Some(release),
+            // reconciles the engine explicitly on the next cycle. A corrupt
+            // release, however, must never remain selected.
+            Ok(Some(release)) if release.1.is_dir() && release_integrity_ok(&release.1) => {
+                Some(release)
+            }
+            Ok(Some(release)) if release.1.is_dir() => {
+                tracing::warn!(
+                    release = %release.0,
+                    "active release failed integrity validation; selecting a confirmed release"
+                );
+                self.clear_current()?;
+                restored = true;
+                if let Some(newest) = self.newest_confirmed()? {
+                    self.set_current(&newest.0)?;
+                    Some(newest)
+                } else {
+                    None
+                }
+            }
             Ok(_) | Err(_) => {
                 self.clear_current()?;
                 restored = true;
@@ -370,8 +387,10 @@ impl FilePublisher {
             }
         };
         let active_name = active.as_ref().map(|(name, _)| name.clone());
-        if active_name.is_some() {
-            self.prune(active_name.as_deref(), None)?;
+        if active_name.is_some()
+            && let Err(error) = self.prune(active_name.as_deref(), None)
+        {
+            tracing::warn!(error = %error, "cannot prune releases during recovery");
         }
         // With no recoverable active release, keep candidates: one of them may
         // be the release the engine is still serving. A later publication will
@@ -500,7 +519,6 @@ impl FilePublisher {
     /// The previous release is preserved so [`Self::rollback`] can restore it
     /// until [`Self::confirm`] succeeds.
     fn activate(&self, pending: &PendingRelease) -> PublishResult<Activation> {
-        let sequence = self.next_sequence()?;
         if pending.directory.parent() != Some(self.root.join(RELEASES).as_path())
             || !pending.directory.is_dir()
         {
@@ -508,13 +526,21 @@ impl FilePublisher {
                 "release directory is not a staged publication".to_owned(),
             ));
         }
+        if !release_integrity_ok(&pending.directory) {
+            return Err(PublishError::Engine(
+                "staged release failed integrity validation".to_owned(),
+            ));
+        }
+        let sequence = self.next_sequence()?;
         // Only a confirmed release is a valid rollback target. If the current
         // pointer is an unconfirmed candidate, fall back to the newest confirmed
         // release instead of losing the rollback path.
         let current = self.current_release()?;
         let previous = match current {
             Some((name, directory))
-                if directory.is_dir() && marker_matches(&directory, CONFIRMED) =>
+                if directory.is_dir()
+                    && marker_matches(&directory, CONFIRMED)
+                    && release_integrity_ok(&directory) =>
             {
                 Some((name, directory))
             }
@@ -522,8 +548,8 @@ impl FilePublisher {
                 .newest_confirmed()?
                 .filter(|(name, _)| current.as_ref().is_none_or(|(current, _)| current != name)),
         };
-        self.set_current(&pending.release_name)?;
         Self::write_sequence(&pending.directory, sequence)?;
+        self.set_current(&pending.release_name)?;
         Ok(Activation {
             release_name: pending.release_name.clone(),
             directory: pending.directory.clone(),
@@ -533,8 +559,16 @@ impl FilePublisher {
     }
 
     /// Marks the release as verified by the engine.
-    fn mark_verified(activation: &Activation) -> PublishResult<()> {
-        if !release_integrity_ok(&activation.directory)
+    fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
+        if self.current_release()?.as_ref().map(|(name, _)| name) != Some(&activation.release_name)
+        {
+            return Err(PublishError::Engine(
+                "activation no longer matches the current release".to_owned(),
+            ));
+        }
+        let manifest_version = read_manifest_version(&activation.directory)?;
+        if manifest_version != activation.version
+            || !release_integrity_ok(&activation.directory)
             || !manifest_has_file(&activation.directory, "named.conf")
         {
             return Err(PublishError::Engine(
@@ -557,7 +591,25 @@ impl FilePublisher {
     /// Confirming is idempotent: an existing marker with the same version is
     /// valid. A marker with a different version is corruption and fails closed.
     fn confirm(&self, activation: &Activation) -> PublishResult<()> {
-        if Self::release_sequence(&activation.directory) == 0 {
+        if self.current_release()?.as_ref().map(|(name, _)| name) != Some(&activation.release_name)
+        {
+            return Err(PublishError::Engine(
+                "activation no longer matches the current release".to_owned(),
+            ));
+        }
+        let manifest_version = read_manifest_version(&activation.directory)?;
+        if manifest_version != activation.version {
+            return Err(PublishError::Engine(format!(
+                "release manifest version is {manifest_version:?}, expected {:?}",
+                activation.version
+            )));
+        }
+        if !release_integrity_ok(&activation.directory) {
+            return Err(PublishError::Engine(
+                "release files do not match the manifest hashes".to_owned(),
+            ));
+        }
+        if Self::release_sequence(&activation.directory)? == 0 {
             let sequence = self.next_sequence()?;
             Self::write_sequence(&activation.directory, sequence)?;
         }
@@ -644,12 +696,23 @@ impl FilePublisher {
     /// was the first publication, in which case the validated release is left in
     /// place because there is nothing safer to return to.
     fn rollback(&self, activation: &Activation) -> PublishResult<bool> {
+        if self.current_release()?.as_ref().map(|(name, _)| name) != Some(&activation.release_name)
+        {
+            return Err(PublishError::Engine(
+                "activation no longer matches the current release".to_owned(),
+            ));
+        }
         let Some((name, directory)) = &activation.previous else {
             return Ok(false);
         };
         if !directory.is_dir() {
             return Err(PublishError::Engine(format!(
                 "previous release {name:?} is no longer available"
+            )));
+        }
+        if !marker_matches(directory, CONFIRMED) || !release_integrity_ok(directory) {
+            return Err(PublishError::Engine(format!(
+                "previous release {name:?} is corrupt and cannot be restored"
             )));
         }
         self.set_current(name)?;
@@ -700,6 +763,7 @@ impl FilePublisher {
         match fs::symlink_metadata(&link) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 fs::remove_file(&link)?;
+                sync_directory(&self.root)?;
                 Ok(())
             }
             Ok(_) => {
@@ -707,6 +771,7 @@ impl FilePublisher {
                     .root
                     .join(format!("current.invalid-{}", Uuid::now_v7().simple()));
                 fs::rename(&link, &backup)?;
+                sync_directory(&self.root)?;
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -731,12 +796,28 @@ impl FilePublisher {
 
     fn next_sequence(&self) -> PublishResult<u64> {
         let path = self.root.join(SEQUENCE_FILE);
-        let current = match fs::read_to_string(&path) {
-            Ok(value) => value.trim().parse::<u64>().unwrap_or(0),
+        let root_sequence = match fs::read_to_string(&path) {
+            Ok(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| PublishError::Engine("activation sequence is corrupt".to_owned()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(PublishError::Io(error)),
         };
-        let next = current.saturating_add(1);
+        // The root counter can be lost or rolled back. Never issue a sequence
+        // lower than one already present in a release.
+        let mut current = root_sequence;
+        if let Ok(entries) = fs::read_dir(self.root.join(RELEASES)) {
+            for entry in entries.flatten() {
+                let release = entry.path();
+                if let Ok(sequence) = Self::release_sequence(&release) {
+                    current = current.max(sequence);
+                }
+            }
+        }
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| PublishError::Engine("activation sequence overflow".to_owned()))?;
         self.write_root_file(SEQUENCE_FILE, next.to_string().as_bytes())?;
         Ok(next)
     }
@@ -751,17 +832,23 @@ impl FilePublisher {
     }
 
     fn write_sequence(directory: &Path, sequence: u64) -> PublishResult<()> {
+        let bytes = sequence.to_string();
         let temporary = directory.join(format!(".{SEQUENCE}-{}", Uuid::now_v7().simple()));
-        write_new_file(&temporary, sequence.to_string().as_bytes())?;
+        write_new_file(&temporary, bytes.as_bytes())?;
         fs::rename(&temporary, directory.join(SEQUENCE))?;
+        register_file_hash(directory, SEQUENCE, bytes.as_bytes())?;
         sync_directory(directory)
     }
 
-    fn release_sequence(directory: &Path) -> u64 {
-        fs::read_to_string(directory.join(SEQUENCE))
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0)
+    fn release_sequence(directory: &Path) -> PublishResult<u64> {
+        match fs::read_to_string(directory.join(SEQUENCE)) {
+            Ok(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| PublishError::Engine("release sequence is corrupt".to_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(PublishError::Io(error)),
+        }
     }
 
     fn confirmed_releases(
@@ -775,12 +862,59 @@ impl FilePublisher {
             if !metadata.is_dir() || !marker_matches(&path, CONFIRMED) {
                 continue;
             }
+            if !release_integrity_ok(&path) {
+                tracing::warn!(release = %path.display(), "ignoring corrupt confirmed release");
+                continue;
+            }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-            let sequence = Self::release_sequence(&path);
+            let sequence = match Self::release_sequence(&path) {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    tracing::warn!(
+                        release = %path.display(),
+                        error = %error,
+                        "ignoring release with an invalid sequence"
+                    );
+                    continue;
+                }
+            };
             releases.push((name.to_owned(), path, sequence, modified));
+        }
+        Ok(releases)
+    }
+
+    fn releases_with_marker(
+        &self,
+        marker: &str,
+    ) -> PublishResult<Vec<(String, u64, std::time::SystemTime)>> {
+        let mut releases = Vec::new();
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_dir() || !marker_matches(&path, marker) || !release_integrity_ok(&path)
+            {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let sequence = match Self::release_sequence(&path) {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    tracing::warn!(
+                        release = %path.display(),
+                        error = %error,
+                        "ignoring release with an invalid sequence"
+                    );
+                    continue;
+                }
+            };
+            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+            releases.push((name.to_owned(), sequence, modified));
         }
         Ok(releases)
     }
@@ -796,6 +930,14 @@ impl FilePublisher {
         let mut confirmed = self.confirmed_releases()?;
         confirmed.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.3.cmp(&left.3)));
         for (name, _, _, _) in confirmed.into_iter().take(RETAINED) {
+            keep.insert(name);
+        }
+        // A verified release may be what BIND is serving even if confirmation
+        // was interrupted. Preserve a bounded number of them for diagnosis and
+        // for the next reconciliation.
+        let mut verified = self.releases_with_marker(VERIFIED)?;
+        verified.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
+        for (name, _, _) in verified.into_iter().take(RETAINED) {
             keep.insert(name);
         }
         for entry in fs::read_dir(self.root.join(RELEASES))? {
@@ -865,7 +1007,9 @@ impl DnsPublisher for FilePublisher {
             }
         };
         if let Err(error) = self.confirm(&activation) {
-            let _ = self.rollback(&activation);
+            if let Err(rollback) = self.rollback(&activation) {
+                tracing::warn!(error = %rollback, "cannot roll back after confirmation failure");
+            }
             return Err(error);
         }
         Ok(ApplyReport {
@@ -941,6 +1085,12 @@ fn validate_snapshot(snapshot: &Snapshot) -> PublishResult<()> {
                         character,
                         '/' | '\\' | '\0' | '"' | ';' | '{' | '}' | '$' | '(' | ')'
                     )
+            })
+            || zone.name.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
             })
         {
             return Err(PublishError::Engine(format!(
@@ -1044,31 +1194,203 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+#[allow(clippy::too_many_lines)]
 fn release_integrity_ok(directory: &Path) -> bool {
-    let Ok(raw) = fs::read(directory.join("manifest.json")) else {
+    let Ok(metadata) = fs::symlink_metadata(directory) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    let manifest_path = directory.join("manifest.json");
+    let Ok(manifest_metadata) = fs::symlink_metadata(&manifest_path) else {
+        return false;
+    };
+    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read(&manifest_path) else {
         return false;
     };
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return false;
     };
+    if manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
     let Some(files) = manifest.get("files").and_then(serde_json::Value::as_object) else {
-        // Releases written before file hashes existed cannot be checked.
-        return true;
+        return false;
     };
-    files.iter().all(|(relative, expected)| {
-        let Some(expected) = expected.as_str() else {
+    let Some(zones) = manifest.get("zones").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+
+    let mut expected = BTreeSet::new();
+    for zone in zones {
+        let Some(zone) = zone.as_str() else {
             return false;
         };
-        let path = Path::new(relative);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
+        if zone.is_empty()
+            || zone == "."
+            || zone == ".."
+            || zone
+                .chars()
+                .any(|character| matches!(character, '/' | '\\' | '\0'))
         {
             return false;
         }
-        fs::read(directory.join(path)).is_ok_and(|bytes| sha256_hex(&bytes) == expected)
-    })
+        expected.insert(format!("zones/{zone}.zone"));
+    }
+    if files.contains_key("named.conf") {
+        expected.insert("named.conf".to_owned());
+    }
+    if files.contains_key("sequence") {
+        expected.insert("sequence".to_owned());
+    }
+
+    for (relative, hash) in files {
+        let Some(hash) = hash.as_str() else {
+            return false;
+        };
+        if !expected.contains(relative) || !safe_relative_path(relative) {
+            return false;
+        }
+        let path = directory.join(relative);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            return false;
+        };
+        if sha256_hex(&bytes) != hash {
+            return false;
+        }
+    }
+    if expected
+        .iter()
+        .any(|relative| !files.contains_key(relative))
+    {
+        return false;
+    }
+    let Some(serials) = manifest
+        .get("zone_serials")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    let serial_zones: BTreeSet<&str> = zones.iter().filter_map(serde_json::Value::as_str).collect();
+    if serials.len() != serial_zones.len()
+        || serials.iter().any(|(name, serial)| {
+            !serial_zones.contains(name.as_str())
+                || serial
+                    .as_u64()
+                    .is_none_or(|value| value > u64::from(u32::MAX))
+        })
+    {
+        return false;
+    }
+
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if name == "zones" {
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return false;
+            }
+            let Ok(zone_entries) = fs::read_dir(entry.path()) else {
+                return false;
+            };
+            for zone_entry in zone_entries {
+                let Ok(zone_entry) = zone_entry else {
+                    return false;
+                };
+                let Ok(zone_name) = zone_entry.file_name().into_string() else {
+                    return false;
+                };
+                if !expected.contains(&format!("zones/{zone_name}")) {
+                    return false;
+                }
+                let Ok(metadata) = fs::symlink_metadata(zone_entry.path()) else {
+                    return false;
+                };
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return false;
+                }
+            }
+        } else if name == "named.conf" {
+            if !files.contains_key("named.conf") {
+                return false;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return false;
+            }
+        } else if matches!(
+            name.as_str(),
+            "manifest.json" | "sequence" | "confirmed" | "verified"
+        ) || [".confirmed-", ".verified-", ".sequence-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn register_file_hash(directory: &Path, relative: &str, bytes: &[u8]) -> PublishResult<()> {
+    let manifest_path = directory.join("manifest.json");
+    let raw = fs::read(&manifest_path)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    let Some(files) = manifest
+        .as_object_mut()
+        .and_then(|object| object.get_mut("files"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err(PublishError::Engine("manifest has no file map".to_owned()));
+    };
+    files.insert(
+        relative.to_owned(),
+        serde_json::Value::String(sha256_hex(bytes)),
+    );
+    let temporary = directory.join(format!(".manifest-{}", Uuid::now_v7().simple()));
+    write_new_file(&temporary, serde_json::to_vec_pretty(&manifest)?.as_slice())?;
+    fs::rename(&temporary, &manifest_path)?;
+    sync_directory(directory)
+}
+
+fn safe_relative_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn manifest_has_file(directory: &Path, relative: &str) -> bool {
@@ -1123,6 +1445,12 @@ fn ensure_directory(path: &Path) -> PublishResult<()> {
 }
 
 fn open_lock_file(path: &Path) -> PublishResult<File> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(PublishError::Engine(format!(
+            "{} must not be a symlink",
+            path.display()
+        )));
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1550,6 +1878,246 @@ mod tests {
         let zone = pending.zone_path("test.home.arpa");
         fs::write(&zone, "tampered").unwrap();
         assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn release_integrity_detects_manifest_and_path_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let original = fs::read_to_string(&manifest_path).unwrap();
+
+        fs::write(&manifest_path, "not json").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+        fs::write(&manifest_path, &original).unwrap();
+
+        let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+        manifest["files"] = serde_json::json!({ "/etc/passwd": "00" });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+
+        manifest["files"] = serde_json::json!({ "../escape": "00" });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+
+        fs::write(&manifest_path, &original).unwrap();
+        fs::remove_file(pending.zone_path("test.home.arpa")).unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn release_integrity_rejects_symlinked_and_unlisted_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let zone = pending.zone_path("test.home.arpa");
+        let content = fs::read(&zone).unwrap();
+        let outside = directory.path().join("outside.zone");
+        fs::write(&outside, &content).unwrap();
+        fs::remove_file(&zone).unwrap();
+        std::os::unix::fs::symlink(&outside, &zone).unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+
+        fs::remove_file(&zone).unwrap();
+        fs::write(&zone, &content).unwrap();
+        fs::write(pending.directory().join("unexpected.txt"), "x").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn release_integrity_detects_named_conf_tampering() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let named_conf = pending.directory().join("named.conf");
+        fs::write(&named_conf, "options {};").unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["files"]["named.conf"] = serde_json::Value::String(sha256_hex(b"options {};"));
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(release_integrity_ok(pending.directory()));
+        fs::write(&named_conf, "options { };").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn recovery_skips_a_corrupt_confirmed_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+        fs::write(second.zone_path("test.home.arpa"), "corrupt").unwrap();
+
+        fs::remove_file(directory.path().join(CURRENT)).unwrap();
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(recovery.active_version.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn recovery_discards_a_corrupt_current_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+        fs::write(second.zone_path("test.home.arpa"), "corrupt").unwrap();
+
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(recovery.active_version.as_deref(), Some("0123456789abcdef"));
+        assert!(!second_activation.directory().join(CONFIRMED).is_file());
+    }
+
+    #[test]
+    fn stale_activation_cannot_confirm_or_rollback_another_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+
+        assert!(publisher.confirm(&first_activation).is_err());
+        assert!(publisher.rollback(&first_activation).is_err());
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("bbbbbbbbbbbbbbbb")
+        );
+    }
+
+    #[test]
+    fn rollback_refuses_a_corrupt_previous_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+        fs::write(first.zone_path("test.home.arpa"), "corrupt").unwrap();
+
+        assert!(publisher.rollback(&second_activation).is_err());
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("bbbbbbbbbbbbbbbb")
+        );
+    }
+
+    #[test]
+    fn confirm_rejects_a_manifest_version_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        let manifest_path = activation.directory().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["version"] = serde_json::Value::String("other".to_owned());
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(publisher.confirm(&activation).is_err());
+    }
+
+    #[test]
+    fn release_integrity_rejects_unhashed_named_conf_and_hidden_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        fs::write(pending.directory().join("named.conf"), "options {};").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+        fs::remove_file(pending.directory().join("named.conf")).unwrap();
+        fs::write(pending.directory().join(".evil"), "x").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn sequence_never_moves_backwards_when_the_root_counter_is_reset() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&activation).unwrap();
+        fs::write(directory.path().join(SEQUENCE_FILE), "0").unwrap();
+        assert_eq!(publisher.next_sequence().unwrap(), 2);
+    }
+
+    #[test]
+    fn lock_refuses_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, directory.path().join(".publish.lock")).unwrap();
+        let publisher = publisher(directory.path());
+        assert!(publisher.lock().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn sequence_overflow_is_an_explicit_error_and_is_not_rewritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let path = directory.path().join(SEQUENCE_FILE);
+        fs::write(&path, u64::MAX.to_string()).unwrap();
+        assert!(publisher.next_sequence().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn corrupt_sequence_is_an_explicit_error_and_is_not_rewritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let path = directory.path().join(SEQUENCE_FILE);
+        fs::write(&path, "not-a-number").unwrap();
+        assert!(publisher.next_sequence().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not-a-number");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sequence_write_failure_keeps_the_previous_value() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let path = directory.path().join(SEQUENCE_FILE);
+        fs::write(&path, "7").unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let result = publisher.next_sequence();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "7");
+    }
+
+    #[test]
+    fn corrupt_release_sequence_cannot_be_confirmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        fs::write(activation.directory().join(SEQUENCE), "bad").unwrap();
+        assert!(publisher.confirm(&activation).is_err());
     }
 
     #[test]
