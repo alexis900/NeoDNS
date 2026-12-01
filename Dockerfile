@@ -3,6 +3,7 @@
 FROM rust:1.90-trixie AS rust
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY CHANGELOG.md ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN cargo build --release -p neodns-server
