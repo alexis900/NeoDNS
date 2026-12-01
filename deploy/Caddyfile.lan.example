@@ -1,12 +1,11 @@
-# NeoDNS LAN front door. TLS uses the certificate issued by MyHomeCA for
-# neodns.home.arpa with IP SAN 10.0.1.10.
+# NeoDNS LAN front door. TLS uses your own certificate for the public host.
 
 {
 	admin off
 }
 
 :8444 {
-	tls /etc/caddy/tls/neodns.home.arpa.crt /etc/caddy/tls/neodns.home.arpa.key
+	tls /etc/caddy/tls/neodns.example.crt /etc/caddy/tls/neodns.example.key
 	encode zstd gzip
 
 	header {

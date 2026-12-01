@@ -1,9 +1,8 @@
-# NeoDNS LAN deployment. The NeoID issuer is reached by IP because the LAN DNS
-# does not publish a NeoID hostname. The console and API share this origin.
+# NeoDNS deployment example. Copy to neodns.lan.toml and adapt it to your host.
 
 [server]
 bind = "0.0.0.0:8081"
-public_url = "https://10.0.1.10:8444"
+public_url = "https://neodns.example:8444"
 cookie_secure = true
 post_login_redirect = "/"
 body_limit = 262144
@@ -14,10 +13,10 @@ url = "postgres://neodns:unused@db:5432/neodns"
 max_connections = 10
 
 [oidc]
-issuer = "https://10.0.1.10"
+issuer = "https://neodns.example"
 client_id = "neodns"
-redirect_uri = "https://10.0.1.10:8444/v1/auth/callback"
-post_logout_redirect_uri = "https://10.0.1.10:8444/"
+redirect_uri = "https://neodns.example:8444/v1/auth/callback"
+post_logout_redirect_uri = "https://neodns.example:8444/"
 organization = "homelab"
 scopes = [
   "openid",
@@ -43,7 +42,7 @@ ttl_hours = 12
 
 [dns]
 snapshot_token_file = "/run/secrets/snapshot_token"
-bind_address = "10.0.1.10:5354"
+bind_address = "192.0.2.53:5354"
 
 [logging]
 filter = "neodns=info,tower_http=info"

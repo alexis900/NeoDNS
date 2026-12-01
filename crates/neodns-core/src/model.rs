@@ -102,7 +102,7 @@ pub struct NewRecord {
     pub port: Option<u16>,
 }
 
-/// Input for updating a record. The record type is immutable in 0.1.
+/// Input for updating a record. The record type is immutable in 0.2.
 #[derive(Debug, Clone)]
 pub struct RecordUpdate {
     /// Relative owner name.

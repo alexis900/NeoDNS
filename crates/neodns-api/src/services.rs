@@ -122,18 +122,30 @@ pub async fn services(
         .snapshots
         .load_for_engine(&state.config.dns_engine)
         .await?;
-    let records = snapshot.zones.iter().map(|zone| zone.records.len()).sum();
+    let organization_zones: Vec<_> = snapshot
+        .zones
+        .iter()
+        .filter(|zone| zone.organization_id == session.principal.organization_id)
+        .collect();
+    let records = organization_zones
+        .iter()
+        .map(|zone| zone.records.len())
+        .sum();
     let (publication, agent) = if session.principal.has(Permission::PublicationRead) {
         let summary = state
             .publications
             .summary(
                 &state.config.dns_engine,
+                session.principal.organization_id,
                 &snapshot.version,
-                snapshot.zones.len(),
+                organization_zones.len(),
             )
             .await?;
-        let mut zones = state.publications.zones(&state.config.dns_engine).await?;
-        for zone in &snapshot.zones {
+        let mut zones = state
+            .publications
+            .zones(&state.config.dns_engine, session.principal.organization_id)
+            .await?;
+        for zone in &organization_zones {
             if !zones.iter().any(|row| row.zone_id == zone.id) {
                 zones.push(ZonePublication {
                     zone_id: zone.id,
@@ -189,7 +201,7 @@ pub async fn services(
         snapshot: SnapshotStatusDto {
             configured: state.config.snapshot_token.is_some(),
             version: snapshot.version,
-            zones: snapshot.zones.len(),
+            zones: organization_zones.len(),
             records,
             endpoint: format!(
                 "{}/v1/dns/snapshot",

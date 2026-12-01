@@ -127,6 +127,7 @@ pub async fn retry(
     CurrentSession(session): CurrentSession,
 ) -> Result<StatusCode, ApiError> {
     session.principal.require(Permission::PublicationRetry)?;
+    crate::settings::require_control_organization(&state, &session)?;
     state
         .publications
         .request_refresh(&state.config.dns_engine)

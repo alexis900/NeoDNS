@@ -18,8 +18,8 @@ services:
     image: neodns-bind:test
     restart: unless-stopped
     ports:
-      - "10.0.1.10:5354:53/udp"
-      - "10.0.1.10:5354:53/tcp"
+      - "${NEO_DNS_BIND_ADDRESS:-127.0.0.1}:5354:53/udp"
+      - "${NEO_DNS_BIND_ADDRESS:-127.0.0.1}:5354:53/tcp"
     secrets:
       - source: rndc_key
         target: rndc.key
@@ -51,7 +51,7 @@ services:
     volumes:
       - ./agent.toml:/etc/neodns/agent.toml:ro
       - ./zones:/zones
-      - /home/amartinper/cert_generator/myCA/ca.crt:/run/ca/myhomeca.crt:ro
+      - ${NEO_DNS_CA_CERT:-/etc/ssl/certs/ca-certificates.crt}:/run/ca/myhomeca.crt:ro
     depends_on:
       - bind
     networks:

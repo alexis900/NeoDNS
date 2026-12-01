@@ -1,6 +1,6 @@
 # NeoDNS
 
-- **Versión:** 0.2.0
+- **Versión:** 0.2.1
 - **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat y configuración del motor
 - **Aplicación NeoID:** `neodns` en la organización `homelab`
 - **Licencia:** Apache-2.0
@@ -9,25 +9,27 @@ NeoDNS gestiona zonas y registros DNS del homelab. Delega identidad, autenticaci
 
 ## Despliegue LAN
 
-- **IP:** <https://10.0.1.10:8444>
-- **Nombre:** <https://neodns.home.arpa:8444> (requiere que el DNS interno publique el nombre)
-- **NeoID:** <https://10.0.1.10>
-- **Healthcheck:** <https://10.0.1.10:8444/healthz>
+Los valores concretos de host, IP, certificados y rutas son de tu entorno y no
+se versionan. El repositorio incluye plantillas:
 
-El acceso por IP no depende de DNS: el certificado incluye el SAN
-`IP:10.0.1.10`. El despliegue vive en `deploy/compose.lan.yaml` con PostgreSQL
-propio, Caddy y la consola compilada. La aplicación `neodns`, sus permisos, roles
-y cliente OAuth están registrados en NeoID (issue #72).
+- `deploy/neodns.lan.toml.example`: configuración de NeoDNS.
+- `deploy/compose.lan.yaml.example` y `deploy/Caddyfile.lan.example`: despliegue.
+- `deploy/bind-test/agent.toml.example`: configuración del agente BIND.
 
-La 0.1 es la base funcional: CRUD de zonas y registros con aislamiento por organización, permisos `neodns.*`, auditoría append-only y consola React sobre NeoUI. La integración con un motor DNS (PowerDNS, Technitium o BIND) es el objetivo de la 0.2; hasta entonces la base de datos de NeoDNS es la fuente de verdad y **no hay resolución DNS**.
+Sustituye los placeholders (`neodns.example`, `192.0.2.53`, `/ruta/a/...`) por
+tu host, IP y certificados reales. El acceso por IP requiere que el certificado
+incluya el SAN correspondiente. El despliegue vive en `deploy/compose.lan.yaml`
+con PostgreSQL propio, Caddy y la consola compilada.
 
-## Qué incluye la 0.1
+La 0.2 publica zonas en BIND 9 mediante un snapshot versionado y un agente que escribe los ficheros, valida, recarga y verifica el serial cargado. NeoDNS sigue siendo el plano de control: el motor DNS es un adaptador, y PowerDNS o un servidor propio pueden añadirse sin cambiar el modelo ni la API.
+
+## Qué incluye la 0.2
 
 - Login OIDC Authorization Code + PKCE contra NeoID, con `state`, `nonce`, validación del ID token y sesiones opacas en servidor.
 - Tokens de acceso y refresco cifrados con AES-256-GCM en la base de datos; el navegador solo recibe una cookie de sesión HttpOnly.
 - Renovación silenciosa con rotación del refresh token y actualización de permisos desde UserInfo.
 - Aislamiento multi-organización: la organización sale siempre de la sesión, nunca del cuerpo ni de la URL.
-- Permisos `neodns.zone.*`, `neodns.record.*`, `neodns.settings.*` y `neodns.admin` aplicados en backend.
+- Permisos `neodns.zone.*`, `neodns.record.*`, `neodns.settings.*`, `neodns.services.*`, `neodns.publication.*` y `neodns.admin` aplicados en backend.
 - CRUD de zonas y de registros A, AAAA, CNAME, MX, NS, SRV y TXT con validación DNS.
 - Auditoría append-only de cambios y de login/logout.
 - OpenAPI generado desde el código.
@@ -36,8 +38,12 @@ La 0.1 es la base funcional: CRUD de zonas y registros con aislamiento por organ
   `@neoui/tokens/theme-export`.
 - Contrato de snapshot DNS independiente del motor (`GET /v1/dns/snapshot`) y
   publicador de ficheros normalizados; BIND/PowerDNS se conectan como adaptadores.
-- Vista **Servicios** con estado del snapshot, endpoint y BIND de pruebas, más
-  botón de actualización.
+- Vista **Servicios** con estado del snapshot, publicación por zona, drift,
+  heartbeat y reintento, además de la configuración del motor (forwarders,
+  recursión, DNSSEC, escucha y transferencia).
+- Agente BIND con HTTPS obligatorio, reportes con reintento y timeout en
+  `rndc`, `named-checkzone` y `named-checkconf`.
+- Runbook de producción en `docs/production-bind.md`.
 
 ### Publicación DNS
 
@@ -51,7 +57,7 @@ Authorization: Bearer <NEO_DNS_SNAPSHOT_TOKEN>
 
 ```bash
 curl -H "Authorization: Bearer $NEO_DNS_SNAPSHOT_TOKEN" \
-  https://10.0.1.10:8444/v1/dns/snapshot
+  https://neodns.example:8444/v1/dns/snapshot
 ```
 
 El `version` es un hash del contenido y se envía como `ETag`; con
@@ -63,7 +69,7 @@ normalizados y un publicador falso para tests. BIND, PowerDNS o un servidor
 propio se añaden como adaptadores sin tocar el modelo ni la API.
 
 El agente BIND de pruebas vive en `deploy/bind-test/`: levanta BIND 9 aislado en
-`10.0.1.10:5354`, consume el snapshot y publica `test.home.arpa`.
+`192.0.2.53:5354`, consume el snapshot y publica `test.example`.
 
 ```toml
 [dns]

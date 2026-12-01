@@ -11,7 +11,7 @@
 - **La red** debe servir la consola por HTTPS. En producción la configuración
   falla si el issuer, la redirect URI o `public_url` no son HTTPS.
 
-## Controles de la 0.1
+## Controles de la 0.2
 
 | Control | Implementación |
 |---|---|
@@ -57,15 +57,28 @@
   `stale`. El reintento exige `neodns.publication.retry`.
 - La pestaña Servicios exige `neodns.services.read`; la publicación y el agente,
   `neodns.publication.read`; la configuración del motor, `settings.read` y
-  `settings.write`. Los ajustes se validan antes de publicarse y el agente los
-  valida otra vez con `named-checkconf`.
+  `settings.write`. Los ajustes globales y el reintento solo los puede usar la
+  organización de control (`oidc.organization`); el resto de organizaciones solo
+  ve sus propias zonas y publicaciones. Los ajustes se validan antes de
+  publicarse y el agente los valida otra vez con `named-checkconf`.
+- Dos organizaciones no pueden publicar zonas con el mismo nombre ni una zona
+  ancestro/descendiente de la otra; la publicación falla completa antes de
+  escribir ficheros para evitar que un tenant suplante el espacio de nombres de
+  otro.
 - El agente BIND corre sin privilegios, valida cada zona con `named-checkzone` y
   exige que `rndc zonestatus` confirme el serial antes de reportar `applied`.
+- El agente exige HTTPS para el token de servicio; `allow_insecure_http` es una
+  excepción explícita de desarrollo. Rechaza credenciales en la URL.
+- Un reporte de publicación fallido se reintenta con backoff acotado y el agente
+  no confirma el ETag hasta que el servidor lo acepta, de modo que un corte de
+  red no pierde el estado.
+- `rndc`, `named-checkzone` y `named-checkconf` se ejecutan con timeout y
+  `kill_on_drop` para que un proceso bloqueado no detenga al agente.
 - El adaptador debe rechazar nombres de zona duplicados entre organizaciones.
 - Rota el token como cualquier secreto: nuevo valor, reinicio y retirada del
   anterior.
 
-## Límites conocidos de la 0.1
+## Límites conocidos de la 0.2
 
 - **Revocación diferida:** la sesión local no consulta NeoID en cada petición.
   Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
@@ -79,12 +92,25 @@
   las sesiones. No hay versionado de clave.
 - **Sin step-up:** NeoDNS no exige un segundo factor reciente para operaciones
   destructivas. La política MFA se aplica en NeoID durante el login.
-- **Sin DNSSEC ni motor DNS:** la 0.1 no publica ni firma zonas.
+- **Sin firma DNSSEC:** 0.2 publica zonas y puede activar la validación DNSSEC
+  del motor, pero no gestiona claves ni firma zonas.
 - **Sin paginación:** las listas devuelven todos los elementos del tenant.
-- **Una sola instancia:** la renovación de sesión se serializa en memoria para
-  no reutilizar un refresh token rotado. Con varias réplicas haría falta un
-  bloqueo en base de datos o introspección; la 0.1 está pensada para una
-  instancia.
+- **Publicación fail-closed:** si una zona no valida o hay una colisión de
+  nombres, el agente no recarga ninguna zona y conserva el estado anterior de
+  BIND. Un tenant puede bloquear la publicación global hasta corregir su zona;
+  es el precio de no publicar un conjunto parcial o incoherente.
+- **Sin staging atómico:** el agente escribe los ficheros nuevos en el
+  directorio vivo antes de validarlos. BIND mantiene en memoria la versión
+  anterior, pero un reinicio del motor antes de corregir la zona cargaría el
+  conjunto inválido. Pendiente de directorio temporal + intercambio atómico.
+- **Snapshot vacío:** un snapshot con cero zonas borra los `.zone` publicados;
+  no hay comprobación de cordura por caída brusca del número de zonas.
+- **Token de servicio global:** da acceso de lectura al snapshot completo de
+  todas las organizaciones. No tiene rotación ni ámbito por motor.
+- **Una sola instancia:** la renovación de sesión se serializa con un lock en
+  memoria por sesión, y el mapa se poda cuando no hay esperas activas. Con
+  varias réplicas haría falta un bloqueo en base de datos o introspección;
+  0.2 está pensada para una instancia.
 
 ## Operación segura
 

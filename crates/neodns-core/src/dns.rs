@@ -1,6 +1,6 @@
 //! DNS name and record validation.
 //!
-//! 0.1 accepts ASCII names only. IDNA conversion is deliberately deferred: a
+//! 0.2 accepts ASCII names only. IDNA conversion is deliberately deferred: a
 //! punycode label entered by hand is accepted, Unicode is rejected so the
 //! stored value always matches what a DNS server sees.
 
@@ -15,7 +15,7 @@ pub const MAX_TTL: u32 = 604_800;
 /// Maximum TXT value length, in bytes.
 pub const MAX_TXT_BYTES: usize = 4_096;
 
-/// Record types supported by NeoDNS 0.1.
+/// Record types supported by NeoDNS 0.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RecordType {
@@ -222,6 +222,32 @@ pub fn validate_ttl(ttl: Option<u32>) -> Result<Option<u32>> {
     Ok(ttl)
 }
 
+/// Validates TXT rdata.
+///
+/// Policy: TXT values are printable text. Every C0 control byte (including CR,
+/// LF, CRLF and tab) and DEL is rejected so the value can never introduce a new
+/// line, directive or record in a zone file. Quotes and backslashes are allowed;
+/// the engine adapters are responsible for escaping them.
+pub fn validate_txt(value: &str) -> Result<()> {
+    if value.len() > MAX_TXT_BYTES {
+        return Err(DomainError::validation(format!(
+            "TXT values are limited to {MAX_TXT_BYTES} bytes"
+        )));
+    }
+    if let Some((offset, byte)) = value
+        .as_bytes()
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, byte)| *byte < 0x20 || *byte == 0x7f)
+    {
+        return Err(DomainError::validation(format!(
+            "TXT values cannot contain control characters (byte 0x{byte:02x} at offset {offset})"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates and normalizes the owner name and rdata of a record.
 pub fn validate_record(
     kind: RecordType,
@@ -301,16 +327,7 @@ pub fn validate_record(
             port: Some(port.ok_or_else(|| DomainError::validation("SRV records need a port"))?),
         },
         RecordType::Txt => {
-            if raw.len() > MAX_TXT_BYTES {
-                return Err(DomainError::validation(format!(
-                    "TXT values are limited to {MAX_TXT_BYTES} bytes"
-                )));
-            }
-            if raw.as_bytes().contains(&0) {
-                return Err(DomainError::validation(
-                    "TXT values cannot contain NUL bytes",
-                ));
-            }
+            validate_txt(raw)?;
             RecordData {
                 value: raw.to_owned(),
                 priority: None,
@@ -414,6 +431,47 @@ mod tests {
         assert!(validate_ttl(Some(MAX_TTL)).is_ok());
         assert!(validate_ttl(Some(MAX_TTL + 1)).is_err());
         assert!(validate_ttl(None).is_ok());
+    }
+
+    #[test]
+    fn txt_rejects_control_characters_and_line_breaks() {
+        for value in [
+            "line\rbreak",
+            "line\nbreak",
+            "line\r\nbreak",
+            "col\tumn",
+            "nul\0byte",
+            "escape\u{1b}[31m",
+        ] {
+            assert!(
+                validate_record(RecordType::Txt, "txt", value, None, None, None).is_err(),
+                "{value:?} should be rejected"
+            );
+        }
+        assert!(validate_record(RecordType::Txt, "txt", "", None, None, None).is_err());
+        assert!(validate_record(RecordType::Txt, "txt", "   ", None, None, None).is_err());
+    }
+
+    #[test]
+    fn txt_allows_quotes_backslashes_and_boundaries() {
+        for value in [
+            "hello world",
+            "say \"hi\"",
+            "back\\slash",
+            "ñandú",
+            &"x".repeat(MAX_TXT_BYTES),
+        ] {
+            assert!(
+                validate_record(RecordType::Txt, "txt", value, None, None, None).is_ok(),
+                "{value:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn txt_injection_is_rejected_before_the_adapter() {
+        let value = "ok\"\n@ IN A 203.0.113.7\n;";
+        assert!(validate_record(RecordType::Txt, "txt", value, None, None, None).is_err());
     }
 
     #[test]

@@ -19,6 +19,9 @@ pub enum ApiError {
     /// The caller lacks a permission.
     #[error("missing permission {0}")]
     Forbidden(String),
+    /// Installation-wide state is managed by the control organization.
+    #[error("operation reserved for the control organization")]
+    ControlOrganization,
     /// The resource does not exist in this tenant.
     #[error("resource not found")]
     NotFound,
@@ -60,7 +63,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, detail) = match &self {
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, self.to_string()),
-            Self::Csrf | Self::Forbidden(_) => (StatusCode::FORBIDDEN, self.to_string()),
+            Self::Csrf | Self::Forbidden(_) | Self::ControlOrganization => {
+                (StatusCode::FORBIDDEN, self.to_string())
+            }
             Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             Self::Validation(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             Self::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),

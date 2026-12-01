@@ -148,7 +148,7 @@ pub struct DnsConfig {
     /// File containing the token.
     #[serde(default)]
     pub snapshot_token_file: Option<String>,
-    /// Optional BIND test address shown in the console, for example `10.0.1.10:5354`.
+    /// Optional BIND test address shown in the console, for example `192.0.2.53:5354`.
     #[serde(default)]
     pub bind_address: Option<String>,
     /// Engine key used for publication status.
@@ -371,6 +371,7 @@ impl Config {
                 self.dns.engine.trim().to_owned()
             },
             agent_stale_seconds: self.dns.agent_stale_seconds.max(30),
+            control_organization: self.oidc.organization.clone(),
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),

@@ -101,12 +101,18 @@ impl LoginService {
         let verifier = String::from_utf8(verifier).map_err(|_| AuthError::Crypto)?;
         let tokens = self.oidc.exchange_code(code, &verifier, &nonce).await?;
         let userinfo = self.oidc.userinfo(&tokens.access_token).await?;
+        let userinfo_aal = userinfo.aal;
+        let userinfo_amr = userinfo.amr.clone();
         let mut principal =
             crate::oidc::principal_from_userinfo(userinfo, self.oidc.organization())?;
-        if let Some(aal) = tokens.aal {
+        // UserInfo is the authoritative, current assurance source. The ID token
+        // only fills gaps when UserInfo omits the claim.
+        if userinfo_aal.is_none()
+            && let Some(aal) = tokens.aal
+        {
             principal.aal = aal;
         }
-        if !tokens.amr.is_empty() {
+        if userinfo_amr.is_empty() && !tokens.amr.is_empty() {
             principal.amr.clone_from(&tokens.amr);
         }
         audit::insert_pool(

@@ -268,11 +268,17 @@ impl SessionService {
             .and_then(|oidc| oidc.logout_url(session.tokens.id_token.as_deref())))
     }
 
+    /// Returns the in-process refresh lock for a session.
+    ///
+    /// The map only holds a strong reference per entry, so entries with a
+    /// strong count of one have no waiter and can be pruned. This bounds growth
+    /// when sessions expire or are removed by `cleanup` without a logout.
     fn refresh_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
         let mut locks = self
             .refresh_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_unused_locks(&mut locks);
         locks.entry(session_id).or_default().clone()
     }
 
@@ -347,12 +353,17 @@ impl SessionService {
             }
             Err(error) => return Err(error),
         };
-        let next = principal_from_userinfo(info, Some(&principal.organization_slug))?;
-        let mut next = next;
-        // UserInfo does not carry `acr`/`amr`; keep the values validated from
-        // the ID token at login until the next interactive authorization.
-        next.aal = principal.aal;
-        next.amr.clone_from(&principal.amr);
+        let info_aal = info.aal;
+        let info_amr = info.amr.clone();
+        let mut next = principal_from_userinfo(info, Some(&principal.organization_slug))?;
+        // UserInfo is authoritative; keep the stored assurance only when the
+        // provider does not report it on refresh.
+        if info_aal.is_none() {
+            next.aal = principal.aal;
+        }
+        if info_amr.is_empty() {
+            next.amr.clone_from(&principal.amr);
+        }
         if next.organization_id != principal.organization_id {
             self.revoke(session_id, "organization changed").await;
             return Err(AuthError::Unauthenticated);
@@ -407,9 +418,29 @@ fn hash_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
+fn prune_unused_locks(locks: &mut HashMap<Uuid, Arc<Mutex<()>>>) {
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_refresh_locks_are_pruned() {
+        let mut locks: HashMap<Uuid, Arc<Mutex<()>>> = HashMap::new();
+        let idle = Uuid::now_v7();
+        locks.insert(idle, Arc::new(Mutex::new(())));
+        let busy = Uuid::now_v7();
+        let busy_lock = Arc::new(Mutex::new(()));
+        locks.insert(busy, busy_lock.clone());
+        prune_unused_locks(&mut locks);
+        assert!(!locks.contains_key(&idle));
+        assert!(locks.contains_key(&busy));
+        drop(busy_lock);
+        prune_unused_locks(&mut locks);
+        assert!(locks.is_empty());
+    }
 
     #[test]
     fn tokens_are_opaque_and_hashed() {

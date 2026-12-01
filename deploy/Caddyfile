@@ -2,7 +2,7 @@
 # `tls internal` uses Caddy's local CA; install it on clients or replace it with
 # an ACME configuration if the hostname is public.
 
-https://neodns.home.arpa {
+https://neodns.example {
 	tls internal
 	encode zstd gzip
 

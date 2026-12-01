@@ -5,7 +5,7 @@
 //! custom server. [`FilePublisher`] is the first adapter and writes a normalized
 //! zone set that any engine agent can consume.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,6 +156,32 @@ impl DnsPublisher for FilePublisher {
     }
 
     async fn apply(&self, snapshot: &Snapshot) -> PublishResult<ApplyReport> {
+        let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
+        for zone in &snapshot.zones {
+            if let Some(previous) = owners.insert(&zone.name, &zone.organization_slug) {
+                return Err(PublishError::Engine(format!(
+                    "duplicate zone name {:?} in organizations {:?} and {:?}; a DNS engine cannot serve two zones with the same name",
+                    zone.name, previous, zone.organization_slug
+                )));
+            }
+        }
+        // Delegation inside one organization is legitimate. Across tenants an
+        // ancestor/descendant pair would let one tenant become authoritative for
+        // names that belong to another, so the whole snapshot fails closed.
+        let zones = &snapshot.zones;
+        for (index, left) in zones.iter().enumerate() {
+            for right in &zones[index + 1..] {
+                if left.organization_slug == right.organization_slug {
+                    continue;
+                }
+                if is_subdomain(&left.name, &right.name) || is_subdomain(&right.name, &left.name) {
+                    return Err(PublishError::Engine(format!(
+                        "overlapping zone names {:?} and {:?} in organizations {:?} and {:?}; one tenant would shadow the other",
+                        left.name, right.name, left.organization_slug, right.organization_slug
+                    )));
+                }
+            }
+        }
         for zone in &snapshot.zones {
             for record in &zone.records {
                 if !self.capabilities().supports(record.record_type) {
@@ -289,14 +315,50 @@ fn finish_name(mut name: String) -> String {
     name
 }
 
+/// Quotes TXT rdata as one or more BIND character-strings.
+///
+/// Backslashes and quotes are escaped, control or non-ASCII bytes become
+/// decimal escapes (`\DDD`) and long values are split into chunks of at most
+/// 255 decoded bytes, the DNS character-string limit. No byte of the value can
+/// terminate the string or start a new record.
+/// Whether `child` is a proper subdomain of `parent`.
+fn is_subdomain(child: &str, parent: &str) -> bool {
+    child.len() > parent.len()
+        && child.ends_with(parent)
+        && child.as_bytes()[child.len() - parent.len() - 1] == b'.'
+}
+
 fn quote_txt(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    for (index, chunk) in bytes.chunks(255).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        for &byte in chunk {
+            match byte {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x20..=0x7e => out.push(char::from(byte)),
+                _ => {
+                    write!(&mut out, "\\{byte:03}").expect("write to string");
+                }
+            }
+        }
+        out.push('"');
+    }
+    out
 }
 
 /// Derives the SOA serial from a snapshot version.
 #[must_use]
 pub fn soa_serial(version: &str) -> u32 {
-    u32::from_str_radix(&version[..version.len().min(8)], 16)
+    let prefix: String = version.chars().take(8).collect();
+    u32::from_str_radix(&prefix, 16)
         .ok()
         .filter(|serial| *serial != 0)
         .unwrap_or(1)
@@ -399,6 +461,115 @@ mod tests {
         fs::write(&stale, "stale").unwrap();
         publisher.apply(&snapshot()).await.unwrap();
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn txt_quoting_cannot_break_the_zone_file() {
+        assert_eq!(quote_txt("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_txt("back\\slash"), "\"back\\\\slash\"");
+        assert_eq!(quote_txt("a\nb"), "\"a\\010b\"");
+        assert_eq!(quote_txt("a\rb"), "\"a\\013b\"");
+        assert_eq!(quote_txt("col\tb"), "\"col\\009b\"");
+        assert_eq!(quote_txt("ñ"), "\"\\195\\177\"");
+        assert!(!quote_txt("x\n@ IN A 203.0.113.7").contains('\n'));
+    }
+
+    #[test]
+    fn txt_quoting_respects_exact_chunk_boundaries() {
+        assert_eq!(quote_txt(&"x".repeat(255)).matches('"').count(), 2);
+        assert_eq!(quote_txt(&"x".repeat(256)).matches('"').count(), 4);
+        assert_eq!(quote_txt(&"x".repeat(4096)).matches('"').count(), 2 * 17);
+        let split = format!("{}ñ", "x".repeat(254));
+        let quoted = quote_txt(&split);
+        assert_eq!(quoted.matches('"').count(), 4);
+        assert!(quoted.ends_with("\\177\""));
+        assert!(quoted.contains("\\195\" \""));
+    }
+
+    #[test]
+    fn txt_quoting_splits_at_the_dns_string_limit() {
+        let quoted = quote_txt(&"x".repeat(256));
+        assert_eq!(quoted.matches('"').count(), 4);
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+        assert!(quoted.contains("\" \""));
+    }
+
+    #[tokio::test]
+    async fn duplicate_zone_names_are_rejected_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        );
+        publisher.apply(&snapshot()).await.unwrap();
+        let live = directory.path().join("zones/test.home.arpa.zone");
+        let before = std::fs::read_to_string(&live).unwrap();
+        let mut snapshot = snapshot();
+        let mut other = snapshot.zones[0].clone();
+        other.id = Uuid::now_v7();
+        other.organization_id = Uuid::now_v7();
+        other.organization_slug = "other".to_owned();
+        snapshot.zones.push(other);
+        let error = publisher.apply(&snapshot).await.unwrap_err();
+        assert!(error.to_string().contains("duplicate zone name"));
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), before);
+        snapshot.zones.pop();
+        publisher.apply(&snapshot).await.unwrap();
+    }
+
+    #[test]
+    fn soa_serial_handles_non_ascii_versions_without_panicking() {
+        assert_eq!(soa_serial("ááááááááá"), 1);
+        assert_eq!(soa_serial("0123456789abcdef"), 0x0123_4567);
+        assert_eq!(soa_serial("00000000"), 1);
+    }
+
+    #[test]
+    fn subdomain_detection_uses_labels() {
+        assert!(is_subdomain("app.example", "example"));
+        assert!(is_subdomain("a.b.example", "example"));
+        assert!(!is_subdomain("badexample", "example"));
+        assert!(!is_subdomain("example", "example"));
+        assert!(!is_subdomain("example", "app.example"));
+    }
+
+    #[tokio::test]
+    async fn overlapping_zone_names_across_organizations_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        );
+        let mut snapshot = snapshot();
+        snapshot.zones[0].name = "example".to_owned();
+        snapshot.zones[0].organization_slug = "alpha".to_owned();
+        let mut child = snapshot.zones[0].clone();
+        child.id = Uuid::now_v7();
+        child.name = "app.example".to_owned();
+        child.organization_slug = "beta".to_owned();
+        snapshot.zones.push(child);
+        let error = publisher.apply(&snapshot).await.unwrap_err();
+        assert!(error.to_string().contains("overlapping zone names"));
+        assert!(!directory.path().join("zones").exists());
+    }
+
+    #[tokio::test]
+    async fn delegation_inside_one_organization_is_allowed() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        );
+        let mut snapshot = snapshot();
+        snapshot.zones[0].name = "example".to_owned();
+        let mut child = snapshot.zones[0].clone();
+        child.id = Uuid::now_v7();
+        child.name = "app.example".to_owned();
+        snapshot.zones.push(child);
+        publisher.apply(&snapshot).await.unwrap();
     }
 
     #[tokio::test]

@@ -2,12 +2,28 @@
 
 use axum::Json;
 use axum::extract::State;
+use neodns_auth::AuthenticatedSession;
 use neodns_core::{Actor, Permission};
 
 use crate::auth::CurrentSession;
 use crate::dto::{SettingsDto, SettingsUpdateRequest};
 use crate::error::{ApiError, Problem};
 use crate::state::AppState;
+
+/// Installation-wide engine settings and retries belong to the deployment's
+/// control organization, not to any organization that happens to hold the
+/// permission.
+pub(crate) fn require_control_organization(
+    state: &AppState,
+    session: &AuthenticatedSession,
+) -> Result<(), ApiError> {
+    if let Some(control) = state.config.control_organization.as_deref()
+        && session.principal.organization_slug != control
+    {
+        return Err(ApiError::ControlOrganization);
+    }
+    Ok(())
+}
 
 /// Returns the settings published to the configured DNS engine.
 #[utoipa::path(
@@ -24,6 +40,7 @@ pub async fn get_settings(
     CurrentSession(session): CurrentSession,
 ) -> Result<Json<SettingsDto>, ApiError> {
     session.principal.require(Permission::SettingsRead)?;
+    require_control_organization(&state, &session)?;
     let settings = state.settings.load(&state.config.dns_engine).await?;
     Ok(Json(settings.into()))
 }
@@ -46,6 +63,7 @@ pub async fn update_settings(
     Json(body): Json<SettingsUpdateRequest>,
 ) -> Result<Json<SettingsDto>, ApiError> {
     session.principal.require(Permission::SettingsWrite)?;
+    require_control_organization(&state, &session)?;
     let actor = Actor {
         id: session.principal.subject_id,
         email: session.principal.email.clone(),

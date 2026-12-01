@@ -1,6 +1,6 @@
 # Registro en NeoID
 
-NeoDNS 0.1 no modifica NeoID. El alta de la aplicación, los permisos, los roles
+NeoDNS 0.2 no modifica NeoID. El alta de la aplicación, los permisos, los roles
 y el cliente OAuth se hace en NeoID siguiendo su consola y su documentación. El
 diseño de referencia vive en `NeoID/docs/applications/neodns.md`.
 
@@ -14,8 +14,8 @@ diseño de referencia vive en `NeoID/docs/applications/neodns.md`.
 | `access_policy` | `roles` |
 | `client_type` | `public` + PKCE |
 | `client_id` | `neodns` |
-| `redirect_uri` | `https://10.0.1.10:8444/v1/auth/callback` y `https://neodns.home.arpa:8444/v1/auth/callback` |
-| `post_logout_redirect_uri` | `https://10.0.1.10:8444/` y `https://neodns.home.arpa:8444/` |
+| `redirect_uri` | `https://neodns.example:8444/v1/auth/callback` |
+| `post_logout_redirect_uri` | `https://neodns.example:8444/` |
 
 En desarrollo, usa `http://localhost:8081/v1/auth/callback` y
 `http://localhost:8081/` y arranca NeoID con un issuer HTTP local. No se admiten
@@ -90,8 +90,8 @@ puede completar la autorización. Asigna los roles desde la consola de NeoID.
 
 En el despliegue LAN actual de NeoID: aplicación `neodns`, cliente `neodns`,
 roles `neodns-viewer/editor/admin` y `neodns-admin` asignado a los propietarios
-existentes. La consola se abre en `https://10.0.1.10:8444` (IP) o
-`https://neodns.home.arpa:8444` si el DNS interno publica el nombre.
+existentes. Sustituye `neodns.example` por el nombre o la IP reales de tu
+despliegue; ambos deben coincidir con el certificado y con `public_url`.
 
 ## Rotación del secreto
 

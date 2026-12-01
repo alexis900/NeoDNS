@@ -23,7 +23,7 @@
 - [ ] Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
   reconciliación de zonas.
 - [ ] Importación y exportación de zonas en formato BIND.
-- Estado de publicación por zona: `draft`, `published`, `error`.
+- Estado de publicación por zona: `pending`, `applied`, `failed`.
 - Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
 - Paginación y búsqueda en zonas, registros y auditoría.
 - Revalidación de sesión en cada petición o introspección, para revocación

@@ -272,16 +272,17 @@ impl PublicationService {
     }
 
     /// Lists the current publication status per zone for one engine.
-    pub async fn zones(&self, engine: &str) -> Result<Vec<ZonePublication>> {
+    pub async fn zones(&self, engine: &str, organization_id: Uuid) -> Result<Vec<ZonePublication>> {
         let rows = sqlx::query(
             "SELECT p.zone_id, z.name AS zone_name, p.state, p.version,
                     p.applied_at, p.error, p.updated_at
                FROM dns_publications p
                JOIN zones z ON z.id = p.zone_id
-              WHERE p.engine = $1
+              WHERE p.engine = $1 AND z.organization_id = $2
               ORDER BY lower(z.name)",
         )
         .bind(engine)
+        .bind(organization_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -305,15 +306,18 @@ impl PublicationService {
     pub async fn summary(
         &self,
         engine: &str,
+        organization_id: Uuid,
         snapshot_version: &str,
         total_zones: usize,
     ) -> Result<PublicationSummary> {
         let rows = sqlx::query(
-            "SELECT version, state, applied_at, error, updated_at
-               FROM dns_publications
-              WHERE engine = $1",
+            "SELECT p.version, p.state, p.applied_at, p.error, p.updated_at
+               FROM dns_publications p
+               JOIN zones z ON z.id = p.zone_id
+              WHERE p.engine = $1 AND z.organization_id = $2",
         )
         .bind(engine)
+        .bind(organization_id)
         .fetch_all(&self.pool)
         .await?;
 

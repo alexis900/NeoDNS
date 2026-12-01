@@ -177,9 +177,15 @@ DnsPublisher
   versión, no solo que `rndc` respondió.
 - El agente se ejecuta como UID `65532` y el volumen de zonas se prepara con ese
   propietario.
-- El snapshot es de instalación completa: incluye todas las organizaciones. El
-  adaptador debe detectar nombres de zona duplicados entre organizaciones antes
-  de publicar.
+- El snapshot es de instalación completa: incluye todas las organizaciones. Si
+  dos organizaciones usan el mismo nombre de zona, el publicador rechaza el
+  snapshot completo con `duplicate zone name` antes de escribir ficheros; no se
+  aplica una unicidad global en la base de datos porque el nombre solo colisiona
+  al publicar en un motor DNS concreto.
+- Los valores TXT solo admiten texto imprimible: los caracteres de control
+  (CR, LF, CRLF, tabulador, NUL, DEL) se rechazan en la validación del dominio y
+  el adaptador BIND escapa comillas, barras y bytes no imprimibles, además de
+  dividir en cadenas de 255 bytes.
 
 ## Auditoría
 

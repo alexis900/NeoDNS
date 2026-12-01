@@ -80,7 +80,7 @@ named-checkconf /etc/bind/named.conf
 ```
 
 BIND exige que el NS de cada zona tenga un A/AAAA resoluble. Si la zona usa un
-NS fuera de la zona (`ns1.test.home.arpa`), ese nombre debe existir en su propia
+NS fuera de la zona (`ns1.test.example`), ese nombre debe existir en su propia
 zona o en la recursión del resolvedor del cliente.
 
 ## 2. Preparar el directorio de zonas
@@ -146,10 +146,10 @@ La consola **Servicios** debe mostrar el agente con latido y `applied`.
 ## 5. Verificación funcional
 
 ```bash
-dig @10.0.1.10 example SOA +short
-dig @10.0.1.10 www.example A +short
-dig @10.0.1.10 example MX +short
-dig @10.0.1.10 noexiste.example A
+dig @192.0.2.53 example SOA +short
+dig @192.0.2.53 www.example A +short
+dig @192.0.2.53 example MX +short
+dig @192.0.2.53 noexiste.example A
 rndc zonestatus example
 ```
 

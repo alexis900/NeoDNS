@@ -43,7 +43,7 @@ services:
       - snapshot_token
     volumes:
       - ./neodns.lan.toml:/etc/neodns/neodns.lan.toml:ro
-      - /home/amartinper/cert_generator/myCA/ca.crt:/run/ca/myhomeca.crt:ro
+      - ${NEO_DNS_CA_CERT:-/etc/ssl/certs/ca-certificates.crt}:/run/ca/myhomeca.crt:ro
     depends_on:
       db:
         condition: service_healthy
@@ -52,7 +52,7 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     ports:
-      - "10.0.1.10:8444:8444"
+      - "${NEO_DNS_BIND_ADDRESS:-127.0.0.1}:8444:8444"
     volumes:
       - ./Caddyfile.lan:/etc/caddy/Caddyfile:ro
       - ../web/dist:/srv/web:ro

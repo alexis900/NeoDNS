@@ -21,6 +21,8 @@ pub struct ApiConfig {
     pub dns_bind_address: Option<String>,
     /// Engine key used for publication status, default `bind`.
     pub dns_engine: String,
+    /// Organization that owns installation-wide engine settings.
+    pub control_organization: Option<String>,
     /// Seconds without a heartbeat before the agent is considered stale.
     pub agent_stale_seconds: i64,
     /// Add `Secure` to cookies. Mandatory outside local development.
@@ -47,6 +49,7 @@ impl Default for ApiConfig {
             snapshot_token: None,
             dns_bind_address: None,
             dns_engine: "bind".to_owned(),
+            control_organization: None,
             agent_stale_seconds: 120,
             cookie_secure: false,
             session_cookie: "neodns_session".to_owned(),

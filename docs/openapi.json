@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.0"
+    "version": "0.2.1"
   },
   "paths": {
     "/healthz": {
@@ -1239,7 +1239,7 @@
           },
           "name": {
             "type": "string",
-            "description": "Absolute zone name, for example `home.arpa`."
+            "description": "Absolute zone name, for example `example.arpa`."
           }
         }
       },
@@ -1975,7 +1975,7 @@
       },
       "UpdateRecordRequest": {
         "type": "object",
-        "description": "Record update body. The type is immutable in 0.1.",
+        "description": "Record update body. The type is immutable in 0.2.",
         "required": [
           "value"
         ],

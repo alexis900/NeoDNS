@@ -32,7 +32,7 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// Every permission understood by NeoDNS 0.1.
+    /// Every permission understood by NeoDNS 0.2.
     pub const ALL: [Self; 10] = [
         Self::ZoneRead,
         Self::ZoneWrite,

@@ -46,7 +46,7 @@ impl From<Zone> for ZoneDto {
 /// Zone creation body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateZoneRequest {
-    /// Absolute zone name, for example `home.arpa`.
+    /// Absolute zone name, for example `example.arpa`.
     pub name: String,
     /// Optional description.
     #[serde(default)]
@@ -144,7 +144,7 @@ pub struct CreateRecordRequest {
     pub port: Option<u16>,
 }
 
-/// Record update body. The type is immutable in 0.1.
+/// Record update body. The type is immutable in 0.2.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateRecordRequest {
     /// Relative owner name.

@@ -20,7 +20,7 @@ use crate::settings::{EngineSettings, SettingsService};
 /// Complete DNS snapshot for one installation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// Content hash of `zones`. Stable while the records do not change.
+    /// Content hash of the zones and engine settings, used as ETag.
     pub version: String,
     /// Time the snapshot was generated.
     pub generated_at: DateTime<Utc>,
@@ -168,47 +168,60 @@ pub fn snapshot_version(zones: &[SnapshotZone]) -> String {
 
 fn snapshot_version_with(zones: &[SnapshotZone], settings: Option<&EngineSettings>) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"neodns-snapshot-v2");
+    hasher.update(b"neodns-snapshot-v3");
+    hash_len(&mut hasher, zones.len());
     for zone in zones {
         hasher.update(zone.id.as_bytes());
         hasher.update(zone.organization_id.as_bytes());
-        hasher.update(zone.organization_slug.as_bytes());
-        hasher.update(zone.name.as_bytes());
+        hash_str(&mut hasher, &zone.organization_slug);
+        hash_str(&mut hasher, &zone.name);
         hasher.update(zone.default_ttl.to_be_bytes());
+        hash_len(&mut hasher, zone.records.len());
         for record in &zone.records {
             hasher.update(record.id.as_bytes());
-            hasher.update(record.name.as_bytes());
-            hasher.update(record.record_type.as_str().as_bytes());
+            hash_str(&mut hasher, &record.name);
+            hash_str(&mut hasher, record.record_type.as_str());
             if let Some(ttl) = record.ttl {
                 hasher.update([1]);
                 hasher.update(ttl.to_be_bytes());
             } else {
                 hasher.update([0]);
             }
-            hasher.update(record.value.as_bytes());
+            hash_str(&mut hasher, &record.value);
             hasher.update(record.priority.unwrap_or(0).to_be_bytes());
             hasher.update(record.weight.unwrap_or(0).to_be_bytes());
             hasher.update(record.port.unwrap_or(0).to_be_bytes());
         }
     }
-    if let Some(settings) = settings {
-        hasher.update(settings.engine.as_bytes());
-        hasher.update([u8::from(settings.recursion)]);
-        hasher.update([u8::from(settings.dnssec_validation)]);
-        for value in &settings.forwarders {
-            hasher.update(value.as_bytes());
-            hasher.update([0]);
+    match settings {
+        Some(settings) => {
+            hasher.update([1]);
+            hash_str(&mut hasher, &settings.engine);
+            hasher.update([u8::from(settings.recursion)]);
+            hasher.update([u8::from(settings.dnssec_validation)]);
+            hash_list(&mut hasher, &settings.forwarders);
+            hash_list(&mut hasher, &settings.listen_addresses);
+            hash_list(&mut hasher, &settings.allow_transfer);
         }
-        for value in &settings.listen_addresses {
-            hasher.update(value.as_bytes());
-            hasher.update([0]);
-        }
-        for value in &settings.allow_transfer {
-            hasher.update(value.as_bytes());
-            hasher.update([0]);
-        }
+        None => hasher.update([0]),
     }
     hex::encode(hasher.finalize())
+}
+
+fn hash_len(hasher: &mut Sha256, len: usize) {
+    hasher.update((len as u64).to_be_bytes());
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hash_len(hasher, value.len());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_list(hasher: &mut Sha256, values: &[String]) {
+    hash_len(hasher, values.len());
+    for value in values {
+        hash_str(hasher, value);
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +263,62 @@ mod tests {
         let mut second = first.clone();
         second.records[0].value = "192.0.2.11".to_owned();
         assert_ne!(snapshot_version(&[first]), snapshot_version(&[second]));
+    }
+
+    #[test]
+    fn version_is_unambiguous_for_variable_fields() {
+        let base = SnapshotZone {
+            id: Uuid::now_v7(),
+            organization_id: Uuid::now_v7(),
+            organization_slug: "a".to_owned(),
+            name: "bc".to_owned(),
+            default_ttl: 300,
+            records: Vec::new(),
+        };
+        let mut other = base.clone();
+        other.organization_slug = "ab".to_owned();
+        other.name = "c".to_owned();
+        assert_ne!(
+            snapshot_version(std::slice::from_ref(&base)),
+            snapshot_version(&[other])
+        );
+
+        let mut first = base;
+        first.records.push(SnapshotRecord {
+            id: Uuid::now_v7(),
+            name: "ab".to_owned(),
+            record_type: RecordType::Txt,
+            ttl: None,
+            value: "c".to_owned(),
+            priority: None,
+            weight: None,
+            port: None,
+        });
+        let mut second = first.clone();
+        second.records[0].name = "a".to_owned();
+        second.records[0].value = "bc".to_owned();
+        assert_ne!(snapshot_version(&[first]), snapshot_version(&[second]));
+    }
+
+    #[test]
+    fn version_changes_with_engine_settings() {
+        let zones = [zone("home.arpa")];
+        let settings = |forwarders: Vec<String>| EngineSettings {
+            engine: "bind".to_owned(),
+            forwarders,
+            recursion: false,
+            dnssec_validation: true,
+            listen_addresses: Vec::new(),
+            allow_transfer: Vec::new(),
+            updated_at: None,
+        };
+        let first = snapshot_version_with(&zones, Some(&settings(vec!["8.8.8.8".to_owned()])));
+        let second = snapshot_version_with(&zones, Some(&settings(Vec::new())));
+        assert_ne!(first, second);
+        assert_ne!(
+            snapshot_version_with(&zones, None),
+            snapshot_version_with(&zones, Some(&settings(Vec::new())))
+        );
     }
 
     #[test]

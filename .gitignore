@@ -15,3 +15,11 @@
 *.pem
 .DS_Store
 /deploy/bind-test/zones/options.conf
+
+/deploy/neodns.lan.toml
+/deploy/bind-test/agent.toml
+
+/deploy/compose.lan.yaml
+/deploy/Caddyfile.lan
+/deploy/.env
+/deploy/bind-test/.env

@@ -1,12 +1,12 @@
 # NeoDNS -> BIND test agent.
 [agent]
-url = "https://10.0.1.10:8444"
+url = "https://neodns.example:8444"
 snapshot_token_file = "/run/secrets/snapshot_token"
 engine = "bind"
 zones_dir = "/zones"
 bind_zones_dir = "/zones/zones"
-primary_ns = "ns1.test.home.arpa"
-admin_email = "hostmaster.test.home.arpa"
+primary_ns = "ns1.test.example"
+admin_email = "hostmaster.test.example"
 rndc_binary = "/usr/sbin/rndc"
 checkzone_binary = "/usr/bin/named-checkzone"
 checkconf_binary = "/usr/bin/named-checkconf"
@@ -14,5 +14,8 @@ rndc_server = "bind"
 rndc_port = 953
 rndc_key_file = "/run/secrets/rndc.key"
 status_timeout_seconds = 5
+command_timeout_seconds = 30
+# Only for local development; HTTPS is required by default.
+allow_insecure_http = false
 interval_seconds = 15
 once = false

@@ -129,7 +129,7 @@ export function EngineSettingsCard({
         <TextField
           label={t('settings.listen')}
           hint={t('settings.listenHint')}
-          placeholder="10.0.1.10"
+          placeholder="192.0.2.53"
           value={listenAddresses}
           onChange={(event) => setListenAddresses(event.target.value)}
         />

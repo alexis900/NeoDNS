@@ -34,11 +34,11 @@ async fn pool() -> PgPool {
     pool
 }
 
-fn principal(organization_id: Uuid, permissions: &[&str]) -> Principal {
+fn principal_in(organization_id: Uuid, organization_slug: &str, permissions: &[&str]) -> Principal {
     Principal {
         subject_id: Uuid::now_v7(),
         organization_id,
-        organization_slug: "homelab".to_owned(),
+        organization_slug: organization_slug.to_owned(),
         display_name: Some("Test User".to_owned()),
         email: Some("test@example.com".to_owned()),
         permissions: permissions
@@ -74,6 +74,24 @@ async fn harness(permissions: &[&str]) -> Harness {
 }
 
 async fn harness_for_org(organization_id: Uuid, permissions: &[&str]) -> Harness {
+    harness_with(
+        organization_id,
+        "homelab",
+        permissions,
+        ApiConfig {
+            snapshot_token: Some("test-snapshot-token".to_owned()),
+            ..ApiConfig::default()
+        },
+    )
+    .await
+}
+
+async fn harness_with(
+    organization_id: Uuid,
+    organization_slug: &str,
+    permissions: &[&str],
+    config: ApiConfig,
+) -> Harness {
     let pool = pool().await;
     let sessions = Arc::new(SessionService::new(
         pool.clone(),
@@ -83,20 +101,12 @@ async fn harness_for_org(organization_id: Uuid, permissions: &[&str]) -> Harness
             ttl: chrono::Duration::hours(1),
         },
     ));
-    let principal = principal(organization_id, permissions);
+    let principal = principal_in(organization_id, organization_slug, permissions);
     let session = sessions
         .create(&principal, &tokens())
         .await
         .expect("cannot create session");
-    let state = AppState::new(
-        pool.clone(),
-        ApiConfig {
-            snapshot_token: Some("test-snapshot-token".to_owned()),
-            ..ApiConfig::default()
-        },
-        sessions,
-        None,
-    );
+    let state = AppState::new(pool.clone(), config, sessions, None);
     Harness {
         app: router(state),
         cookie: format!("neodns_session={}", session.session_token),
@@ -868,4 +878,103 @@ async fn services_sections_follow_permissions() {
         .call("POST", "/v1/dns/publications/retry", true, None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn installation_settings_are_limited_to_the_control_organization() {
+    let config = ApiConfig {
+        snapshot_token: Some("test-snapshot-token".to_owned()),
+        control_organization: Some("homelab".to_owned()),
+        ..ApiConfig::default()
+    };
+    let control = harness_with(Uuid::now_v7(), "homelab", ALL, config.clone()).await;
+    let (status, _) = control.call("GET", "/v1/settings/dns", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let other = harness_with(Uuid::now_v7(), "other", ALL, config).await;
+    let (status, _) = other.call("GET", "/v1/settings/dns", false, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = other
+        .call(
+            "PUT",
+            "/v1/settings/dns",
+            true,
+            Some(json!({
+                "forwarders": [],
+                "recursion": false,
+                "dnssec_validation": true,
+                "listen_addresses": [],
+                "allow_transfer": ["0.0.0.0/0"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = other
+        .call("POST", "/v1/dns/publications/retry", true, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn services_publication_is_scoped_to_the_session_organization() {
+    let alpha = harness(ALL).await;
+    let beta = harness_for_org(Uuid::now_v7(), ALL).await;
+    let (status, _) = alpha
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "alpha.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = beta
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "beta.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, snapshot, _) =
+        snapshot_call(alpha.app.clone(), Some("test-snapshot-token"), None).await;
+    let snapshot = snapshot.expect("snapshot");
+    let version = snapshot["version"].as_str().unwrap().to_owned();
+    let zones: Vec<Value> = snapshot["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| json!({ "zone_id": zone["id"], "state": "applied" }))
+        .collect();
+    assert_eq!(
+        publication_call(
+            alpha.app.clone(),
+            "test-snapshot-token",
+            json!({ "engine": "bind", "version": version, "zones": zones }),
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let viewer = harness_for_org(
+        alpha.organization_id,
+        &["neodns.services.read", "neodns.publication.read"],
+    )
+    .await;
+    let (status, services) = viewer.call("GET", "/v1/services", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let services = services.expect("services");
+    assert_eq!(services["snapshot"]["zones"], 1);
+    assert_eq!(services["publication"]["total_zones"], 1);
+    let names: Vec<_> = services["publication"]["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| zone["zone_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["alpha.arpa"]);
 }

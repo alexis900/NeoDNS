@@ -126,7 +126,7 @@ impl RecordService {
         Ok(record)
     }
 
-    /// Replaces the mutable fields of a record. The type is immutable in 0.1.
+    /// Replaces the mutable fields of a record. The type is immutable in 0.2.
     pub async fn update(
         &self,
         organization_id: Uuid,

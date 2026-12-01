@@ -6,6 +6,35 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Security
+
+- TXT: se rechazan CR, LF, CRLF, tabuladores, NUL, DEL y demás caracteres de
+  control; el adaptador escapa comillas, barras y bytes no imprimibles y divide
+  en cadenas de 255 bytes.
+- El agente exige HTTPS por defecto y rechaza credenciales en la URL. HTTP solo
+  con `allow_insecure_http = true` para desarrollo.
+- El hash del snapshot usa longitud por campo y recuentos, sin ambigüedades por
+  concatenación.
+
+### Fixed
+
+- Una colisión exacta o por solapamiento ancestro/descendiente de nombres de
+  zona entre organizaciones falla la publicación antes de escribir ficheros.
+- La configuración global del motor y el reintento están reservados a la
+  organización de control; Servicios filtra zonas y publicaciones por la
+  organización de la sesión.
+- El agente en modo `once` devuelve error si la sincronización falla, y el serial
+  SOA no hace *panic* con versiones no ASCII.
+- Los reportes de publicación se reintentan con backoff acotado y el agente no
+  confirma el ETag hasta que el servidor los acepta.
+- `rndc`, `named-checkzone` y `named-checkconf` tienen timeout y `kill_on_drop`.
+- El AAL y los métodos de autenticación de UserInfo prevalecen sobre el ID token.
+- El mapa de locks de renovación poda entradas sin esperas activas.
+- El submódulo NeoUI apunta a un commit accesible y el job de base de datos pasa
+  en una base vacía.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
@@ -14,7 +43,7 @@ Todas las versiones notables se documentan aquí. El formato sigue
   token de servicio, `ETag`/304 y versionado por hash de contenido.
 - Crate `neodns-dns` con el puerto `DnsPublisher`, `EngineCapabilities`,
   `FilePublisher` de zonas normalizadas y `FakePublisher` para tests.
-- Agente `neodns-bind-agent` y BIND 9 de pruebas en `10.0.1.10:5354`:
+- Agente `neodns-bind-agent` y BIND 9 de pruebas en `192.0.2.53:5354`:
   snapshot -> ficheros de zona -> `rndc reconfig`.
 - Endurecimiento del agente: `named-checkzone` antes de recargar, verificación
   del serial con `rndc zonestatus` y ejecución como UID `65532`.
@@ -56,8 +85,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
   registros, estados vacíos y de error.
 - Comandos `serve`, `migrate`, `cleanup`, `keygen` y `openapi`.
 - Despliegue con Docker Compose, PostgreSQL 17, Caddy y secretos por archivo.
-- Despliegue LAN con acceso por IP (`https://10.0.1.10:8444`) y por nombre
-  (`https://neodns.home.arpa:8444`), certificado con SAN IP y cliente público
+- Despliegue LAN con acceso por IP (`https://192.0.2.53:8444`) y por nombre
+  (por ejemplo `https://neodns.example:8444`), certificado con SAN IP y cliente público
   con PKCE registrado en NeoID.
 - Documentación de arquitectura, seguridad, operación, registro en NeoID y
   roadmap.

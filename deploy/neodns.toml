@@ -3,7 +3,7 @@
 
 [server]
 bind = "0.0.0.0:8081"
-public_url = "https://neodns.home.arpa"
+public_url = "https://neodns.example"
 cookie_secure = true
 post_login_redirect = "/"
 body_limit = 262144
@@ -13,11 +13,11 @@ url = "postgres://neodns:unused@db:5432/neodns"
 max_connections = 10
 
 [oidc]
-issuer = "https://id.home.arpa"
+issuer = "https://id.example"
 client_id = "neodns"
 client_secret_file = "/run/secrets/oidc_client_secret"
-redirect_uri = "https://neodns.home.arpa/v1/auth/callback"
-post_logout_redirect_uri = "https://neodns.home.arpa/"
+redirect_uri = "https://neodns.example/v1/auth/callback"
+post_logout_redirect_uri = "https://neodns.example/"
 organization = "homelab"
 scopes = [
   "openid",

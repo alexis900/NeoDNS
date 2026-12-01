@@ -4,7 +4,7 @@ NeoDNS gestiona zonas y registros DNS del homelab y delega identidad y permisos 
 
 ## Estado
 
-**0.2.0.** CRUD de zonas y registros, login OIDC, sesiones de servidor, permisos `neodns.*`, auditoría append-only, OpenAPI y consola. Incluye snapshot versionado, agente BIND 9 con `named-checkzone`/`named-checkconf`, publicación por zona, drift, historial, heartbeat, reintento y configuración del motor (forwarders, recursión, DNSSEC, escucha y transferencia). PowerDNS queda para una versión posterior.
+**0.2.1.** CRUD de zonas y registros, login OIDC, sesiones de servidor, permisos `neodns.*`, auditoría append-only, OpenAPI y consola. Incluye snapshot versionado, agente BIND 9 con `named-checkzone`/`named-checkconf`, publicación por zona, drift, historial, heartbeat, reintento y configuración del motor (forwarders, recursión, DNSSEC, escucha y transferencia). PowerDNS queda para una versión posterior.
 
 ## Reglas permanentes
 
@@ -38,7 +38,7 @@ Tests de base de datos:
 
 ```bash
 TEST_DATABASE_URL=postgres://neodns:neodns@localhost:5432/neodns \
-  cargo test -p neodns-api -p neodns-auth -- --ignored
+  cargo test -p neodns-api -p neodns-auth -- --ignored --test-threads=1
 ```
 
 - `sqlx::migrate!` embebe las migraciones en el binario: tras añadir o editar una migración, recompila.

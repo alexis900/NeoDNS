@@ -35,27 +35,33 @@ No publiques PostgreSQL ni el puerto interno del binario.
 ### Despliegue LAN actual (IP)
 
 ```bash
-cd /home/amartinper/NeoDNS
+cd <repo>
 mkdir -p deploy/secrets deploy/tls && chmod 700 deploy/secrets
 cargo run -q -p neodns-server -- keygen > deploy/secrets/session_key
 openssl rand -hex 24 > deploy/secrets/database_password
 printf 'postgres://neodns:%s@db:5432/neodns\n' \
   "$(cat deploy/secrets/database_password)" > deploy/secrets/database_url
-chmod 644 deploy/secrets/*   # Compose los monta y el contenedor corre como UID 65532
-cp /home/amartinper/cert_generator/certs/neodns.home.arpa/neodns.home.arpa.fullchain.crt \
-  deploy/tls/neodns.home.arpa.crt
-cp /home/amartinper/cert_generator/certs/neodns.home.arpa/neodns.home.arpa.key \
-  deploy/tls/neodns.home.arpa.key
-chmod 600 deploy/tls/neodns.home.arpa.key
+chmod 644 deploy/secrets/*   # bind mount: el contenedor no-root debe leerlos; el directorio es 0700
+cp deploy/neodns.lan.toml.example deploy/neodns.lan.toml
+cp deploy/compose.lan.yaml.example deploy/compose.lan.yaml
+cp deploy/Caddyfile.lan.example deploy/Caddyfile.lan
+printf 'NEO_DNS_BIND_ADDRESS=%s\nNEO_DNS_CA_CERT=%s\n' \
+  '<tu-ip>' '/ruta/a/tu-ca.crt' > deploy/.env
+# edita neodns.lan.toml, compose.lan.yaml y Caddyfile.lan con tus valores
+cp /ruta/a/neodns.example.fullchain.crt \
+  deploy/tls/neodns.example.crt
+cp /ruta/a/neodns.example.key \
+  deploy/tls/neodns.example.key
+chmod 600 deploy/tls/neodns.example.key
 docker compose -f deploy/compose.lan.yaml build
 docker compose -f deploy/compose.lan.yaml up -d db
 docker compose -f deploy/compose.lan.yaml run --rm neodns migrate
 docker compose -f deploy/compose.lan.yaml up -d neodns caddy
 ```
 
-La URL es `https://10.0.1.10:8444`. El navegador debe confiar en `MyHomeCA`.
-`deploy/neodns.lan.toml` fija el issuer `https://10.0.1.10` y la redirect URI
-`https://10.0.1.10:8444/v1/auth/callback`. El contenedor confía en la CA interna
+La URL es `https://neodns.example:8444`. El navegador debe confiar en la CA interna.
+`deploy/neodns.lan.toml` (copia de `neodns.lan.toml.example`) fija el issuer `https://neodns.example` y la redirect URI
+`https://neodns.example:8444/v1/auth/callback`. El contenedor confía en la CA interna
 mediante `SSL_CERT_FILE=/run/ca/myhomeca.crt`.
 
 ### Despliegue con secretos de producción
@@ -134,6 +140,11 @@ propósito.
 
 ### Configuración del motor
 
+La configuración del motor es de instalación: solo la organización de control
+(`oidc.organization`) puede leerla o cambiarla, y el reintento de publicación
+también está reservado a ella. La vista Servicios, en cambio, muestra solo las
+zonas y publicaciones de la organización de la sesión.
+
 La tarjeta **Configuración del motor DNS** publica estos ajustes en el snapshot:
 
 - **Forwarders**: IP o `IP:puerto`, separados por comas. Por defecto, vacío.
@@ -156,7 +167,7 @@ Configura la dirección del motor:
 
 ```toml
 [dns]
-bind_address = "10.0.1.10:5354"
+bind_address = "192.0.2.53:5354"
 ```
 
 Configura un token de servicio en `neodns.toml`:
@@ -170,7 +181,7 @@ El DNS de pruebas consume el snapshot:
 
 ```bash
 curl -fsS -H "Authorization: Bearer $(cat /run/secrets/snapshot_token)" \
-  https://10.0.1.10:8444/v1/dns/snapshot
+  https://neodns.example:8444/v1/dns/snapshot
 ```
 
 - `200` devuelve el snapshot y su `ETag`.
@@ -190,14 +201,15 @@ publiques en Internet ni lo expongas a través de un proxy sin autenticación.
 
 ```bash
 cd deploy/bind-test
+cp agent.toml.example agent.toml   # adapta url y rutas
 docker compose up -d --build
 docker compose ps
-dig @10.0.1.10 -p 5354 test.home.arpa SOA +short
-dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
+dig @192.0.2.53 -p 5354 test.example SOA +short
+dig @192.0.2.53 -p 5354 www.test.example A +short
 ```
 
-- DNS en `10.0.1.10:5354` (5353 está ocupado por mDNS).
-- Zona de prueba `test.home.arpa`.
+- DNS en `192.0.2.53:5354` (5353 está ocupado por mDNS).
+- Zona de prueba `test.example`.
 - El agente escribe `zones/` y ejecuta `rndc reconfig` + `rndc reload` sin shell.
 - Antes de recargar valida cada zona con `named-checkzone` y `options.conf` con
   `named-checkconf`.
@@ -210,10 +222,10 @@ dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
 ## Healthcheck
 
 ```bash
-curl -fsS https://neodns.home.arpa/healthz
+curl -fsS https://neodns.example/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.2.0"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.2.1"}` cuando PostgreSQL responde.
 
 ## Logs
 
@@ -245,5 +257,5 @@ Devuelve `200 {"status":"ok","version":"0.2.0"}` cuando PostgreSQL responde.
 
 ## Capacidad
 
-La 0.1 no pagina. Para miles de registros por zona, añade paginación antes de
+La 0.2 no pagina. Para miles de registros por zona, añade paginación antes de
 usarla como catálogo grande. El pool por defecto es de 10 conexiones.
