@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use fs2::FileExt as _;
 use neodns_core::{RecordType, Snapshot, SnapshotZone};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 /// Directory holding immutable, complete releases.
@@ -33,6 +34,10 @@ const CURRENT: &str = "current";
 const VERIFIED: &str = "verified";
 /// Marker written only after the engine accepted a release.
 const CONFIRMED: &str = "confirmed";
+/// Activation sequence marker inside each release.
+const SEQUENCE: &str = "sequence";
+/// Monotonic activation counter at the release-store root.
+const SEQUENCE_FILE: &str = ".sequence";
 /// Number of confirmed releases kept in addition to the active one.
 const RETAINED: usize = 2;
 
@@ -239,6 +244,58 @@ impl Drop for PublicationLock {
     }
 }
 
+/// Publisher operations that require holding the exclusive publication lock.
+///
+/// The guard is a capability: external consumers cannot call the mutating
+/// methods without obtaining it first.
+#[derive(Debug)]
+pub struct LockedPublisher<'a> {
+    inner: &'a FilePublisher,
+    _lock: PublicationLock,
+}
+
+impl LockedPublisher<'_> {
+    /// Creates the layout and repairs an interrupted publication.
+    pub fn recover(&self) -> PublishResult<Recovery> {
+        self.inner.recover()
+    }
+
+    /// Writes a complete candidate release.
+    pub fn stage(&self, snapshot: &Snapshot) -> PublishResult<PendingRelease> {
+        self.inner.stage(snapshot)
+    }
+
+    /// Discards a candidate that was never activated.
+    pub fn discard(&self, pending: &PendingRelease) -> PublishResult<()> {
+        self.inner.discard(pending)
+    }
+
+    /// Atomically points `current` at the candidate.
+    pub fn activate(&self, pending: &PendingRelease) -> PublishResult<Activation> {
+        self.inner.activate(pending)
+    }
+
+    /// Marks the release as verified by the engine.
+    pub fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
+        FilePublisher::mark_verified(activation)
+    }
+
+    /// Marks the release as accepted and prunes old releases.
+    pub fn confirm(&self, activation: &Activation) -> PublishResult<()> {
+        self.inner.confirm(activation)
+    }
+
+    /// Confirms the active release after a restart.
+    pub fn confirm_active(&self, expected_version: &str) -> PublishResult<()> {
+        self.inner.confirm_active(expected_version)
+    }
+
+    /// Restores the previous confirmed release.
+    pub fn rollback(&self, activation: &Activation) -> PublishResult<bool> {
+        self.inner.rollback(activation)
+    }
+}
+
 /// Writes the snapshot as BIND-style zone files plus a JSON manifest.
 #[derive(Debug, Clone)]
 pub struct FilePublisher {
@@ -268,6 +325,14 @@ impl FilePublisher {
         &self.root
     }
 
+    /// Acquires the lock and returns the only handle with mutating methods.
+    pub fn locked(&self) -> PublishResult<LockedPublisher<'_>> {
+        Ok(LockedPublisher {
+            inner: self,
+            _lock: self.lock()?,
+        })
+    }
+
     /// Acquires the exclusive publication lock.
     ///
     /// Returns [`PublishError::Busy`] instead of waiting so two agents never
@@ -284,7 +349,7 @@ impl FilePublisher {
     }
 
     /// Creates the directory layout and repairs an interrupted publication.
-    pub fn recover(&self) -> PublishResult<Recovery> {
+    fn recover(&self) -> PublishResult<Recovery> {
         self.initialize()?;
         let current = self.current_release();
         let mut restored = false;
@@ -314,12 +379,17 @@ impl FilePublisher {
         let active_version = active
             .as_ref()
             .and_then(|(_, directory)| read_manifest_version(directory).ok());
-        let active_verified = active
+        let active_integrity = active
             .as_ref()
-            .is_some_and(|(_, directory)| marker_matches(directory, VERIFIED));
-        let active_confirmed = active
-            .as_ref()
-            .is_some_and(|(_, directory)| marker_matches(directory, CONFIRMED));
+            .is_some_and(|(_, directory)| release_integrity_ok(directory));
+        let active_verified = active_integrity
+            && active
+                .as_ref()
+                .is_some_and(|(_, directory)| marker_matches(directory, VERIFIED));
+        let active_confirmed = active_integrity
+            && active
+                .as_ref()
+                .is_some_and(|(_, directory)| marker_matches(directory, CONFIRMED));
         Ok(Recovery {
             active_version,
             active_release: active_name,
@@ -338,7 +408,7 @@ impl FilePublisher {
     }
 
     /// Writes a complete candidate release without making it active.
-    pub fn stage(&self, snapshot: &Snapshot) -> PublishResult<PendingRelease> {
+    fn stage(&self, snapshot: &Snapshot) -> PublishResult<PendingRelease> {
         self.initialize()?;
         validate_snapshot(snapshot)?;
         let release_name = release_name(&snapshot.version);
@@ -368,9 +438,15 @@ impl FilePublisher {
         set_directory_mode(&zones_dir)?;
 
         let mut record_count = 0;
+        let mut files = BTreeMap::new();
         for zone in &snapshot.zones {
-            let path = zones_dir.join(format!("{}.zone", zone.name));
-            write_new_file(&path, self.render(zone).as_bytes())?;
+            let relative = format!("zones/{}.zone", zone.name);
+            let body = self.render(zone);
+            write_new_file(
+                &zones_dir.join(format!("{}.zone", zone.name)),
+                body.as_bytes(),
+            )?;
+            files.insert(relative, sha256_hex(body.as_bytes()));
             record_count += zone.records.len();
         }
         sync_directory(&zones_dir)?;
@@ -386,6 +462,7 @@ impl FilePublisher {
             "engine": self.engine(),
             "zones": snapshot.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
             "zone_serials": zone_serials,
+            "files": files,
             "records": record_count,
         });
         write_new_file(
@@ -397,7 +474,7 @@ impl FilePublisher {
     }
 
     /// Discards a candidate that was never activated.
-    pub fn discard(&self, pending: &PendingRelease) -> PublishResult<()> {
+    fn discard(&self, pending: &PendingRelease) -> PublishResult<()> {
         if pending.directory.parent() != Some(self.root.join(RELEASES).as_path()) {
             return Err(PublishError::Engine(
                 "refusing to discard a directory outside the release store".to_owned(),
@@ -422,7 +499,8 @@ impl FilePublisher {
     ///
     /// The previous release is preserved so [`Self::rollback`] can restore it
     /// until [`Self::confirm`] succeeds.
-    pub fn activate(&self, pending: &PendingRelease) -> PublishResult<Activation> {
+    fn activate(&self, pending: &PendingRelease) -> PublishResult<Activation> {
+        let sequence = self.next_sequence()?;
         if pending.directory.parent() != Some(self.root.join(RELEASES).as_path())
             || !pending.directory.is_dir()
         {
@@ -445,6 +523,7 @@ impl FilePublisher {
                 .filter(|(name, _)| current.as_ref().is_none_or(|(current, _)| current != name)),
         };
         self.set_current(&pending.release_name)?;
+        Self::write_sequence(&pending.directory, sequence)?;
         Ok(Activation {
             release_name: pending.release_name.clone(),
             directory: pending.directory.clone(),
@@ -454,7 +533,14 @@ impl FilePublisher {
     }
 
     /// Marks the release as verified by the engine.
-    pub fn mark_verified(&self, activation: &Activation) -> PublishResult<()> {
+    fn mark_verified(activation: &Activation) -> PublishResult<()> {
+        if !release_integrity_ok(&activation.directory)
+            || !manifest_has_file(&activation.directory, "named.conf")
+        {
+            return Err(PublishError::Engine(
+                "release files do not match the manifest hashes".to_owned(),
+            ));
+        }
         if let Some(existing) = marker_version(&activation.directory, VERIFIED)
             && existing != activation.version
         {
@@ -470,7 +556,11 @@ impl FilePublisher {
     ///
     /// Confirming is idempotent: an existing marker with the same version is
     /// valid. A marker with a different version is corruption and fails closed.
-    pub fn confirm(&self, activation: &Activation) -> PublishResult<()> {
+    fn confirm(&self, activation: &Activation) -> PublishResult<()> {
+        if Self::release_sequence(&activation.directory) == 0 {
+            let sequence = self.next_sequence()?;
+            Self::write_sequence(&activation.directory, sequence)?;
+        }
         match marker_version(&activation.directory, CONFIRMED) {
             Some(version) if version == activation.version => {}
             Some(version) => {
@@ -500,7 +590,7 @@ impl FilePublisher {
     ///
     /// This lets the agent finish a publication that was verified but not
     /// confirmed, without reloading BIND again.
-    pub fn confirm_active(&self, expected_version: &str) -> PublishResult<()> {
+    fn confirm_active(&self, expected_version: &str) -> PublishResult<()> {
         let Some((name, directory)) = self.current_release()? else {
             return Err(PublishError::Engine(
                 "there is no active release".to_owned(),
@@ -553,7 +643,7 @@ impl FilePublisher {
     /// Returns `true` when a previous release was restored and `false` when this
     /// was the first publication, in which case the validated release is left in
     /// place because there is nothing safer to return to.
-    pub fn rollback(&self, activation: &Activation) -> PublishResult<bool> {
+    fn rollback(&self, activation: &Activation) -> PublishResult<bool> {
         let Some((name, directory)) = &activation.previous else {
             return Ok(false);
         };
@@ -630,11 +720,53 @@ impl FilePublisher {
         // filesystem reports the same mtime for several releases.
         Ok(releases
             .into_iter()
-            .max_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)))
-            .map(|(name, directory, _)| (name, directory)))
+            .max_by(|left, right| {
+                left.2
+                    .cmp(&right.2)
+                    .then_with(|| left.3.cmp(&right.3))
+                    .then_with(|| left.0.cmp(&right.0))
+            })
+            .map(|(name, directory, _, _)| (name, directory)))
     }
 
-    fn confirmed_releases(&self) -> PublishResult<Vec<(String, PathBuf, std::time::SystemTime)>> {
+    fn next_sequence(&self) -> PublishResult<u64> {
+        let path = self.root.join(SEQUENCE_FILE);
+        let current = match fs::read_to_string(&path) {
+            Ok(value) => value.trim().parse::<u64>().unwrap_or(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(PublishError::Io(error)),
+        };
+        let next = current.saturating_add(1);
+        self.write_root_file(SEQUENCE_FILE, next.to_string().as_bytes())?;
+        Ok(next)
+    }
+
+    fn write_root_file(&self, name: &str, bytes: &[u8]) -> PublishResult<()> {
+        let temporary = self
+            .root
+            .join(format!(".{name}-{}", Uuid::now_v7().simple()));
+        write_new_file(&temporary, bytes)?;
+        fs::rename(&temporary, self.root.join(name))?;
+        sync_directory(&self.root)
+    }
+
+    fn write_sequence(directory: &Path, sequence: u64) -> PublishResult<()> {
+        let temporary = directory.join(format!(".{SEQUENCE}-{}", Uuid::now_v7().simple()));
+        write_new_file(&temporary, sequence.to_string().as_bytes())?;
+        fs::rename(&temporary, directory.join(SEQUENCE))?;
+        sync_directory(directory)
+    }
+
+    fn release_sequence(directory: &Path) -> u64 {
+        fs::read_to_string(directory.join(SEQUENCE))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn confirmed_releases(
+        &self,
+    ) -> PublishResult<Vec<(String, PathBuf, u64, std::time::SystemTime)>> {
         let mut releases = Vec::new();
         for entry in fs::read_dir(self.root.join(RELEASES))? {
             let entry = entry?;
@@ -647,7 +779,8 @@ impl FilePublisher {
                 continue;
             };
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-            releases.push((name.to_owned(), path, modified));
+            let sequence = Self::release_sequence(&path);
+            releases.push((name.to_owned(), path, sequence, modified));
         }
         Ok(releases)
     }
@@ -661,8 +794,8 @@ impl FilePublisher {
             keep.insert(previous.to_owned());
         }
         let mut confirmed = self.confirmed_releases()?;
-        confirmed.sort_by(|left, right| right.2.cmp(&left.2));
-        for (name, _, _) in confirmed.into_iter().take(RETAINED) {
+        confirmed.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.3.cmp(&left.3)));
+        for (name, _, _, _) in confirmed.into_iter().take(RETAINED) {
             keep.insert(name);
         }
         for entry in fs::read_dir(self.root.join(RELEASES))? {
@@ -903,6 +1036,48 @@ fn release_from_target(target: &Path) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn release_integrity_ok(directory: &Path) -> bool {
+    let Ok(raw) = fs::read(directory.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(files) = manifest.get("files").and_then(serde_json::Value::as_object) else {
+        // Releases written before file hashes existed cannot be checked.
+        return true;
+    };
+    files.iter().all(|(relative, expected)| {
+        let Some(expected) = expected.as_str() else {
+            return false;
+        };
+        let path = Path::new(relative);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return false;
+        }
+        fs::read(directory.join(path)).is_ok_and(|bytes| sha256_hex(&bytes) == expected)
+    })
+}
+
+fn manifest_has_file(directory: &Path, relative: &str) -> bool {
+    fs::read(directory.join("manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|manifest| manifest.get("files").cloned())
+        .and_then(|files| files.as_object().cloned())
+        .is_some_and(|files| files.contains_key(relative))
 }
 
 fn marker_version(directory: &Path, name: &str) -> Option<String> {
@@ -1367,6 +1542,51 @@ mod tests {
     }
 
     #[test]
+    fn release_integrity_detects_a_tampered_zone_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        assert!(release_integrity_ok(pending.directory()));
+        let zone = pending.zone_path("test.home.arpa");
+        fs::write(&zone, "tampered").unwrap();
+        assert!(!release_integrity_ok(pending.directory()));
+    }
+
+    #[test]
+    fn recovery_uses_the_persisted_activation_sequence_not_mtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+
+        // Make the older release look newer to the filesystem.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        fs::File::open(first_activation.directory())
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        fs::remove_file(directory.path().join(CURRENT)).unwrap();
+
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(recovery.active_version.as_deref(), Some("bbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn locked_guard_is_exclusive() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let _first = publisher.locked().unwrap();
+        assert!(publisher.locked().is_err());
+    }
+
+    #[test]
     fn only_one_publication_lock_is_granted() {
         let directory = tempfile::tempdir().unwrap();
         let publisher = publisher(directory.path());
@@ -1570,6 +1790,19 @@ mod tests {
         fs::set_permissions(&release, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.is_err());
         assert!(!publisher.recover().unwrap().active_confirmed);
+    }
+
+    #[test]
+    fn first_publication_has_no_rollback_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&pending).unwrap();
+        assert!(!publisher.rollback(&activation).unwrap());
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
     }
 
     #[test]

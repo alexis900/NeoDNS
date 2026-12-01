@@ -219,8 +219,11 @@ impl PublicationService {
     }
 
     /// Records a heartbeat and returns whether a refresh was requested.
+    ///
+    /// The read and the clear happen in one statement so a concurrent
+    /// `request_refresh` cannot be lost between them.
     pub async fn heartbeat(&self, engine: &str, agent_version: Option<&str>) -> Result<bool> {
-        let refresh: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        let requested: Option<DateTime<Utc>> = sqlx::query_scalar(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
                 created_at, updated_at
@@ -236,17 +239,22 @@ impl PublicationService {
         .bind(agent_version)
         .fetch_one(&self.pool)
         .await?;
-        let requested = refresh.flatten().is_some();
-        if requested {
+        if let Some(requested_at) = requested {
+            // Clear only the request we observed. A newer concurrent request
+            // keeps its timestamp and is returned by the next heartbeat.
             sqlx::query(
-                "UPDATE dns_agents SET refresh_requested_at = NULL, updated_at = now()
-                  WHERE engine = $1",
+                "UPDATE dns_agents
+                    SET refresh_requested_at = NULL, updated_at = now()
+                  WHERE engine = $1 AND refresh_requested_at = $2",
             )
             .bind(engine)
+            .bind(requested_at)
             .execute(&self.pool)
             .await?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(requested)
     }
 
     /// Requests a full refresh on the next heartbeat.

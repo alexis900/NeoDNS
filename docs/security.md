@@ -108,23 +108,22 @@
   Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
   local hasta que caduque el access token (10 minutos por defecto) y falle la
   renovación. La 0.2 puede añadir revalidación por UserInfo o introspección.
-- **Verificación de contenido:** el agente comprueba el serial SOA cargado y la
-  ausencia de zonas eliminadas, pero no compara hashes del fichero de zona ni
-  los ajustes del motor. Una modificación fuera de banda con el mismo serial no
-  se detecta.
-- **Fallo transitorio de `rndc`:** una recarga o verificación fallida provoca
-  rollback; no hay reintento a nivel de publicación. Un `rndc` lento puede
-  revertir una release válida.
-- **Orden de recuperación:** si `current` desaparece, la release confirmada más
-  reciente se elige por `mtime` con desempate por nombre. Relojes no monótonos o
-  `mtime` gruesos pueden elegir una release anterior.
-- **Integridad del manifiesto:** el manifiesto incluye versiones y seriales, pero
-  no hashes de cada fichero. Una release truncada fuera del flujo del agente no
-  se detecta por hash.
-- **Bloqueo advisory:** `flock` protege al agente y a `apply`, pero las
-  operaciones públicas de `FilePublisher` no exigen el token de bloqueo. No
-  protege frente a escrituras manuales ni frente a NFS/overlay que ignoren
-  `flock`.
+- **Verificación de contenido:** el agente comprueba el serial SOA cargado, la
+  ausencia de zonas eliminadas y los hashes del manifiesto (zonas y
+  `named.conf`). Los hashes prueban el contenido en disco, no lo que named tiene
+  en memoria; un cambio fuera de banda con el mismo serial sigue siendo
+  detectable solo si altera los ficheros.
+- **Fallo transitorio de `rndc`:** hay tres intentos con backoff para `reconfig`
+  y `reload`. Un fallo que dure más puede provocar rollback.
+- **Orden de recuperación:** las releases confirmadas se ordenan por una
+  secuencia persistida (`.sequence` y `sequence` por release), no por `mtime`;
+  las releases antiguas sin secuencia usan `mtime` como fallback.
+- **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero; una
+  release truncada o modificada se detecta antes de marcarla como verificada o
+  confirmada.
+- **Bloqueo advisory:** `flock` protege al agente y las operaciones que mutan el
+  almacén exigen un `LockedPublisher`. Sigue sin proteger frente a escrituras
+  manuales ni frente a NFS/overlay que ignoren `flock`.
 - **Restricción de login no retroactiva:** endurecer `oidc.organization_id` no
   revoca sesiones ya emitidas de otras organizaciones; siguen vigentes hasta que
   caduquen (12 h por defecto) o se revoquen en NeoID. No concede administración
