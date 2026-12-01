@@ -29,6 +29,13 @@ Todas las versiones notables se documentan aquí. El formato sigue
   snapshot actual.
 - Los errores globales de rollback/verificación no envían nombres de zonas de
   otras organizaciones; se reporta un texto genérico.
+- Recuperación ordenada por secuencia persistida en lugar de `mtime`.
+- Manifiesto con SHA-256 por fichero; `mark_verified` rechaza contenido alterado.
+- `LockedPublisher` obligatorio para mutar el almacén.
+- Reintentos acotados de `rndc reconfig` y `reload`.
+- Heartbeat y limpieza de `refresh_requested_at` sin perder peticiones
+  concurrentes.
+- Política explícita de primera publicación sin release previa.
 
 ### Added
 

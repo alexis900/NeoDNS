@@ -219,6 +219,13 @@ DnsPublisher
   serial en BIND y `confirmed` solo después. Ambos se validan contra el
   `manifest.json`; un marcador vacío o de otra versión no cuenta. `confirm` es
   idempotente y se escribe con archivo temporal + `rename` + `fsync`.
+- El manifiesto incluye SHA-256 por fichero (zonas y `named.conf`). Una release
+  con contenido alterado no se marca como verificada ni confirmada.
+- Las releases tienen una `sequence` persistida y la raíz un contador
+  `.sequence`; la recuperación ordena por esa secuencia, no por `mtime`. Las
+  releases antiguas sin secuencia usan `mtime` como fallback.
+- Las operaciones que mutan el almacén solo se exponen desde
+  `LockedPublisher`, que requiere el `flock` exclusivo.
 - Una release ya activa, verificada y con la misma versión no se vuelve a
   recargar: el agente confirma si falta y reenvía el reporte.
 - Los reportes se persisten antes de enviarse en `<zones>/.reports/` y solo se

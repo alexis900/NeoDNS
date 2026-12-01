@@ -14,6 +14,7 @@ use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{Activation, FilePublisher, PendingRelease, Recovery};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -259,8 +260,8 @@ async fn main() -> Result<()> {
 /// This runs even when NeoDNS is unreachable, so a restart after a crash leaves
 /// BIND pointing to the last confirmed release instead of a dangling symlink.
 async fn recover_at_startup(publisher: &FilePublisher, agent: &AgentConfig) -> Result<()> {
-    let _lock = publisher.lock()?;
-    let recovery = publisher.recover()?;
+    let locked = publisher.locked()?;
+    let recovery = locked.recover()?;
     ensure_current_conf(Path::new(&agent.zones_dir))?;
     if recovery.restored {
         warn!(
@@ -345,10 +346,10 @@ async fn publish(
     publisher: &FilePublisher,
     snapshot: &Snapshot,
 ) -> Result<()> {
-    let _lock = publisher
-        .lock()
+    let locked = publisher
+        .locked()
         .map_err(|error| anyhow::anyhow!("cannot acquire publication lock: {error}"))?;
-    let recovery = match publisher.recover() {
+    let recovery = match locked.recover() {
         Ok(recovery) => recovery,
         Err(error) => {
             report_generic_failure(client, base, token, agent, snapshot).await;
@@ -368,11 +369,11 @@ async fn publish(
         info!(version = %version, "active release detected");
     }
 
-    if apply_already_active(client, base, token, agent, publisher, &recovery, snapshot).await? {
+    if apply_already_active(client, base, token, agent, &locked, &recovery, snapshot).await? {
         return Ok(());
     }
 
-    let pending = match publisher.stage(snapshot) {
+    let pending = match locked.stage(snapshot) {
         Ok(pending) => pending,
         Err(error) => {
             report_generic_failure(client, base, token, agent, snapshot).await;
@@ -381,7 +382,7 @@ async fn publish(
     };
 
     if let Err(error) = write_named_conf(&pending, agent, snapshot) {
-        let _ = publisher.discard(&pending);
+        let _ = locked.discard(&pending);
         report_generic_failure(client, base, token, agent, snapshot).await;
         return Err(error).context("cannot render named.conf");
     }
@@ -389,7 +390,7 @@ async fn publish(
     let validation = match validate_candidate(agent, &pending, snapshot).await {
         Ok(validation) => validation,
         Err(error) => {
-            let _ = publisher.discard(&pending);
+            let _ = locked.discard(&pending);
             report_generic_failure(client, base, token, agent, snapshot).await;
             anyhow::bail!("configuration validation failed: {error}");
         }
@@ -401,21 +402,21 @@ async fn publish(
             .collect::<Vec<_>>()
             .join("; ");
         report_zone_failures(client, base, token, agent, snapshot, &validation).await;
-        let _ = publisher.discard(&pending);
+        let _ = locked.discard(&pending);
         anyhow::bail!("zone validation failed: {detail}");
     }
 
-    let activation = match publisher.activate(&pending) {
+    let activation = match locked.activate(&pending) {
         Ok(activation) => activation,
         Err(error) => {
-            let _ = publisher.discard(&pending);
+            let _ = locked.discard(&pending);
             report_generic_failure(client, base, token, agent, snapshot).await;
             return Err(error).context("cannot activate the release");
         }
     };
 
     if let Err(detail) = reconfig(agent).await {
-        let rollback = restore_previous(agent, publisher, &activation).await;
+        let rollback = restore_previous(agent, &locked, &activation).await;
         let message = combine_failure(&detail, &rollback);
         report_generic_failure(client, base, token, agent, snapshot).await;
         anyhow::bail!("rndc reconfig failed: {message}");
@@ -429,7 +430,7 @@ async fn publish(
         && let Some(previous) = activation.previous_directory()
         && let Err(detail) = verify_removed_zones(agent, previous, snapshot).await
     {
-        let rollback = restore_previous(agent, publisher, &activation).await;
+        let rollback = restore_previous(agent, &locked, &activation).await;
         let message = combine_failure(&detail, &rollback);
         report_generic_failure(client, base, token, agent, snapshot).await;
         anyhow::bail!("BIND still serves removed zones: {message}");
@@ -440,20 +441,20 @@ async fn publish(
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("; ");
-        let rollback = restore_previous(agent, publisher, &activation).await;
+        let rollback = restore_previous(agent, &locked, &activation).await;
         let message = combine_failure(&detail, &rollback);
         report_zone_failures(client, base, token, agent, snapshot, &failures).await;
         anyhow::bail!("BIND did not load every zone: {message}");
     }
 
-    if let Err(error) = publisher.mark_verified(&activation) {
-        let rollback = restore_previous(agent, publisher, &activation).await;
+    if let Err(error) = locked.mark_verified(&activation) {
+        let rollback = restore_previous(agent, &locked, &activation).await;
         let message = combine_failure(&format!("cannot persist verification: {error}"), &rollback);
         report_generic_failure(client, base, token, agent, snapshot).await;
         anyhow::bail!("cannot persist verification: {message}");
     }
-    if let Err(error) = publisher.confirm(&activation) {
-        let rollback = restore_previous(agent, publisher, &activation).await;
+    if let Err(error) = locked.confirm(&activation) {
+        let rollback = restore_previous(agent, &locked, &activation).await;
         let message = combine_failure(&format!("cannot persist confirmation: {error}"), &rollback);
         report_generic_failure(client, base, token, agent, snapshot).await;
         anyhow::bail!("cannot persist confirmation: {message}");
@@ -483,7 +484,7 @@ async fn apply_already_active(
     base: &str,
     token: &str,
     agent: &AgentConfig,
-    publisher: &FilePublisher,
+    locked: &neodns_dns::LockedPublisher<'_>,
     recovery: &Recovery,
     snapshot: &Snapshot,
 ) -> Result<bool> {
@@ -518,7 +519,7 @@ async fn apply_already_active(
         }
     }
     if !recovery.active_confirmed
-        && let Err(error) = publisher.confirm_active(&snapshot.version)
+        && let Err(error) = locked.confirm_active(&snapshot.version)
     {
         let detail = format!("cannot confirm the active release: {error}");
         report_generic_failure(client, base, token, agent, snapshot).await;
@@ -548,11 +549,18 @@ fn combine_failure(detail: &str, rollback: &std::result::Result<String, String>)
 }
 
 async fn reconfig(agent: &AgentConfig) -> std::result::Result<(), String> {
-    match rndc(agent, &["reconfig"]).await {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => Err(command_detail(&output)),
-        Err(error) => Err(format!("cannot execute rndc: {error}")),
+    let mut last = String::from("reconfig was not attempted");
+    for attempt in 0..COMMAND_ATTEMPTS {
+        match rndc(agent, &["reconfig"]).await {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => last = command_detail(&output),
+            Err(error) => last = format!("cannot execute rndc: {error}"),
+        }
+        if attempt + 1 < COMMAND_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+        }
     }
+    Err(last)
 }
 
 async fn reload_all(agent: &AgentConfig) -> std::result::Result<(), String> {
@@ -571,7 +579,7 @@ async fn reload_all(agent: &AgentConfig) -> std::result::Result<(), String> {
 /// the only configuration available and it passed validation.
 async fn restore_previous(
     agent: &AgentConfig,
-    publisher: &FilePublisher,
+    publisher: &neodns_dns::LockedPublisher<'_>,
     activation: &Activation,
 ) -> std::result::Result<String, String> {
     let restored = publisher
@@ -687,14 +695,23 @@ async fn reload_zones(
 ) -> std::collections::HashMap<Uuid, String> {
     let mut failures = std::collections::HashMap::new();
     for zone in &snapshot.zones {
-        match rndc(agent, &["reload", &zone.name]).await {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => {
-                failures.insert(zone.id, command_detail(&output));
+        let mut last = String::from("reload was not attempted");
+        let mut reloaded = false;
+        for attempt in 0..COMMAND_ATTEMPTS {
+            match rndc(agent, &["reload", &zone.name]).await {
+                Ok(output) if output.status.success() => {
+                    reloaded = true;
+                    break;
+                }
+                Ok(output) => last = command_detail(&output),
+                Err(error) => last = error.to_string(),
             }
-            Err(error) => {
-                failures.insert(zone.id, error.to_string());
+            if attempt + 1 < COMMAND_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
             }
+        }
+        if !reloaded {
+            failures.insert(zone.id, last);
         }
     }
     failures
@@ -962,6 +979,7 @@ struct PublicationZoneBody {
 }
 
 const REPORT_ATTEMPTS: u32 = 3;
+const COMMAND_ATTEMPTS: u32 = 3;
 
 fn report_directory(agent: &AgentConfig) -> std::path::PathBuf {
     Path::new(&agent.zones_dir).join(".reports")
@@ -1317,8 +1335,33 @@ fn write_named_conf(
     let path = pending.directory().join("named.conf");
     write_synced_file(&path, body.as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))?;
+    register_manifest_file(pending.directory(), "named.conf", body.as_bytes())?;
     sync_directory(pending.directory())
         .with_context(|| format!("cannot sync {}", pending.directory().display()))?;
+    Ok(())
+}
+
+fn register_manifest_file(directory: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+    let path = directory.join("manifest.json");
+    let raw = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&raw).with_context(|| format!("invalid {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let hash = hex::encode(hasher.finalize());
+    let files = manifest
+        .as_object_mut()
+        .and_then(|object| object.get_mut("files"))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| anyhow::anyhow!("manifest has no file map"))?;
+    files.insert(relative.to_owned(), serde_json::Value::String(hash));
+    write_synced_file(
+        &path,
+        serde_json::to_vec_pretty(&manifest)
+            .context("cannot encode manifest")?
+            .as_slice(),
+    )
+    .with_context(|| format!("cannot update {}", path.display()))?;
     Ok(())
 }
 
@@ -1415,7 +1458,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let snapshot = single_zone_snapshot();
-        let pending = publisher.stage(&snapshot).unwrap();
+        let pending = locked(&publisher).stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.bind_zones_dir = Some("/zones".to_owned());
         write_named_conf(&pending, &agent, &snapshot).unwrap();
@@ -1437,7 +1480,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let mut snapshot = single_zone_snapshot();
-        let pending = publisher.stage(&snapshot).unwrap();
+        let pending = locked(&publisher).stage(&snapshot).unwrap();
         let agent = agent_config();
         write_named_conf(&pending, &agent, &snapshot).unwrap();
         let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
@@ -1455,7 +1498,7 @@ mod tests {
             allow_transfer: vec!["10.0.0.0/8".to_owned()],
             updated_at: None,
         });
-        let pending = publisher
+        let pending = locked(&publisher)
             .stage(&snapshot_with_version(&snapshot, "settings"))
             .unwrap();
         write_named_conf(&pending, &agent, &snapshot).unwrap();
@@ -1507,6 +1550,10 @@ mod tests {
         assert!(validate_base_url("ftp://neodns.example", true).is_err());
         assert!(validate_base_url("https://user:pass@neodns.example", false).is_err());
         assert!(validate_base_url("not a url", false).is_err());
+    }
+
+    fn locked(publisher: &FilePublisher) -> neodns_dns::LockedPublisher<'_> {
+        publisher.locked().unwrap()
     }
 
     fn agent_config() -> AgentConfig {
@@ -1591,7 +1638,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let snapshot = single_zone_snapshot();
-        let pending = publisher.stage(&snapshot).unwrap();
+        let pending = locked(&publisher).stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
         agent.bind_zones_dir = None;
@@ -1695,14 +1742,15 @@ mod tests {
     async fn fast_path_reconfigures_bind_when_the_serial_no_longer_matches() {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let locked = publisher.locked().unwrap();
         let snapshot = single_zone_snapshot();
-        let pending = publisher.stage(&snapshot).unwrap();
+        let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
         write_named_conf(&pending, &agent, &snapshot).unwrap();
-        let activation = publisher.activate(&pending).unwrap();
-        publisher.mark_verified(&activation).unwrap();
-        publisher.confirm(&activation).unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
 
         let state = directory.path().join("rndc-state");
         let script_body = format!(
@@ -1716,14 +1764,14 @@ exit 0"#,
         );
         agent.rndc_binary = script(directory.path(), &script_body);
         let (base, captured) = capture_server().await;
-        let recovery = publisher.recover().unwrap();
+        let recovery = locked.recover().unwrap();
         assert!(recovery.active_verified);
         let handled = apply_already_active(
             &reqwest::Client::new(),
             &base,
             "token",
             &agent,
-            &publisher,
+            &locked,
             &recovery,
             &snapshot,
         )
@@ -1733,6 +1781,25 @@ exit 0"#,
         let body = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(body.contains("applied"));
         assert!(state.exists(), "the fake rndc must have been called");
+    }
+
+    #[tokio::test]
+    async fn reconfig_retries_transient_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("attempts");
+        let script_body = format!(
+            r#"if [ ! -f "{state}" ]; then echo 0 > "{state}"; fi
+n=$(cat "{state}")
+n=$((n + 1))
+echo "$n" > "{state}"
+if [ "$n" -lt 3 ]; then exit 1; fi
+exit 0"#,
+            state = state.display()
+        );
+        let mut agent = agent_config();
+        agent.rndc_binary = script(directory.path(), &script_body);
+        reconfig(&agent).await.expect("third attempt succeeds");
+        assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "3");
     }
 
     #[tokio::test]
