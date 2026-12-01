@@ -17,4 +17,4 @@ pub mod zones;
 
 pub use error::ApiError;
 pub use routes::router;
-pub use state::{ApiConfig, AppState};
+pub use state::{ApiConfig, AppState, ControlOrganization};

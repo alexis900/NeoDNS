@@ -6,6 +6,57 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Added
+
+- Tipos de registro CAA, PTR, TLSA, SSHFP y DS con validación canónica y
+  renderizado BIND.
+- Catálogo de tipos definido en código y expuesto en `GET /v1/record-types`; la
+  consola obtiene de ahí los tipos y los campos de prioridad, peso y puerto.
+- Tabla `record_type_settings` para ocultar u ordenar tipos por despliegue sin
+  tocar el frontend ni el código.
+- `PUT /v1/record-types/{code}` para activar o desactivar tipos; exige
+  `neodns.admin` y la organización de control. `include_disabled=true` permite
+  listar también los desactivados con el mismo permiso.
+- Serial SOA persistente y monotónico por zona (`zones.soa_serial`). Se
+  incrementa con cada cambio de zona o de sus registros, se publica en el SOA y
+  el agente lo verifica con `rndc zonestatus`.
+
+## [0.2.2] - 2026-12-01
+
+### Security
+
+- La organización de control es independiente de la organización OIDC:
+  `control.organization_id` autoriza las operaciones globales y el login ya no
+  concede administración. Sin ella, las operaciones globales fallan con `403`.
+- El login restringido por organización usa `oidc.organization_id` (UUID); el
+  slug solo se envía a NeoID.
+- El aislamiento multi-tenant y la detección de solapamientos usan
+  `organization_id`. Dos organizaciones con el mismo slug no se consideran el
+  mismo tenant y un cambio de slug no altera el snapshot ni el ETag.
+- Los errores de publicación que pueden contener datos de otro tenant se
+  reportan a la API con un texto genérico; el detalle queda en el log del agente.
+
+### Fixed
+
+- Publicación DNS transaccional: releases inmutables, validación completa antes
+  de activar, conmutación atómica de `current`, bloqueo entre agentes, rollback
+  y recuperación tras reinicio. Una release inválida no sustituye a la última
+  confirmada.
+- El agente valida el `named.conf` completo (bloque `options` y todas las zonas)
+  en lugar de un fragmento de opciones.
+- La recuperación prefiere la última release confirmada y repara `current` y
+  `current.conf` al arrancar; `named.conf` y los punteros se sincronizan a disco
+  antes de activar.
+
+### Changed
+
+- Producción exige `oidc.organization_id` y `control.organization_id`. Un
+  despliegue existente debe añadir ambos UUID antes de arrancar; un `[control]`
+  con solo slug se rechaza. Consulta `neodns.toml.example` y
+  `docs/operations.md`.
+- `named.conf` de BIND incluye únicamente `current.conf`; los antiguos
+  `zones.conf` y `options.conf` dejan de usarse.
+
 ## [0.2.1] - 2026-12-01
 
 ### Security

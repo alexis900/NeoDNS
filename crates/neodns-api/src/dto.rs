@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use neodns_auth::Principal;
 use neodns_core::{
-    AuditEvent, EngineSettings, Record, RecordType, SettingsUpdate, Snapshot, SnapshotRecord,
-    SnapshotZone, Zone,
+    AuditEvent, EngineSettings, Record, RecordType, RecordTypeInfo, SettingsUpdate, Snapshot,
+    SnapshotRecord, SnapshotZone, Zone,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -119,13 +119,51 @@ impl From<Record> for RecordDto {
     }
 }
 
+/// Record type catalogue entry.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecordTypeDto {
+    /// Wire code, for example `CAA`.
+    pub code: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Whether the editor must collect a priority.
+    pub uses_priority: bool,
+    /// Whether the editor must collect a weight.
+    pub uses_weight: bool,
+    /// Whether the editor must collect a port.
+    pub uses_port: bool,
+    /// Whether the type is enabled for new records.
+    pub enabled: bool,
+}
+
+impl From<RecordTypeInfo> for RecordTypeDto {
+    fn from(info: RecordTypeInfo) -> Self {
+        Self {
+            code: info.code,
+            description: info.description,
+            uses_priority: info.uses_priority,
+            uses_weight: info.uses_weight,
+            uses_port: info.uses_port,
+            enabled: info.enabled,
+        }
+    }
+}
+
+/// Record type visibility update.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateRecordTypeRequest {
+    /// Whether new records of this type may be created.
+    pub enabled: bool,
+}
+
 /// Record creation body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateRecordRequest {
     /// Relative owner name; empty or `@` means the zone apex.
     #[serde(default)]
     pub name: String,
-    /// One of A, AAAA, CNAME, MX, NS, SRV, TXT.
+    /// One of the enabled types returned by `GET /v1/record-types`.
     #[serde(rename = "type")]
     pub record_type: String,
     /// Optional TTL.
@@ -169,8 +207,13 @@ pub struct UpdateRecordRequest {
 /// Parses a wire record type.
 pub fn parse_record_type(value: &str) -> Result<RecordType, crate::error::ApiError> {
     RecordType::parse(value).ok_or_else(|| {
+        let expected = RecordType::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         crate::error::ApiError::Validation(format!(
-            "unsupported record type {value:?}; expected A, AAAA, CNAME, MX, NS, SRV or TXT"
+            "unsupported record type {value:?}; expected one of {expected}"
         ))
     })
 }
@@ -369,6 +412,8 @@ pub struct SnapshotZoneDto {
     pub name: String,
     /// Default TTL.
     pub default_ttl: u32,
+    /// Persistent SOA serial.
+    pub soa_serial: u32,
     /// Records.
     pub records: Vec<SnapshotRecordDto>,
 }
@@ -418,6 +463,7 @@ impl From<SnapshotZone> for SnapshotZoneDto {
             organization_slug: zone.organization_slug,
             name: zone.name,
             default_ttl: zone.default_ttl,
+            soa_serial: zone.soa_serial,
             records: zone
                 .records
                 .into_iter()

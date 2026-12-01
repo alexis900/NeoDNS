@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.1"
+    "version": "0.2.2"
   },
   "paths": {
     "/healthz": {
@@ -349,6 +349,108 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/record-types": {
+      "get": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Lists the enabled record types from the catalogue.",
+        "operationId": "list_record_types",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "description": "Include disabled types (control organization only)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RecordTypeDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/record-types/{code}": {
+      "put": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Enables or disables one record type.",
+        "operationId": "update_record_type",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Record type code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRecordTypeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordTypeDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1203,7 +1305,7 @@
           },
           "type": {
             "type": "string",
-            "description": "One of A, AAAA, CNAME, MX, NS, SRV, TXT."
+            "description": "One of the enabled types returned by `GET /v1/record-types`."
           },
           "value": {
             "type": "string",
@@ -1572,6 +1674,44 @@
           }
         }
       },
+      "RecordTypeDto": {
+        "type": "object",
+        "description": "Record type catalogue entry.",
+        "required": [
+          "code",
+          "description",
+          "uses_priority",
+          "uses_weight",
+          "uses_port",
+          "enabled"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Wire code, for example `CAA`."
+          },
+          "description": {
+            "type": "string",
+            "description": "Human-readable description."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the type is enabled for new records."
+          },
+          "uses_port": {
+            "type": "boolean",
+            "description": "Whether the editor must collect a port."
+          },
+          "uses_priority": {
+            "type": "boolean",
+            "description": "Whether the editor must collect a priority."
+          },
+          "uses_weight": {
+            "type": "boolean",
+            "description": "Whether the editor must collect a weight."
+          }
+        }
+      },
       "ServicesDto": {
         "type": "object",
         "description": "Snapshot and BIND service status.",
@@ -1937,6 +2077,7 @@
           "organization_slug",
           "name",
           "default_ttl",
+          "soa_serial",
           "records"
         ],
         "properties": {
@@ -1970,6 +2111,12 @@
               "$ref": "#/components/schemas/SnapshotRecordDto"
             },
             "description": "Records."
+          },
+          "soa_serial": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Persistent SOA serial.",
+            "minimum": 0
           }
         }
       },
@@ -2023,6 +2170,19 @@
             "format": "int32",
             "description": "SRV weight.",
             "minimum": 0
+          }
+        }
+      },
+      "UpdateRecordTypeRequest": {
+        "type": "object",
+        "description": "Record type visibility update.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether new records of this type may be created."
           }
         }
       },

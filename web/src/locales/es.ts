@@ -133,6 +133,9 @@ export const es = {
   'records.ttl.hint': 'Vacío para heredar el TTL de la zona.',
   'records.value.hint': 'IP, hostname o texto según el tipo.',
   'records.cname.hint': 'Un CNAME no puede convivir con otros registros del mismo nombre.',
+  'records.types.error': 'No se pudieron cargar los tipos de registro',
+  'records.extended.hint':
+    'Escribe el rdata completo, por ejemplo: 0 issue "letsencrypt.org" o 3 1 1 <hex>.',
   'error.load': 'No se pudieron cargar los datos',
   'error.save': 'No se pudo guardar',
   'error.delete': 'No se pudo eliminar',

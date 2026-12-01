@@ -131,6 +131,10 @@ pub async fn services(
         .iter()
         .map(|zone| zone.records.len())
         .sum();
+    // Heartbeat and BIND topology are installation-wide. Only the control
+    // organization sees them; every other organization sees its own zones and
+    // publications.
+    let is_control = crate::settings::require_control_organization(&state, &session).is_ok();
     let (publication, agent) = if session.principal.has(Permission::PublicationRead) {
         let summary = state
             .publications
@@ -161,40 +165,20 @@ pub async fn services(
         zones.sort_by(|left, right| left.zone_name.cmp(&right.zone_name));
         let mut publication = PublicationStatusDto::from(summary);
         publication.zones = zones.into_iter().map(ZonePublicationDto::from).collect();
-        let agent = state
-            .publications
-            .agent(&state.config.dns_engine)
-            .await?
-            .map(|agent| {
-                let heartbeat_stale = Utc::now()
-                    .signed_duration_since(agent.last_seen_at)
-                    .num_seconds()
-                    > state.config.agent_stale_seconds;
-                AgentStatusDto {
-                    engine: agent.engine,
-                    agent_version: agent.agent_version,
-                    last_seen_at: agent.last_seen_at,
-                    stale: heartbeat_stale,
-                    refresh_requested: agent.refresh_requested,
-                }
-            });
+        let agent = if is_control {
+            state
+                .publications
+                .agent(&state.config.dns_engine)
+                .await?
+                .map(|agent| agent_status(agent, state.config.agent_stale_seconds))
+        } else {
+            None
+        };
         (Some(publication), agent)
     } else {
         (None, None)
     };
-    let bind = match state.config.dns_bind_address.as_deref() {
-        Some(address) => {
-            let reachable =
-                tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(address))
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-            Some(BindStatusDto {
-                address: address.to_owned(),
-                reachable,
-            })
-        }
-        None => None,
-    };
+    let bind = bind_status(state.config.dns_bind_address.as_deref(), is_control).await;
     Ok(Json(ServicesDto {
         version: env!("CARGO_PKG_VERSION"),
         public_url: state.config.public_url.clone(),
@@ -212,4 +196,32 @@ pub async fn services(
         publication,
         agent,
     }))
+}
+
+fn agent_status(agent: neodns_core::AgentStatus, stale_seconds: i64) -> AgentStatusDto {
+    let heartbeat_stale = Utc::now()
+        .signed_duration_since(agent.last_seen_at)
+        .num_seconds()
+        > stale_seconds;
+    AgentStatusDto {
+        engine: agent.engine,
+        agent_version: agent.agent_version,
+        last_seen_at: agent.last_seen_at,
+        stale: heartbeat_stale,
+        refresh_requested: agent.refresh_requested,
+    }
+}
+
+async fn bind_status(address: Option<&str>, is_control: bool) -> Option<BindStatusDto> {
+    if !is_control {
+        return None;
+    }
+    let address = address?;
+    let reachable = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(address))
+        .await
+        .is_ok_and(|result| result.is_ok());
+    Some(BindStatusDto {
+        address: address.to_owned(),
+        reachable,
+    })
 }

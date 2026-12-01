@@ -16,9 +16,13 @@ neodns-bind-agent  ->  ficheros de zona  ->  rndc reload <zona>
 ```
 
 - NeoDNS nunca habla con BIND: solo sirve `GET /v1/dns/snapshot`.
-- El agente valida cada zona con `named-checkzone`, valida `options.conf` con
-  `named-checkconf`, recarga con `rndc reload <zona>` y confirma el serial con
-  `rndc zonestatus` antes de reportar `applied`.
+- El agente escribe una release candidata completa, valida cada zona con
+  `named-checkzone`, valida el `named.conf` generado con `named-checkconf`,
+  conmuta el symlink `current`, recarga con `rndc reload <zona>` y confirma el
+  serial con `rndc zonestatus` antes de reportar `applied`.
+- Si falla la activación, `rndc reconfig`, la recarga o la verificación, vuelve a
+  la release anterior y la recarga. La release anterior no se borra hasta
+  confirmar la nueva.
 - La publicación se guarda por `(engine, zone_id)`; el historial está en
   `dns_publication_events`.
 
@@ -34,39 +38,42 @@ neodns-bind-agent  ->  ficheros de zona  ->  rndc reload <zona>
 
 ## 1. Preparar BIND
 
-`/etc/bind/named.conf.local`:
+`/etc/bind/named.conf.local` solo incluye el conmutador. El agente genera el
+único bloque `options` y todas las zonas en `current.conf`; no declares otro
+bloque `options` en la configuración principal:
 
 ```bind
-include "/srv/neodns/zones/zones.conf";
-```
-
-`/etc/bind/named.conf.options` (mínimo). El agente genera `options.conf`; no
-dupliques `recursion`, `dnssec-validation`, `forwarders`, `listen-on` ni
-`allow-transfer` en el bloque principal:
-
-```bind
-options {
-    directory "/var/cache/bind";
-    listen-on-v6 { none; };
-    allow-query { any; };
-    include "/srv/neodns/zones/options.conf";
-};
+include "/srv/neodns/zones/current.conf";
 
 controls {
     inet 127.0.0.1 port 953 allow { 127.0.0.1; } keys { "rndc-key"; };
 };
 ```
 
-Los ajustes se editan en **Servicios → Configuración del motor DNS** y viajan en
-el snapshot:
+El agente genera algo equivalente a:
 
 ```bind
-// options.conf generado por el agente
-recursion no;
-dnssec-validation auto;
-forwarders { 8.8.8.8; };
-allow-transfer { none; };
+// current.conf generado por el agente
+options {
+    directory "/var/cache/bind";
+    listen-on-v6 { none; };
+    allow-query { any; };
+    recursion no;
+    dnssec-validation auto;
+    forwarders { 8.8.8.8; };
+    allow-transfer { none; };
+};
+zone "example" { type primary; file "/srv/neodns/zones/releases/<release>/zones/example.zone"; };
 ```
+
+`directory`, `listen-on-v6` y `allow-query` se configuran en el agente
+(`bind_directory`, `listen_on_v6`, `allow_query`). Los ajustes de forwarders,
+recursión, DNSSEC y transferencia se editan en **Servicios → Configuración del
+motor DNS** y viajan en el snapshot.
+
+`current.conf` es un symlink fijo a `current/named.conf`; la activación conmuta
+solo `current`. No edites ni enlaces manualmente `zones.conf` u `options.conf`:
+pertenecen al diseño anterior.
 
 Con `recursion yes` y `forwarders`, BIND actúa como resolver; un servidor
 autoritativo puro debe mantener `recursion no` y `forwarders` vacío.
@@ -87,14 +94,16 @@ zona o en la recursión del resolvedor del cliente.
 
 ```bash
 install -d -o 65532 -g 65532 -m 0755 /srv/neodns/zones
-install -d -o 65532 -g 65532 -m 0755 /srv/neodns/zones/zones
-: > /srv/neodns/zones/zones.conf
-chown 65532:65532 /srv/neodns/zones/zones.conf
+install -d -o 65532 -g 65532 -m 0755 /srv/neodns/zones/releases
 ```
 
-BIND debe poder leer los ficheros. Si BIND corre como `bind`, añade el grupo o
-usa una ACL de sistema; no des permiso de escritura a BIND sobre el directorio
-del agente.
+El agente crea `releases/<versión>-<uuid>/` (modo `0755`), los ficheros de zona y
+`named.conf` (`0644`), el symlink `current` y `current.conf`, y el bloqueo
+`.publish.lock` (`0600`). BIND debe poder leer ficheros y directorios. Si BIND
+corre como `bind`, añade el grupo o usa una ACL de sistema; no des permiso de
+escritura a BIND sobre el directorio del agente. `releases/` y `current` deben
+estar en el mismo filesystem: el cambio de symlink es un `rename(2)` atómico solo
+dentro del mismo directorio.
 
 ## 3. Configurar el agente
 
@@ -106,7 +115,10 @@ url = "https://neodns.example"
 snapshot_token_file = "/run/secrets/snapshot_token"
 engine = "bind"
 zones_dir = "/srv/neodns/zones"
-bind_zones_dir = "/srv/neodns/zones/zones"
+bind_zones_dir = "/srv/neodns/zones"
+bind_directory = "/var/cache/bind"
+listen_on_v6 = false
+allow_query = ["any"]
 primary_ns = "ns1.example"
 admin_email = "hostmaster.example"
 rndc_binary = "/usr/sbin/rndc"
@@ -173,15 +185,21 @@ El serial de `zonestatus` debe coincidir con el de `dig SOA`.
 | `failed` con `exit status: 1` | `named-checkzone` rechaza la zona | Revisar el registro en NeoDNS |
 | `failed` con `rndc reload failed` | BIND caído o clave inválida | Comprobar `rndc status` y `rndc.key` |
 | `failed` con `expected serial ... got ...` | BIND no cargó la zona | Revisar logs de BIND y permisos del fichero |
+| `failed` con `rollback: previous release restored` | La nueva release no fue aceptada | Corregir la zona; BIND sigue en la versión anterior |
+| `failed` con `rollback failed` | No se pudo restaurar la versión anterior | Revisar `current`, `releases/` y permisos; el candidato estaba validado |
 | `stale` | Agente parado o sin red | Arrancar el agente y revisar conectividad |
-| Sin zonas | `zones.conf` no incluido | Incluir el catálogo en `named.conf` |
+| Sin zonas | `current.conf` no incluido | Incluir `/srv/neodns/zones/current.conf` en `named.conf` |
 
-Para forzar una reaplicación completa:
+Para inspeccionar la versión activa:
 
 ```bash
-sudo rndc reconfig
-sudo rndc reload example
+readlink -f /srv/neodns/zones/current
+cat /srv/neodns/zones/current/manifest.json
 ```
+
+Para forzar una reaplicación completa, pide **Reintentar publicación** en NeoDNS
+o reinicia el agente; no borres `current` ni `releases/` a mano. Si el agente
+detecta un `current` roto, lo repara desde la release confirmada más reciente.
 
 ## 8. Rotación de secretos
 
@@ -194,21 +212,36 @@ sudo rndc reload example
 
 Cuando haya un secundario, añade `also-notify` y TSIG:
 
+Si el secundario lo mantiene otro BIND distinto del que incluye `current.conf`,
+puede usar la ruta estable del symlink (el agente no genera esta estrofa):
+
 ```bind
 zone "example" {
     type primary;
-    file "/srv/neodns/zones/zones/example.zone";
+    file "/srv/neodns/zones/current/zones/example.zone";
     also-notify { 10.0.1.11; };
     allow-transfer { key "transfer-key"; };
 };
 ```
 
-El catálogo lo genera el agente; no edites `zones.conf` a mano.
+No añadas esta estrofa al mismo `named.conf` que incluye `current.conf`: la zona
+ya está declarada allí y BIND la rechazaría por duplicada. El catálogo y las
+rutas de las zonas los genera el agente en `current.conf`; no edites
+`zones.conf` ni `current.conf` a mano.
 
 ## 10. Límites conocidos
 
 - El agente escribe ficheros y ejecuta `rndc` localmente; no hay API remota.
+- La atomicidad depende del filesystem: releases y `current` deben compartir
+  directorio y filesystem. La durabilidad ante corte de energía depende de
+  `fsync` del sistema de archivos.
+- La primera publicación no tiene versión anterior: si BIND rechaza la recarga,
+  el agente deja el candidato validado en disco y reporta el fallo.
+- Los ficheros de release antiguos se podan tras confirmar; se conservan la
+  activa y las confirmadas más recientes. No borres `releases/` durante una
+  publicación.
 - No hay DNSSEC automático: si se activa, las claves y la firma quedan fuera del
   agente.
-- No hay HA del propio agente: dos agentes con el mismo `engine` se pisarían el
-  estado. Para HA, usa un motor por nodo o un agente activo/pasivo.
+- No hay HA del propio agente: el `flock` evita publicaciones simultáneas en el
+  mismo volumen, pero dos agentes en hosts distintos con volúmenes separados no
+  coordinan entre sí. Para HA, usa un agente activo/pasivo o un motor por nodo.

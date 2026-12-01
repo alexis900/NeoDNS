@@ -6,7 +6,19 @@ services:
     command:
       - sh
       - -c
-      - "touch /zones/zones.conf && printf 'recursion no;\\ndnssec-validation auto;\\nallow-transfer { none; };\\n' > /zones/options.conf && chown -R 65532:65532 /zones"
+      - |
+        set -eu
+        rm -f /zones/zones.conf /zones/options.conf
+        mkdir -p /zones/releases
+        if [ ! -e /zones/current ]; then
+          release=/zones/releases/bootstrap-00000000000000000000000000000000
+          mkdir -p "$release/zones"
+          printf 'options {\n    directory "/var/cache/bind";\n    listen-on-v6 { none; };\n    allow-query { any; };\n    recursion no;\n    dnssec-validation auto;\n    allow-transfer { none; };\n};\n' > "$release/named.conf"
+          printf '{\n  "version": "bootstrap",\n  "zones": [],\n  "records": 0\n}\n' > "$release/manifest.json"
+          ln -sfn "releases/bootstrap-00000000000000000000000000000000" /zones/current
+          ln -sfn "current/named.conf" /zones/current.conf
+        fi
+        chown -R 65532:65532 /zones
     volumes:
       - ./zones:/zones
     restart: "no"

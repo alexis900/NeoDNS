@@ -61,6 +61,24 @@ pub struct Record {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Catalogue entry for a supported record type.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordTypeInfo {
+    /// Wire code, for example `CAA`.
+    pub code: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Whether the editor must collect a priority.
+    pub uses_priority: bool,
+    /// Whether the editor must collect a weight.
+    pub uses_weight: bool,
+    /// Whether the editor must collect a port.
+    pub uses_port: bool,
+    /// Whether the type is currently enabled for new records.
+    pub enabled: bool,
+}
+
 /// Input for creating a zone.
 #[derive(Debug, Clone)]
 pub struct NewZone {

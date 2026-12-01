@@ -1,5 +1,7 @@
 //! Record service.
 
+use std::collections::HashMap;
+
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -7,7 +9,7 @@ use uuid::Uuid;
 use crate::audit::{self, AuditEvent};
 use crate::dns::{RecordType, validate_record, validate_ttl};
 use crate::error::{DomainError, Result};
-use crate::model::{Actor, NewRecord, Record, RecordUpdate};
+use crate::model::{Actor, NewRecord, Record, RecordTypeInfo, RecordUpdate};
 use crate::zones::duplicate;
 
 /// CRUD operations over records, scoped to one organization.
@@ -21,6 +23,103 @@ impl RecordService {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Lists the enabled record types.
+    pub async fn types(&self) -> Result<Vec<RecordTypeInfo>> {
+        Ok(self
+            .all_types()
+            .await?
+            .into_iter()
+            .filter(|info| info.enabled)
+            .collect())
+    }
+
+    /// Lists every implemented type with its current visibility.
+    ///
+    /// The supported set and its metadata are defined in code; the database only
+    /// supplies optional visibility and ordering overrides.
+    pub async fn all_types(&self) -> Result<Vec<RecordTypeInfo>> {
+        let rows = sqlx::query("SELECT code, enabled, sort_order FROM record_type_settings")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut settings: HashMap<String, (bool, Option<i32>)> = HashMap::new();
+        for row in rows {
+            settings.insert(
+                row.try_get("code")?,
+                (row.try_get("enabled")?, row.try_get("sort_order")?),
+            );
+        }
+
+        let mut types: Vec<(i32, RecordTypeInfo)> = RecordType::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let (enabled, order) = settings.get(kind.as_str()).copied().unwrap_or((true, None));
+                let default_order = i32::try_from(index * 10).unwrap_or(i32::MAX);
+                (
+                    order.unwrap_or(default_order),
+                    RecordTypeInfo {
+                        code: kind.as_str().to_owned(),
+                        description: kind.description().to_owned(),
+                        uses_priority: kind.uses_priority(),
+                        uses_weight: kind.uses_weight(),
+                        uses_port: kind.uses_port(),
+                        enabled,
+                    },
+                )
+            })
+            .collect();
+        types.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.code.cmp(&right.1.code))
+        });
+        Ok(types.into_iter().map(|(_, info)| info).collect())
+    }
+
+    /// Enables or disables one record type for new records.
+    pub async fn set_type_enabled(
+        &self,
+        organization_id: Uuid,
+        organization_slug: &str,
+        actor: &Actor,
+        kind: RecordType,
+        enabled: bool,
+    ) -> Result<RecordTypeInfo> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO record_type_settings (code, enabled, updated_at)
+             VALUES ($1, $2, now())
+             ON CONFLICT (code)
+             DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+        )
+        .bind(kind.as_str())
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+        audit::insert(
+            &mut tx,
+            &AuditEvent::now(
+                organization_id,
+                organization_slug,
+                "record_type.updated",
+                "record_type",
+                Some(kind.as_str().to_owned()),
+            )
+            .with_actor(actor.id, actor.email.clone())
+            .with_details(json!({ "type": kind.as_str(), "enabled": enabled })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(RecordTypeInfo {
+            code: kind.as_str().to_owned(),
+            description: kind.description().to_owned(),
+            uses_priority: kind.uses_priority(),
+            uses_weight: kind.uses_weight(),
+            uses_port: kind.uses_port(),
+            enabled,
+        })
     }
 
     /// Lists the records of a zone, verifying the zone belongs to the tenant.
@@ -65,6 +164,17 @@ impl RecordService {
     ) -> Result<Record> {
         let mut tx = self.pool.begin().await?;
         let zone_name = zone_name(&mut tx, organization_id, zone_id).await?;
+        let disabled: Option<bool> =
+            sqlx::query_scalar("SELECT NOT enabled FROM record_type_settings WHERE code = $1")
+                .bind(input.record_type.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if disabled == Some(true) {
+            return Err(DomainError::validation(format!(
+                "record type {} is not enabled",
+                input.record_type.as_str()
+            )));
+        }
         let validated = validate_record(
             input.record_type,
             &input.name,
@@ -103,6 +213,7 @@ impl RecordService {
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| duplicate(error, "an identical record already exists".to_owned()))?;
+        bump_zone_serial(&mut tx, organization_id, zone_id).await?;
         let record = map_record(&row)?;
         audit::insert(
             &mut tx,
@@ -193,6 +304,7 @@ impl RecordService {
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| duplicate(error, "an identical record already exists".to_owned()))?;
+        bump_zone_serial(&mut tx, organization_id, zone_id).await?;
         let record = map_record(&row)?;
         audit::insert(
             &mut tx,
@@ -237,6 +349,7 @@ impl RecordService {
         .await?
         .ok_or(DomainError::NotFound)?;
         let record = map_record(&row)?;
+        bump_zone_serial(&mut tx, organization_id, record.zone_id).await?;
         audit::insert(
             &mut tx,
             &AuditEvent::now(
@@ -305,6 +418,24 @@ async fn zone_name(
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(DomainError::NotFound)
+}
+
+async fn bump_zone_serial(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: Uuid,
+    zone_id: Uuid,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE zones
+            SET soa_serial = (soa_serial + 1) % 4294967296,
+                updated_at = now()
+          WHERE id = $1 AND organization_id = $2",
+    )
+    .bind(zone_id)
+    .bind(organization_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 fn validate_full_name(name: &str, zone: &str) -> Result<()> {

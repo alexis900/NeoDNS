@@ -18,6 +18,8 @@ client_id = "neodns"
 redirect_uri = "https://neodns.example:8444/v1/auth/callback"
 post_logout_redirect_uri = "https://neodns.example:8444/"
 organization = "homelab"
+# Replace with the UUID NeoID reports as `org_id`.
+organization_id = "00000000-0000-0000-0000-000000000001"
 scopes = [
   "openid",
   "profile",
@@ -35,6 +37,11 @@ scopes = [
   "neodns.publication.retry",
   "neodns.admin",
 ]
+
+[control]
+# Global operations are authorized by this UUID, not by the slug.
+organization_id = "00000000-0000-0000-0000-000000000001"
+organization = "homelab"
 
 [sessions]
 key_file = "/run/secrets/session_key"

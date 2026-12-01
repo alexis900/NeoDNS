@@ -22,7 +22,9 @@ pub use dns::{
     validate_record,
 };
 pub use error::{DomainError, Result};
-pub use model::{Actor, NewRecord, NewZone, Record, RecordUpdate, Zone, ZoneUpdate};
+pub use model::{
+    Actor, NewRecord, NewZone, Record, RecordTypeInfo, RecordUpdate, Zone, ZoneUpdate,
+};
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use publications::{
     AgentStatus, PublicationReport, PublicationService, PublicationState, PublicationSummary,

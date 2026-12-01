@@ -4,7 +4,12 @@ url = "https://neodns.example:8444"
 snapshot_token_file = "/run/secrets/snapshot_token"
 engine = "bind"
 zones_dir = "/zones"
-bind_zones_dir = "/zones/zones"
+# Path where BIND sees the same volume. It defaults to zones_dir.
+bind_zones_dir = "/zones"
+# Base options written into the generated current.conf.
+bind_directory = "/var/cache/bind"
+listen_on_v6 = false
+allow_query = ["any"]
 primary_ns = "ns1.test.example"
 admin_email = "hostmaster.test.example"
 rndc_binary = "/usr/sbin/rndc"

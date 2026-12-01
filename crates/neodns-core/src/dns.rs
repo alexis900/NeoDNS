@@ -23,27 +23,42 @@ pub enum RecordType {
     A,
     /// IPv6 address.
     Aaaa,
+    /// Certificate Authority Authorization.
+    Caa,
     /// Canonical name.
     Cname,
+    /// Delegation signer.
+    Ds,
     /// Mail exchange.
     Mx,
     /// Name server.
     Ns,
+    /// Reverse mapping.
+    Ptr,
     /// Service locator.
     Srv,
+    /// SSH public key fingerprint.
+    Sshfp,
+    /// TLS certificate association.
+    Tlsa,
     /// Free-form text.
     Txt,
 }
 
 impl RecordType {
     /// Every supported record type.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 12] = [
         Self::A,
         Self::Aaaa,
+        Self::Caa,
         Self::Cname,
+        Self::Ds,
         Self::Mx,
         Self::Ns,
+        Self::Ptr,
         Self::Srv,
+        Self::Sshfp,
+        Self::Tlsa,
         Self::Txt,
     ];
 
@@ -53,10 +68,15 @@ impl RecordType {
         match self {
             Self::A => "A",
             Self::Aaaa => "AAAA",
+            Self::Caa => "CAA",
             Self::Cname => "CNAME",
+            Self::Ds => "DS",
             Self::Mx => "MX",
             Self::Ns => "NS",
+            Self::Ptr => "PTR",
             Self::Srv => "SRV",
+            Self::Sshfp => "SSHFP",
+            Self::Tlsa => "TLSA",
             Self::Txt => "TXT",
         }
     }
@@ -68,9 +88,46 @@ impl RecordType {
         Self::ALL.into_iter().find(|kind| kind.as_str() == upper)
     }
 
-    /// Whether the type is defined per record (SRV) instead of per name.
+    /// Whether the owner name may contain `_service` labels.
     #[must_use]
-    pub const fn is_service(self) -> bool {
+    pub const fn allows_underscore(self) -> bool {
+        matches!(self, Self::Srv | Self::Sshfp | Self::Tlsa)
+    }
+
+    /// Human-readable description used by the API and the console.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::A => "IPv4 address",
+            Self::Aaaa => "IPv6 address",
+            Self::Caa => "Certificate Authority Authorization",
+            Self::Cname => "Canonical name",
+            Self::Ds => "Delegation signer",
+            Self::Mx => "Mail exchange",
+            Self::Ns => "Name server",
+            Self::Ptr => "Reverse mapping",
+            Self::Srv => "Service locator",
+            Self::Sshfp => "SSH public key fingerprint",
+            Self::Tlsa => "TLS certificate association",
+            Self::Txt => "Free-form text",
+        }
+    }
+
+    /// Whether the editor must collect a priority.
+    #[must_use]
+    pub const fn uses_priority(self) -> bool {
+        matches!(self, Self::Mx | Self::Srv)
+    }
+
+    /// Whether the editor must collect a weight.
+    #[must_use]
+    pub const fn uses_weight(self) -> bool {
+        matches!(self, Self::Srv)
+    }
+
+    /// Whether the editor must collect a port.
+    #[must_use]
+    pub const fn uses_port(self) -> bool {
         matches!(self, Self::Srv)
     }
 }
@@ -154,7 +211,7 @@ pub fn normalize_record_name(input: &str, kind: RecordType) -> Result<String> {
             }
             continue;
         }
-        validate_label(label, kind.is_service())?;
+        validate_label(label, kind.allows_underscore())?;
     }
     Ok(value)
 }
@@ -248,6 +305,128 @@ pub fn validate_txt(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_caa(value: &str) -> Result<String> {
+    let mut parts = value.split_whitespace();
+    let flags = parts
+        .next()
+        .ok_or_else(|| DomainError::validation("CAA needs flags, tag and value"))?
+        .parse::<u8>()
+        .map_err(|_| DomainError::validation("CAA flags must be between 0 and 255"))?;
+    let tag = parts
+        .next()
+        .ok_or_else(|| DomainError::validation("CAA needs a tag"))?
+        .to_ascii_lowercase();
+    let value = parts.collect::<Vec<_>>().join(" ");
+    let value = value.trim().trim_matches('"');
+    if value.is_empty() {
+        return Err(DomainError::validation("CAA needs a value"));
+    }
+    if value.len() > 255 {
+        return Err(DomainError::validation(
+            "CAA values are limited to 255 bytes",
+        ));
+    }
+    if !matches!(
+        tag.as_str(),
+        "issue" | "issuewild" | "iodef" | "contactemail" | "contactphone" | "issuemail" | "tbs"
+    ) {
+        return Err(DomainError::validation(format!("unknown CAA tag {tag:?}")));
+    }
+    if value.chars().any(|character| {
+        !character.is_ascii()
+            || character.is_ascii_control()
+            || matches!(character, '"' | '\\' | ';')
+    }) {
+        return Err(DomainError::validation(
+            "CAA value contains characters that cannot be published safely",
+        ));
+    }
+    Ok(format!("{flags} {tag} \"{value}\""))
+}
+
+fn validate_hex(value: &str, field: &str, max_bytes: usize) -> Result<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty()
+        || !value.len().is_multiple_of(2)
+        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(DomainError::validation(format!(
+            "{field} must be an even-length hexadecimal string"
+        )));
+    }
+    if value.len() / 2 > max_bytes {
+        return Err(DomainError::validation(format!(
+            "{field} is longer than {max_bytes} bytes"
+        )));
+    }
+    Ok(value)
+}
+
+fn number_field(value: &str, field: &str) -> Result<u32> {
+    value
+        .parse()
+        .map_err(|_| DomainError::validation(format!("{field} must be a number")))
+}
+
+fn validate_tlsa(value: &str) -> Result<String> {
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() != 4 {
+        return Err(DomainError::validation(
+            "TLSA needs usage, selector, matching type and certificate data",
+        ));
+    }
+    let usage = number_field(fields[0], "TLSA usage")?;
+    let selector = number_field(fields[1], "TLSA selector")?;
+    let matching = number_field(fields[2], "TLSA matching type")?;
+    if usage > 3 || selector > 1 || matching > 2 {
+        return Err(DomainError::validation(
+            "TLSA usage, selector or matching type is out of range",
+        ));
+    }
+    let data = validate_hex(fields[3], "TLSA certificate data", 255)?;
+    Ok(format!("{usage} {selector} {matching} {data}"))
+}
+
+fn validate_sshfp(value: &str) -> Result<String> {
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() != 3 {
+        return Err(DomainError::validation(
+            "SSHFP needs algorithm, fingerprint type and fingerprint",
+        ));
+    }
+    let algorithm = number_field(fields[0], "SSHFP algorithm")?;
+    let fingerprint_type = number_field(fields[1], "SSHFP fingerprint type")?;
+    if !(1..=4).contains(&algorithm) || !(1..=2).contains(&fingerprint_type) {
+        return Err(DomainError::validation(
+            "SSHFP algorithm or fingerprint type is out of range",
+        ));
+    }
+    let fingerprint = validate_hex(fields[2], "SSHFP fingerprint", 64)?;
+    Ok(format!("{algorithm} {fingerprint_type} {fingerprint}"))
+}
+
+fn validate_ds(value: &str) -> Result<String> {
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() != 4 {
+        return Err(DomainError::validation(
+            "DS needs key tag, algorithm, digest type and digest",
+        ));
+    }
+    let key_tag = number_field(fields[0], "DS key tag")?;
+    let algorithm = number_field(fields[1], "DS algorithm")?;
+    let digest_type = number_field(fields[2], "DS digest type")?;
+    if key_tag > u32::from(u16::MAX)
+        || !(1..=255).contains(&algorithm)
+        || !(1..=4).contains(&digest_type)
+    {
+        return Err(DomainError::validation(
+            "DS key tag, algorithm or digest type is out of range",
+        ));
+    }
+    let digest = validate_hex(fields[3], "DS digest", 64)?;
+    Ok(format!("{key_tag} {algorithm} {digest_type} {digest}"))
+}
+
 /// Validates and normalizes the owner name and rdata of a record.
 pub fn validate_record(
     kind: RecordType,
@@ -267,47 +446,6 @@ pub fn validate_record(
         return Err(DomainError::validation("record value is required"));
     }
     let data = match kind {
-        RecordType::A => {
-            let address: Ipv4Addr = raw
-                .parse()
-                .map_err(|_| DomainError::validation("A records need a valid IPv4 address"))?;
-            RecordData {
-                value: address.to_string(),
-                priority: None,
-                weight: None,
-                port: None,
-            }
-        }
-        RecordType::Aaaa => {
-            let address: Ipv6Addr = raw
-                .parse()
-                .map_err(|_| DomainError::validation("AAAA records need a valid IPv6 address"))?;
-            RecordData {
-                value: address.to_string(),
-                priority: None,
-                weight: None,
-                port: None,
-            }
-        }
-        RecordType::Cname => {
-            if name == "@" {
-                return Err(DomainError::validation(
-                    "a CNAME cannot live at the zone apex",
-                ));
-            }
-            RecordData {
-                value: normalize_hostname(raw)?,
-                priority: None,
-                weight: None,
-                port: None,
-            }
-        }
-        RecordType::Ns => RecordData {
-            value: normalize_hostname(raw)?,
-            priority: None,
-            weight: None,
-            port: None,
-        },
         RecordType::Mx => RecordData {
             value: normalize_hostname(raw)?,
             priority: Some(
@@ -326,17 +464,54 @@ pub fn validate_record(
             ),
             port: Some(port.ok_or_else(|| DomainError::validation("SRV records need a port"))?),
         },
-        RecordType::Txt => {
-            validate_txt(raw)?;
-            RecordData {
-                value: raw.to_owned(),
-                priority: None,
-                weight: None,
-                port: None,
-            }
-        }
+        _ => plain_record_data(kind, &name, raw)?,
     };
     Ok(ValidatedRecord { name, data })
+}
+
+fn plain_record_data(kind: RecordType, name: &str, raw: &str) -> Result<RecordData> {
+    let value = match kind {
+        RecordType::A => {
+            let address: Ipv4Addr = raw
+                .parse()
+                .map_err(|_| DomainError::validation("A records need a valid IPv4 address"))?;
+            address.to_string()
+        }
+        RecordType::Aaaa => {
+            let address: Ipv6Addr = raw
+                .parse()
+                .map_err(|_| DomainError::validation("AAAA records need a valid IPv6 address"))?;
+            address.to_string()
+        }
+        RecordType::Caa => validate_caa(raw)?,
+        RecordType::Cname => {
+            if name == "@" {
+                return Err(DomainError::validation(
+                    "a CNAME cannot live at the zone apex",
+                ));
+            }
+            normalize_hostname(raw)?
+        }
+        RecordType::Ds => validate_ds(raw)?,
+        RecordType::Ns | RecordType::Ptr => normalize_hostname(raw)?,
+        RecordType::Sshfp => validate_sshfp(raw)?,
+        RecordType::Tlsa => validate_tlsa(raw)?,
+        RecordType::Txt => {
+            validate_txt(raw)?;
+            raw.to_owned()
+        }
+        RecordType::Mx | RecordType::Srv => {
+            return Err(DomainError::validation(
+                "MX and SRV records require structured fields",
+            ));
+        }
+    };
+    Ok(RecordData {
+        value,
+        priority: None,
+        weight: None,
+        port: None,
+    })
 }
 
 #[cfg(test)]
@@ -412,6 +587,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(srv.data.port, Some(443));
+    }
+
+    #[test]
+    fn extended_record_types_are_canonical() {
+        let caa = validate_record(
+            RecordType::Caa,
+            "@",
+            "0 ISSUE letsencrypt.org",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(caa.data.value, "0 issue \"letsencrypt.org\"");
+        assert!(
+            validate_record(
+                RecordType::Caa,
+                "@",
+                "0 unknown letsencrypt.org",
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_record(
+                RecordType::Caa,
+                "@",
+                "999 issue letsencrypt.org",
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        let ptr =
+            validate_record(RecordType::Ptr, "10", "Host.Example.", None, None, None).unwrap();
+        assert_eq!(ptr.data.value, "host.example");
+
+        let tlsa = validate_record(
+            RecordType::Tlsa,
+            "_443._tcp",
+            "3 1 1 aabbccdd",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(tlsa.data.value, "3 1 1 aabbccdd");
+        assert!(
+            validate_record(
+                RecordType::Tlsa,
+                "_443._tcp",
+                "4 1 1 aabbccdd",
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_record(RecordType::Tlsa, "_443._tcp", "3 1 1 xyz", None, None, None).is_err()
+        );
+
+        let sshfp =
+            validate_record(RecordType::Sshfp, "host", "1 1 AABBCCDD", None, None, None).unwrap();
+        assert_eq!(sshfp.data.value, "1 1 aabbccdd");
+        assert!(validate_record(RecordType::Sshfp, "host", "9 1 aabb", None, None, None).is_err());
+
+        let ds = validate_record(
+            RecordType::Ds,
+            "child",
+            "12345 13 2 AABBCCDD",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ds.data.value, "12345 13 2 aabbccdd");
+        assert!(
+            validate_record(RecordType::Ds, "child", "70000 13 2 aabb", None, None, None).is_err()
+        );
     }
 
     #[test]

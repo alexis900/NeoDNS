@@ -5,9 +5,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use neodns_api::ApiConfig;
+use neodns_api::{ApiConfig, ControlOrganization};
 use serde::Deserialize;
 use url::Url;
+use uuid::Uuid;
 
 /// Complete server configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -21,6 +22,9 @@ pub struct Config {
     /// NeoID OpenID Connect client.
     #[serde(default)]
     pub oidc: OidcConfig,
+    /// Installation-wide administration. It is independent from `oidc`.
+    #[serde(default)]
+    pub control: ControlConfig,
     /// Local sessions.
     #[serde(default)]
     pub sessions: SessionConfig,
@@ -98,6 +102,10 @@ pub struct OidcConfig {
     /// Organization slug pinned for every login.
     #[serde(default)]
     pub organization: Option<String>,
+    /// Stable organization id pinned for every login. It is the authorization
+    /// source of truth when present; `organization` is only sent to NeoID.
+    #[serde(default)]
+    pub organization_id: Option<String>,
     /// Scopes requested at authorization time.
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -119,6 +127,7 @@ impl Default for OidcConfig {
             redirect_uri: String::new(),
             post_logout_redirect_uri: None,
             organization: Some("homelab".to_owned()),
+            organization_id: None,
             scopes: vec![
                 "openid".to_owned(),
                 "profile".to_owned(),
@@ -137,6 +146,21 @@ impl Default for OidcConfig {
             revocation_endpoint: None,
         }
     }
+}
+
+/// Organization that owns installation-wide operations.
+///
+/// Authorization uses `organization_id`; `organization` is an optional
+/// human-readable slug that is cross-checked when present. A slug alone is
+/// rejected because it is mutable and must not grant administrative access.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ControlConfig {
+    /// Stable organization UUID.
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    /// Optional organization slug for readability.
+    #[serde(default)]
+    pub organization: Option<String>,
 }
 
 /// DNS snapshot service credentials.
@@ -217,6 +241,7 @@ impl Config {
                 server: ServerConfig::default(),
                 database: DatabaseConfig::default(),
                 oidc: OidcConfig::default(),
+                control: ControlConfig::default(),
                 sessions: SessionConfig::default(),
                 dns: DnsConfig::default(),
                 logging: LoggingConfig::default(),
@@ -242,6 +267,18 @@ impl Config {
         }
         if let Some(value) = secret_from_env("NEO_DNS_OIDC_CLIENT_SECRET")? {
             self.oidc.client_secret = Some(value);
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_OIDC_ORGANIZATION") {
+            self.oidc.organization = non_empty(&value);
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_OIDC_ORGANIZATION_ID") {
+            self.oidc.organization_id = non_empty(&value);
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_CONTROL_ORGANIZATION") {
+            self.control.organization = non_empty(&value);
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_CONTROL_ORGANIZATION_ID") {
+            self.control.organization_id = non_empty(&value);
         }
         if let Some(value) = secret_from_env("NEO_DNS_SESSION_KEY")? {
             self.sessions.key = Some(value);
@@ -304,6 +341,16 @@ impl Config {
             if self.oidc.organization.as_deref().unwrap_or("").is_empty() {
                 anyhow::bail!("production requires oidc.organization");
             }
+            if self.oidc_organization_id()?.is_none() {
+                anyhow::bail!(
+                    "production requires oidc.organization_id so login restrictions use a stable id"
+                );
+            }
+            if self.control_organization()?.is_none() {
+                anyhow::bail!(
+                    "production requires control.organization_id; global operations fail closed without it"
+                );
+            }
             if self.client_secret()?.is_none() {
                 anyhow::bail!(
                     "production requires a confidential client (oidc.client_secret or client_secret_file)"
@@ -315,7 +362,66 @@ impl Config {
         }
         let _ = self.session_key()?;
         let _ = self.snapshot_token()?;
+        let control = self.control_organization()?;
+        let oidc_id = self.oidc_organization_id()?;
+        if let (Some(control), Some(oidc_id)) = (&control, oidc_id)
+            && control.id != oidc_id
+        {
+            anyhow::bail!(
+                "control.organization_id and oidc.organization_id are different; the control organization could never sign in"
+            );
+        }
+        if let (Some(_), Some(oidc_slug)) = (&control, self.oidc.organization.as_deref())
+            && self
+                .control
+                .organization
+                .as_deref()
+                .is_some_and(|slug| slug != oidc_slug)
+        {
+            anyhow::bail!(
+                "control.organization and oidc.organization are different; the control organization could never sign in"
+            );
+        }
         Ok(())
+    }
+
+    /// Resolves the control organization, requiring a stable id.
+    ///
+    /// A slug without an id is rejected instead of being used for
+    /// authorization. `None` means no organization may run global operations.
+    pub fn control_organization(&self) -> Result<Option<ControlOrganization>> {
+        let id = self
+            .control
+            .organization_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let slug = self
+            .control
+            .organization
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match (id, slug) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => anyhow::bail!(
+                "control.organization requires control.organization_id; a slug is not accepted for authorization"
+            ),
+            (Some(id), _) => Ok(Some(ControlOrganization {
+                id: Uuid::parse_str(id).context("control.organization_id is not a UUID")?,
+            })),
+        }
+    }
+
+    /// Parsed OIDC organization id, when configured.
+    pub fn oidc_organization_id(&self) -> Result<Option<Uuid>> {
+        self.oidc
+            .organization_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Uuid::parse_str(value).context("oidc.organization_id is not a UUID"))
+            .transpose()
     }
 
     /// Resolves the DNS snapshot service token.
@@ -371,7 +477,7 @@ impl Config {
                 self.dns.engine.trim().to_owned()
             },
             agent_stale_seconds: self.dns.agent_stale_seconds.max(30),
-            control_organization: self.oidc.organization.clone(),
+            control_organization: self.control_organization()?,
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),
@@ -401,6 +507,10 @@ impl Config {
     }
 }
 
+fn non_empty(value: &str) -> Option<String> {
+    Some(value.trim().to_owned()).filter(|value| !value.is_empty())
+}
+
 fn secret_from_env(name: &str) -> Result<Option<String>> {
     if let Ok(path_var) = std::env::var(format!("{name}_FILE")) {
         return std::fs::read_to_string(&path_var)
@@ -408,4 +518,89 @@ fn secret_from_env(name: &str) -> Result<Option<String>> {
             .map(|value| Some(value.trim().to_owned()));
     }
     Ok(std::env::var(name).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        let organization_id = Uuid::now_v7();
+        Config {
+            server: ServerConfig::default(),
+            database: DatabaseConfig::default(),
+            oidc: OidcConfig {
+                issuer: "https://id.example".to_owned(),
+                client_id: "neodns".to_owned(),
+                redirect_uri: "https://neodns.example/v1/auth/callback".to_owned(),
+                organization: Some("homelab".to_owned()),
+                organization_id: Some(organization_id.to_string()),
+                ..OidcConfig::default()
+            },
+            control: ControlConfig {
+                organization_id: Some(organization_id.to_string()),
+                organization: Some("homelab".to_owned()),
+            },
+            sessions: SessionConfig {
+                key: Some(STANDARD.encode([7_u8; 32])),
+                key_file: None,
+                ttl_hours: 12,
+            },
+            dns: DnsConfig::default(),
+            logging: LoggingConfig::default(),
+        }
+    }
+
+    #[test]
+    fn control_organization_requires_a_stable_id() {
+        let mut config = config();
+        config.control.organization_id = None;
+        let error = config.control_organization().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires control.organization_id")
+        );
+    }
+
+    #[test]
+    fn control_organization_resolves_by_id() {
+        let config = config();
+        let control = config.control_organization().unwrap().unwrap();
+        assert_eq!(
+            control.id,
+            Uuid::parse_str(&config.control.organization_id.clone().unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn absent_control_organization_is_allowed_but_global_operations_stay_closed() {
+        let mut config = config();
+        config.control = ControlConfig::default();
+        assert!(config.control_organization().unwrap().is_none());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn contradictory_control_and_oidc_organization_ids_are_rejected() {
+        let mut config = config();
+        config.oidc.organization_id = Some(Uuid::now_v7().to_string());
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("different"));
+    }
+
+    #[test]
+    fn contradictory_control_and_oidc_slugs_are_rejected() {
+        let mut config = config();
+        config.oidc.organization = Some("other".to_owned());
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("different"));
+    }
+
+    #[test]
+    fn an_invalid_control_id_is_rejected() {
+        let mut config = config();
+        config.control.organization_id = Some("not-a-uuid".to_owned());
+        assert!(config.control_organization().is_err());
+    }
 }

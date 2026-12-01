@@ -21,6 +21,10 @@ client_secret_file = "deploy/secrets/oidc_client_secret"
 redirect_uri = "http://localhost:8081/v1/auth/callback"
 post_logout_redirect_uri = "http://localhost:8081/"
 organization = "homelab"
+# Stable UUID returned by NeoID as `org_id`. In production it is mandatory and
+# is the source of truth for the login restriction; `organization` is only the
+# provider hint.
+organization_id = "00000000-0000-0000-0000-000000000001"
 scopes = [
   "openid",
   "profile",
@@ -38,6 +42,16 @@ scopes = [
   "neodns.publication.retry",
   "neodns.admin",
 ]
+
+[control]
+# Organization that owns installation-wide operations (engine settings and
+# publication retries). It is independent from `oidc.organization`: allowing
+# several organizations to sign in must not grant global administration.
+# Authorization uses this UUID, never the slug. Without it every global
+# operation fails closed.
+organization_id = "00000000-0000-0000-0000-000000000001"
+# Optional readable slug, cross-checked when present.
+organization = "homelab"
 
 [sessions]
 # Generate with: cargo run -p neodns-server -- keygen

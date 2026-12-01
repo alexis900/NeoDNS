@@ -73,8 +73,12 @@ impl ZoneService {
         let zone = sqlx::query_as::<_, Zone>(
             "INSERT INTO zones (
                 id, organization_id, organization_slug, name, description,
-                default_ttl, created_by, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
+                default_ttl, soa_serial, created_by, created_at, updated_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                (EXTRACT(EPOCH FROM now())::bigint % 4294967296),
+                $7, now(), now()
+             )
              RETURNING id, organization_id, organization_slug, name, description,
                        default_ttl, created_by, created_at, updated_at",
         )
@@ -141,6 +145,7 @@ impl ZoneService {
                 SET name = $3,
                     description = $4,
                     default_ttl = $5,
+                    soa_serial = (soa_serial + 1) % 4294967296,
                     updated_at = now()
               WHERE id = $1 AND organization_id = $2
           RETURNING id, organization_id, organization_slug, name, description,

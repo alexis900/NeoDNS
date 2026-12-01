@@ -5,13 +5,16 @@ agent. It does not touch `ns1` or port 53.
 
 - DNS: `192.0.2.53:5354` (UDP/TCP). Port 5353 is already used by mDNS on the host.
 - Test zone: `test.example`.
-- Agent: pulls `/v1/dns/snapshot`, writes `zones/` and `options.conf`, validates
-  with `named-checkzone` and `named-checkconf`, calls `rndc reconfig` +
-  `rndc reload`, verifies the loaded serial with `rndc zonestatus` and reports
-  the result.
+- Agent: pulls `/v1/dns/snapshot`, writes a complete candidate under
+  `releases/`, validates every zone with `named-checkzone` and the generated
+  `named.conf` with `named-checkconf`, then switches the `current` symlink,
+  calls `rndc reconfig` + `rndc reload`, verifies the loaded serial with
+  `rndc zonestatus` and reports the result. A failed publication rolls back.
 - Forwarders, recursion and DNSSEC validation come from **Servicios →
-  Configuración del motor DNS**; `named.conf` includes `/zones/options.conf`.
+  Configuración del motor DNS**; `named.conf` only includes
+  `/zones/current.conf`.
 - The agent runs as UID `65532`; the zones volume is prepared by `zones-init`.
+  Releases and `current` must stay on the same filesystem.
 
 ## Start
 
@@ -49,4 +52,9 @@ refuses to load it.
 docker compose down
 ```
 
-Generated zone files are ignored; `secrets/rndc.key` is ignored too.
+Generated releases, `current`, `current.conf` and the lock file are ignored;
+`secrets/rndc.key` is ignored too. To inspect the active release:
+
+```bash
+readlink -f deploy/bind-test/zones/current
+```

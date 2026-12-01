@@ -44,6 +44,8 @@ pub struct SnapshotZone {
     pub name: String,
     /// Default TTL.
     pub default_ttl: u32,
+    /// Persistent SOA serial, incremented on every zone mutation.
+    pub soa_serial: u32,
     /// Records, ordered by name, type and value.
     pub records: Vec<SnapshotRecord>,
 }
@@ -96,7 +98,7 @@ impl SnapshotService {
 
     async fn load_inner(&self, settings: Option<EngineSettings>) -> Result<Snapshot> {
         let zone_rows = sqlx::query(
-            "SELECT id, organization_id, organization_slug, name, default_ttl
+            "SELECT id, organization_id, organization_slug, name, default_ttl, soa_serial
                FROM zones
               ORDER BY lower(name), organization_id",
         )
@@ -138,6 +140,11 @@ impl SnapshotService {
                 organization_slug: row.try_get("organization_slug")?,
                 name: row.try_get("name")?,
                 default_ttl: to_u32(row.try_get("default_ttl")?).unwrap_or(0),
+                soa_serial: row
+                    .try_get::<i64, _>("soa_serial")
+                    .ok()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(0),
                 records: records.remove(&id).unwrap_or_default(),
             });
         }
@@ -168,14 +175,16 @@ pub fn snapshot_version(zones: &[SnapshotZone]) -> String {
 
 fn snapshot_version_with(zones: &[SnapshotZone], settings: Option<&EngineSettings>) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"neodns-snapshot-v3");
+    hasher.update(b"neodns-snapshot-v5");
     hash_len(&mut hasher, zones.len());
     for zone in zones {
         hasher.update(zone.id.as_bytes());
         hasher.update(zone.organization_id.as_bytes());
-        hash_str(&mut hasher, &zone.organization_slug);
+        // The slug is a mutable presentation attribute: it must not change the
+        // ETag or any isolation decision. Organization identity is the id.
         hash_str(&mut hasher, &zone.name);
         hasher.update(zone.default_ttl.to_be_bytes());
+        hasher.update(zone.soa_serial.to_be_bytes());
         hash_len(&mut hasher, zone.records.len());
         for record in &zone.records {
             hasher.update(record.id.as_bytes());
@@ -235,6 +244,7 @@ mod tests {
             organization_slug: "homelab".to_owned(),
             name: name.to_owned(),
             default_ttl: 300,
+            soa_serial: 1,
             records: vec![SnapshotRecord {
                 id: Uuid::now_v7(),
                 name: "www".to_owned(),
@@ -273,6 +283,7 @@ mod tests {
             organization_slug: "a".to_owned(),
             name: "bc".to_owned(),
             default_ttl: 300,
+            soa_serial: 1,
             records: Vec::new(),
         };
         let mut other = base.clone();
@@ -297,6 +308,28 @@ mod tests {
         let mut second = first.clone();
         second.records[0].name = "a".to_owned();
         second.records[0].value = "bc".to_owned();
+        assert_ne!(snapshot_version(&[first]), snapshot_version(&[second]));
+    }
+
+    #[test]
+    fn version_ignores_mutable_organization_slug() {
+        let base = zone("home.arpa");
+        let before = snapshot_version(std::slice::from_ref(&base));
+
+        let mut renamed = base.clone();
+        renamed.organization_slug = "renamed".to_owned();
+        assert_eq!(before, snapshot_version(&[renamed]));
+
+        let mut other_tenant = base;
+        other_tenant.organization_id = Uuid::now_v7();
+        assert_ne!(before, snapshot_version(&[other_tenant]));
+    }
+
+    #[test]
+    fn version_changes_with_the_soa_serial() {
+        let first = zone("home.arpa");
+        let mut second = first.clone();
+        second.soa_serial += 1;
         assert_ne!(snapshot_version(&[first]), snapshot_version(&[second]));
     }
 

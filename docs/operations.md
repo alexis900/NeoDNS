@@ -141,9 +141,11 @@ propósito.
 ### Configuración del motor
 
 La configuración del motor es de instalación: solo la organización de control
-(`oidc.organization`) puede leerla o cambiarla, y el reintento de publicación
-también está reservado a ella. La vista Servicios, en cambio, muestra solo las
-zonas y publicaciones de la organización de la sesión.
+puede leerla o cambiarla, y el reintento de publicación también está reservado a
+ella. Se identifica por `control.organization_id`; `oidc.organization` solo
+restringe el login y no concede administración. Sin `control.organization_id`,
+las operaciones globales responden `403`. La vista Servicios, en cambio, muestra
+solo las zonas y publicaciones de la organización de la sesión.
 
 La tarjeta **Configuración del motor DNS** publica estos ajustes en el snapshot:
 
@@ -153,15 +155,20 @@ La tarjeta **Configuración del motor DNS** publica estos ajustes en el snapshot
 - **Direcciones de escucha**: vacío usa el valor por defecto del motor.
 - **Transferencia de zona**: IP o CIDR; vacío deniega todas.
 
-El agente escribe `options.conf` y lo valida con `named-checkconf` antes de
-recargar. BIND debe incluirlo dentro de su bloque `options`:
+El agente escribe el bloque `options` y todas las zonas en un único
+`current.conf` versionado y lo valida con `named-checkconf` antes de activarlo.
+BIND solo incluye el conmutador:
 
 ```bind
 options {
     directory "/var/cache/bind";
-    include "/zones/options.conf";
 };
+
+include "/zones/current.conf";
 ```
+
+No incluyas `zones.conf` ni `options.conf` por separado: son restos del diseño
+anterior y romperían la activación conjunta.
 
 Configura la dirección del motor:
 
@@ -192,8 +199,40 @@ curl -fsS -H "Authorization: Bearer $(cat /run/secrets/snapshot_token)" \
 El endpoint es de instalación completa e incluye todas las organizaciones. No lo
 publiques en Internet ni lo expongas a través de un proxy sin autenticación.
 
-`neodns-dns` incluye `FilePublisher`, que genera `zones/<zona>.zone` y
-`manifest.json` para que un agente los cargue en BIND o en otro motor.
+`neodns-dns` incluye `FilePublisher`, que publica releases completas e inmutables
+(`releases/<versión>-<uuid>/`) y conmuta el symlink `current`. El agente añade
+`named.conf` al candidato, lo valida, activa y confirma; si algo falla restaura
+la release anterior.
+
+### Tipos de registro
+
+El catálogo de tipos está definido en el código y se expone en
+`GET /v1/record-types`. La tabla `record_type_settings` solo contiene overrides.
+
+Activar o desactivar requiere `neodns.admin` y pertenecer a la organización de
+control (`control.organization_id`):
+
+```bash
+# Ocultar CAA en la consola y rechazar nuevas creaciones.
+curl -X PUT https://neodns.example/v1/record-types/CAA \
+  -H "Cookie: neodns_session=..." \
+  -H "X-CSRF-Token: ..." \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":false}'
+
+# Volver a mostrarlo.
+curl -X PUT https://neodns.example/v1/record-types/CAA \
+  -H "Cookie: neodns_session=..." \
+  -H "X-CSRF-Token: ..." \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true}'
+```
+
+`GET /v1/record-types?include_disabled=true` lista también los desactivados y
+exige el mismo permiso y organización de control. El orden del selector se puede
+ajustar con SQL (`UPDATE record_type_settings SET sort_order = 5 WHERE code =
+'AAAA'`). No se pueden añadir tipos nuevos solo con SQL: su validación y
+renderizado deben existir en `neodns-core` y `neodns-dns`.
 
 ### BIND de pruebas
 
@@ -210,11 +249,13 @@ dig @192.0.2.53 -p 5354 www.test.example A +short
 
 - DNS en `192.0.2.53:5354` (5353 está ocupado por mDNS).
 - Zona de prueba `test.example`.
-- El agente escribe `zones/` y ejecuta `rndc reconfig` + `rndc reload` sin shell.
-- Antes de recargar valida cada zona con `named-checkzone` y `options.conf` con
-  `named-checkconf`.
+- El agente escribe una release candidata y ejecuta `rndc reconfig` +
+  `rndc reload` sin shell.
+- Antes de activar valida cada zona con `named-checkzone` y el `named.conf`
+  completo con `named-checkconf`.
 - Después comprueba el serial cargado con `rndc zonestatus`; solo entonces
-  reporta `applied`. Si falla, reporta `failed` con el detalle.
+  confirma la release y reporta `applied`. Si falla, restaura la anterior y
+  reporta `failed` con el detalle.
 - El agente corre como UID `65532`, no como root.
 - Necesita una clave `rndc.key` compartida y el token de snapshot.
 - BIND exige un A/AAAA para el NS de la zona; el registro `ns1` debe existir.
@@ -225,7 +266,7 @@ dig @192.0.2.53 -p 5354 www.test.example A +short
 curl -fsS https://neodns.example/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.2.1"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.2.2"}` cuando PostgreSQL responde.
 
 ## Logs
 
@@ -241,7 +282,8 @@ Devuelve `200 {"status":"ok","version":"0.2.1"}` cuando PostgreSQL responde.
 | `database schema is outdated` | Migración nueva sin aplicar |
 | `cannot discover the NeoID OpenID configuration` | Issuer incorrecto, NeoID caído o TLS no confiable |
 | `invalid or expired login state` | Cookie de login caducada, reloj desfasado o callback repetido |
-| `the token belongs to a different organization` | `oidc.organization` no coincide con la organización activa en NeoID |
+| `the token belongs to a different organization` | `oidc.organization_id` no coincide con el `org_id` de NeoID |
+| `operation reserved for the control organization` | La sesión no pertenece a `control.organization_id` o no hay organización de control configurada |
 | Bucle de login | Redirect URI distinta, cookies `Secure` en HTTP o `SameSite` bloqueado |
 | `missing permission neodns.zone.write` | El rol asignado en NeoID no concede el permiso |
 | La sesión caduca al instante | `sessions.key` cambió o el refresh token fue revocado |

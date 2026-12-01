@@ -19,6 +19,7 @@ client_secret_file = "/run/secrets/oidc_client_secret"
 redirect_uri = "https://neodns.example/v1/auth/callback"
 post_logout_redirect_uri = "https://neodns.example/"
 organization = "homelab"
+organization_id = "00000000-0000-0000-0000-000000000001"
 scopes = [
   "openid",
   "profile",
@@ -33,6 +34,12 @@ scopes = [
   "neodns.settings.write",
   "neodns.admin",
 ]
+
+[control]
+# Installation-wide operations. Replace with the stable homelab organization
+# UUID; a slug alone is rejected.
+organization_id = "00000000-0000-0000-0000-000000000001"
+organization = "homelab"
 
 [sessions]
 key_file = "/run/secrets/session_key"
