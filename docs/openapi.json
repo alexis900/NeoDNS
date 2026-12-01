@@ -200,6 +200,55 @@
         }
       }
     },
+    "/v1/dns/publications": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Records the result of applying a snapshot.",
+        "operationId": "report",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublicationReportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/dns/snapshot": {
       "get": {
         "tags": [
@@ -1098,6 +1147,127 @@
           }
         }
       },
+      "PublicationReportRequest": {
+        "type": "object",
+        "description": "Report body sent by an engine agent.",
+        "required": [
+          "engine",
+          "version",
+          "zones"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "Engine key, for example `bind`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Snapshot version that was applied."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationZoneRequest"
+            },
+            "description": "Per-zone result."
+          }
+        }
+      },
+      "PublicationStatusDto": {
+        "type": "object",
+        "description": "Aggregated publication status returned by `/v1/services`.",
+        "required": [
+          "engine",
+          "total_zones",
+          "applied_zones",
+          "pending_zones",
+          "failed_zones",
+          "drift",
+          "state"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last successful publication."
+          },
+          "applied_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last applied version."
+          },
+          "applied_zones": {
+            "type": "integer",
+            "description": "Zones applied at the current version.",
+            "minimum": 0
+          },
+          "drift": {
+            "type": "boolean",
+            "description": "Whether the engine is behind the snapshot."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "failed_zones": {
+            "type": "integer",
+            "description": "Zones reported as failed.",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last failure message."
+          },
+          "pending_zones": {
+            "type": "integer",
+            "description": "Zones with no current publication.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `applied` or `failed`."
+          },
+          "total_zones": {
+            "type": "integer",
+            "description": "Zones in the current snapshot.",
+            "minimum": 0
+          }
+        }
+      },
+      "PublicationZoneRequest": {
+        "type": "object",
+        "description": "Per-zone result.",
+        "required": [
+          "zone_id",
+          "state"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failure detail."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `applied` or `failed`."
+          },
+          "zone_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
+          }
+        }
+      },
       "RecordDto": {
         "type": "object",
         "description": "Record representation.",
@@ -1187,7 +1357,8 @@
         "required": [
           "version",
           "public_url",
-          "snapshot"
+          "snapshot",
+          "publication"
         ],
         "properties": {
           "bind": {
@@ -1204,6 +1375,10 @@
           "public_url": {
             "type": "string",
             "description": "Public console URL."
+          },
+          "publication": {
+            "$ref": "#/components/schemas/PublicationStatusDto",
+            "description": "Latest publication report for the configured engine."
           },
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotStatusDto",

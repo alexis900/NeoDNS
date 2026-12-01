@@ -18,6 +18,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
   snapshot -> ficheros de zona -> `rndc reconfig`.
 - Vista **Servicios** en la consola con estado del snapshot, endpoint y BIND de
   pruebas, y actualización bajo demanda.
+- Publicación por zona en `dns_publications`, reporte del agente en
+  `POST /v1/dns/publications` y estado de drift en Servicios.
 - `dns.snapshot_token`/`snapshot_token_file` y su secreto en Compose.
 
 ## [0.1.0] - 2026-11-30

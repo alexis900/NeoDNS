@@ -151,6 +151,13 @@ pub struct DnsConfig {
     /// Optional BIND test address shown in the console, for example `10.0.1.10:5354`.
     #[serde(default)]
     pub bind_address: Option<String>,
+    /// Engine key used for publication status.
+    #[serde(default = "default_engine")]
+    pub engine: String,
+}
+
+fn default_engine() -> String {
+    "bind".to_owned()
 }
 
 /// Session configuration.
@@ -351,6 +358,11 @@ impl Config {
             oidc_issuer: self.oidc.issuer.clone(),
             snapshot_token: self.snapshot_token()?,
             dns_bind_address: self.dns.bind_address.clone(),
+            dns_engine: if self.dns.engine.trim().is_empty() {
+                "bind".to_owned()
+            } else {
+                self.dns.engine.trim().to_owned()
+            },
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),

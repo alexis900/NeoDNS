@@ -13,6 +13,7 @@
 - [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
 - [x] Agente BIND 9: snapshot -> ficheros -> `rndc reconfig`, con servidor de
   pruebas en `:5354`.
+- [x] Estado de publicación por zona y drift en la vista Servicios.
 - [ ] Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
   reconciliación de zonas.
 - [ ] Importación y exportación de zonas en formato BIND.

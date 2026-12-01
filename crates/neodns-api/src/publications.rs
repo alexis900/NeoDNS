@@ -1,0 +1,128 @@
+//! Publication reports from DNS engine agents.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use neodns_core::{PublicationReport, PublicationState, PublicationZone};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::error::{ApiError, Problem};
+use crate::service_auth;
+use crate::state::AppState;
+
+/// Report body sent by an engine agent.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PublicationReportRequest {
+    /// Engine key, for example `bind`.
+    pub engine: String,
+    /// Snapshot version that was applied.
+    pub version: String,
+    /// Per-zone result.
+    pub zones: Vec<PublicationZoneRequest>,
+}
+
+/// Per-zone result.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PublicationZoneRequest {
+    /// Zone id.
+    pub zone_id: Uuid,
+    /// `pending`, `applied` or `failed`.
+    pub state: String,
+    /// Failure detail.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Aggregated publication status returned by `/v1/services`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PublicationStatusDto {
+    /// Engine key.
+    pub engine: String,
+    /// Last applied version.
+    pub applied_version: Option<String>,
+    /// Last successful publication.
+    pub applied_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Zones in the current snapshot.
+    pub total_zones: usize,
+    /// Zones applied at the current version.
+    pub applied_zones: usize,
+    /// Zones with no current publication.
+    pub pending_zones: usize,
+    /// Zones reported as failed.
+    pub failed_zones: usize,
+    /// Whether the engine is behind the snapshot.
+    pub drift: bool,
+    /// `pending`, `applied` or `failed`.
+    pub state: String,
+    /// Last failure message.
+    pub last_error: Option<String>,
+}
+
+impl From<neodns_core::PublicationSummary> for PublicationStatusDto {
+    fn from(summary: neodns_core::PublicationSummary) -> Self {
+        Self {
+            engine: summary.engine,
+            applied_version: summary.applied_version,
+            applied_at: summary.applied_at,
+            total_zones: summary.total_zones,
+            applied_zones: summary.applied_zones,
+            pending_zones: summary.pending_zones,
+            failed_zones: summary.failed_zones,
+            drift: summary.drift,
+            state: summary.state.as_str().to_owned(),
+            last_error: summary.last_error,
+        }
+    }
+}
+
+/// Records the result of applying a snapshot.
+#[utoipa::path(
+    post,
+    path = "/v1/dns/publications",
+    tag = "dns",
+    request_body = PublicationReportRequest,
+    responses(
+        (status = 204),
+        (status = 400, body = Problem),
+        (status = 401, body = Problem),
+        (status = 503, body = Problem)
+    )
+)]
+pub async fn report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PublicationReportRequest>,
+) -> Result<StatusCode, ApiError> {
+    service_auth::authorize(&state, &headers)?;
+    if body.engine != state.config.dns_engine {
+        return Err(ApiError::Validation(format!(
+            "unknown engine {:?}; expected {:?}",
+            body.engine, state.config.dns_engine
+        )));
+    }
+    let zones = body
+        .zones
+        .into_iter()
+        .map(|zone| {
+            let state = PublicationState::parse(&zone.state).ok_or_else(|| {
+                ApiError::Validation(format!("invalid publication state {:?}", zone.state))
+            })?;
+            Ok(PublicationZone {
+                zone_id: zone.zone_id,
+                state,
+                error: zone.error,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    state
+        .publications
+        .record(&PublicationReport {
+            engine: body.engine,
+            version: body.version,
+            zones,
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

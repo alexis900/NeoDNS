@@ -2,6 +2,7 @@
 [agent]
 url = "https://10.0.1.10:8444"
 snapshot_token_file = "/run/secrets/snapshot_token"
+engine = "bind"
 zones_dir = "/zones"
 bind_zones_dir = "/zones/zones"
 primary_ns = "ns1.test.home.arpa"

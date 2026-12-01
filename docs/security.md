@@ -50,6 +50,9 @@
 - El snapshot incluye **todas las organizaciones** de la instalación. Es un
   contrato de despliegue: no debe exponerse a Internet ni entregarse a un motor
   sin una red o credencial de servicio.
+- El reporte de publicación usa el mismo token de servicio y solo admite el
+  `engine` configurado. Cada `zone_id` debe existir; no se aceptan estados
+  arbitrarios.
 - El adaptador debe rechazar nombres de zona duplicados entre organizaciones.
 - Rota el token como cualquier secreto: nuevo valor, reinicio y retirada del
   anterior.

@@ -31,6 +31,18 @@ export type ServicesStatus = {
     address: string;
     reachable: boolean;
   } | null;
+  publication: {
+    engine: string;
+    applied_version: string | null;
+    applied_at: string | null;
+    total_zones: number;
+    applied_zones: number;
+    pending_zones: number;
+    failed_zones: number;
+    drift: boolean;
+    state: string;
+    last_error: string | null;
+  };
 };
 
 export type Zone = {

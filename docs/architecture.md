@@ -158,6 +158,9 @@ DnsPublisher
   `dns.snapshot_token`; no acepta sesiones de usuario.
 - `DnsPublisher` declara `EngineInfo`, `EngineCapabilities`, `apply` y el estado
   de publicación. `neodns-core` no depende de `neodns-dns`.
+- `POST /v1/dns/publications` recibe el resultado por zona del agente y lo guarda
+  en `dns_publications` (`pending`, `applied`, `failed`). `GET /v1/services`
+  agrega versión aplicada, drift, zonas pendientes y último error.
 - `FilePublisher` escribe `zones/<zone>.zone` en formato BIND y un
   `manifest.json`; `FakePublisher` se usa en tests.
 - `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf` y

@@ -21,7 +21,7 @@ export function ServicesView({
   client: ApiClient;
   onSessionExpired: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [status, setStatus] = useState<ServicesStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -125,6 +125,45 @@ export function ServicesView({
             </Stack>
           </Card>
         </Grid>
+      ) : null}
+
+      {status ? (
+        <Card>
+          <Stack gap={3}>
+            <h2 className="neodns-account__heading">{t('services.publication')}</h2>
+            <Badge tone={status.publication.drift ? 'warning' : 'success'}>
+              {status.publication.drift
+                ? t('services.drift')
+                : t('services.noDrift')}
+            </Badge>
+            <DescriptionList
+              items={[
+                {
+                  term: t('services.appliedVersion'),
+                  description: status.publication.applied_version ?? t('account.none'),
+                },
+                {
+                  term: t('services.appliedAt'),
+                  description: status.publication.applied_at
+                    ? new Date(status.publication.applied_at).toLocaleString(locale)
+                    : t('account.none'),
+                },
+                {
+                  term: t('services.appliedZones'),
+                  description: `${status.publication.applied_zones} / ${status.publication.total_zones}`,
+                },
+                {
+                  term: t('services.failedZones'),
+                  description: status.publication.failed_zones,
+                },
+                {
+                  term: t('services.lastError'),
+                  description: status.publication.last_error ?? t('account.none'),
+                },
+              ]}
+            />
+          </Stack>
+        </Card>
       ) : null}
 
       <Alert tone="info">{t('services.note')}</Alert>

@@ -590,3 +590,85 @@ async fn services_status_requires_admin_and_reports_snapshot() {
     let (status, _) = reader.call("GET", "/v1/services", false, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+async fn publication_call(app: Router, token: &str, body: Value) -> StatusCode {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dns/publications")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    response.status()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn publication_reports_drive_services_status() {
+    let admin = harness(ALL).await;
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "published.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, snapshot, _) =
+        snapshot_call(admin.app.clone(), Some("test-snapshot-token"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot = snapshot.expect("snapshot");
+    let version = snapshot["version"].as_str().unwrap().to_owned();
+    let zones: Vec<Value> = snapshot["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| json!({ "zone_id": zone["id"], "state": "applied" }))
+        .collect();
+    assert!(!zones.is_empty());
+
+    let body = json!({ "engine": "bind", "version": version, "zones": zones });
+    assert_eq!(
+        publication_call(admin.app.clone(), "test-snapshot-token", body.clone()).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, services) = admin.call("GET", "/v1/services", false, None).await;
+    let services = services.expect("services");
+    assert_eq!(services["publication"]["state"], "applied");
+    assert_eq!(services["publication"]["drift"], false);
+    assert_eq!(services["publication"]["applied_version"], version);
+
+    let failed = json!({
+        "engine": "bind",
+        "version": version,
+        "zones": snapshot["zones"].as_array().unwrap().iter().map(|zone| json!({
+            "zone_id": zone["id"],
+            "state": "failed",
+            "error": "rndc reconfig failed"
+        })).collect::<Vec<_>>(),
+    });
+    assert_eq!(
+        publication_call(admin.app.clone(), "test-snapshot-token", failed).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, services) = admin.call("GET", "/v1/services", false, None).await;
+    let services = services.expect("services");
+    assert_eq!(services["publication"]["state"], "failed");
+    assert_eq!(services["publication"]["drift"], true);
+    assert_eq!(
+        services["publication"]["last_error"],
+        "rndc reconfig failed"
+    );
+
+    assert_eq!(
+        publication_call(admin.app.clone(), "wrong-token", body).await,
+        StatusCode::UNAUTHORIZED
+    );
+}

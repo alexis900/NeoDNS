@@ -122,7 +122,9 @@ La consola muestra `Servicios` para administradores (`neodns.admin`):
 - Dirección del BIND de pruebas y si el puerto es accesible.
 - Botón **Actualizar estado**.
 
-No arranca ni para contenedores; eso queda fuera de la API de NeoDNS a propósito.
+El agente reporta en `POST /v1/dns/publications`; la vista muestra la versión
+aplicada, si hay drift, zonas aplicadas/con error y el último error. No arranca ni
+para contenedores; eso queda fuera de la API de NeoDNS a propósito.
 
 Configura la dirección del motor:
 

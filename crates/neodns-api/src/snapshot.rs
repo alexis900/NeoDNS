@@ -2,13 +2,13 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+use axum::http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use subtle::ConstantTimeEq as _;
 
 use crate::dto::SnapshotDto;
 use crate::error::{ApiError, Problem};
+use crate::service_auth;
 use crate::state::AppState;
 
 /// Returns the complete DNS snapshot for a DNS engine.
@@ -31,15 +31,7 @@ pub async fn snapshot(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let expected = state
-        .config
-        .snapshot_token
-        .as_deref()
-        .ok_or(ApiError::SnapshotUnavailable)?;
-    let provided = bearer(&headers).ok_or(ApiError::Unauthenticated)?;
-    if provided.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
-        return Err(ApiError::Unauthenticated);
-    }
+    service_auth::authorize(&state, &headers)?;
 
     let snapshot = state.snapshots.load().await?;
     let etag = format!("\"{}\"", snapshot.version);
@@ -56,14 +48,6 @@ pub async fn snapshot(
     let mut response = Json(SnapshotDto::from(snapshot)).into_response();
     insert_headers(&mut response, &etag)?;
     Ok(response)
-}
-
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
 }
 
 fn insert_headers(response: &mut Response, etag: &str) -> Result<(), ApiError> {

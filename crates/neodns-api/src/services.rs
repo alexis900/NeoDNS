@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::auth::CurrentSession;
 use crate::error::{ApiError, Problem};
+use crate::publications::PublicationStatusDto;
 use crate::state::AppState;
 
 /// Snapshot and BIND service status.
@@ -23,6 +24,8 @@ pub struct ServicesDto {
     pub snapshot: SnapshotStatusDto,
     /// BIND test target, when configured.
     pub bind: Option<BindStatusDto>,
+    /// Latest publication report for the configured engine.
+    pub publication: PublicationStatusDto,
 }
 
 /// Snapshot status.
@@ -66,6 +69,14 @@ pub async fn services(
     session.principal.require(Permission::Admin)?;
     let snapshot = state.snapshots.load().await?;
     let records = snapshot.zones.iter().map(|zone| zone.records.len()).sum();
+    let publication = state
+        .publications
+        .summary(
+            &state.config.dns_engine,
+            &snapshot.version,
+            snapshot.zones.len(),
+        )
+        .await?;
     let bind = match state.config.dns_bind_address.as_deref() {
         Some(address) => {
             let reachable =
@@ -93,5 +104,6 @@ pub async fn services(
             ),
         },
         bind,
+        publication: publication.into(),
     }))
 }

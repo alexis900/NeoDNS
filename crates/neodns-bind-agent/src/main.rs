@@ -12,9 +12,10 @@ use anyhow::{Context, Result};
 use neodns_core::Snapshot;
 use neodns_dns::{DnsPublisher, FilePublisher};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 const DEFAULT_INTERVAL: u64 = 30;
 
@@ -43,6 +44,8 @@ struct AgentConfig {
     interval_seconds: u64,
     #[serde(default)]
     once: bool,
+    #[serde(default = "default_engine")]
+    engine: String,
 }
 
 fn default_rndc() -> String {
@@ -59,6 +62,10 @@ fn default_rndc_port() -> u16 {
 
 fn default_interval() -> u64 {
     DEFAULT_INTERVAL
+}
+
+fn default_engine() -> String {
+    "bind".to_owned()
 }
 
 impl AgentConfig {
@@ -152,16 +159,57 @@ async fn sync(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let snapshot: Snapshot = response.json().await.context("invalid snapshot JSON")?;
+    let outcome = publish(&snapshot, agent, publisher).await;
+    match &outcome {
+        Ok(report) => {
+            report_outcome(
+                client,
+                base,
+                token,
+                &agent.engine,
+                &snapshot,
+                "applied",
+                None,
+            )
+            .await;
+            info!(
+                version = %report.version,
+                zones = report.zones,
+                records = report.records,
+                "snapshot applied"
+            );
+        }
+        Err(error) => {
+            report_outcome(
+                client,
+                base,
+                token,
+                &agent.engine,
+                &snapshot,
+                "failed",
+                Some(&error.to_string()),
+            )
+            .await;
+        }
+    }
+    outcome?;
+    Ok(next_etag)
+}
+
+async fn publish(
+    snapshot: &Snapshot,
+    agent: &AgentConfig,
+    publisher: &FilePublisher,
+) -> Result<neodns_dns::ApplyReport> {
     let report = publisher
-        .apply(&snapshot)
+        .apply(snapshot)
         .await
         .context("cannot write zone files")?;
     write_catalog(
         Path::new(&agent.zones_dir),
         agent.bind_zones_dir(),
-        &snapshot,
+        snapshot,
     )?;
-
     let status = Command::new(&agent.rndc_binary)
         .args([
             "-s",
@@ -178,13 +226,59 @@ async fn sync(
     if !status.success() {
         anyhow::bail!("rndc reconfig failed with {status}");
     }
-    info!(
-        version = %report.version,
-        zones = report.zones,
-        records = report.records,
-        "snapshot applied"
-    );
-    Ok(next_etag)
+    Ok(report)
+}
+
+#[derive(Serialize)]
+struct PublicationBody<'a> {
+    engine: &'a str,
+    version: &'a str,
+    zones: Vec<PublicationZoneBody<'a>>,
+}
+
+#[derive(Serialize)]
+struct PublicationZoneBody<'a> {
+    zone_id: Uuid,
+    state: &'a str,
+    error: Option<&'a str>,
+}
+
+async fn report_outcome(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    engine: &str,
+    snapshot: &Snapshot,
+    state: &str,
+    error: Option<&str>,
+) {
+    let body = PublicationBody {
+        engine,
+        version: &snapshot.version,
+        zones: snapshot
+            .zones
+            .iter()
+            .map(|zone| PublicationZoneBody {
+                zone_id: zone.id,
+                state,
+                error,
+            })
+            .collect(),
+    };
+    match client
+        .post(format!("{base}/v1/dns/publications"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => warn!(
+            status = %response.status(),
+            "publication report rejected"
+        ),
+        Err(error) => warn!(error = %error, "cannot send publication report"),
+    }
 }
 
 fn write_catalog(root: &Path, bind_zones_dir: &str, snapshot: &Snapshot) -> Result<()> {
