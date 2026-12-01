@@ -5,6 +5,11 @@ web/node_modules
 web/dist
 deploy/secrets
 deploy/tls
+deploy/bind-test/secrets
+deploy/bind-test/zones/*.zone
+deploy/bind-test/zones/zones
+deploy/bind-test/zones/zones.conf
+deploy/bind-test/zones/manifest.json
 deploy/neodns.toml
 neodns.toml
 .env

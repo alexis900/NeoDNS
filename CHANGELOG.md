@@ -14,6 +14,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
   token de servicio, `ETag`/304 y versionado por hash de contenido.
 - Crate `neodns-dns` con el puerto `DnsPublisher`, `EngineCapabilities`,
   `FilePublisher` de zonas normalizadas y `FakePublisher` para tests.
+- Agente `neodns-bind-agent` y BIND 9 de pruebas en `10.0.1.10:5354`:
+  snapshot -> ficheros de zona -> `rndc reconfig`.
 - `dns.snapshot_token`/`snapshot_token_file` y su secreto en Compose.
 
 ## [0.1.0] - 2026-11-30

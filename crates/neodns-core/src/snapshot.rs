@@ -52,6 +52,7 @@ pub struct SnapshotRecord {
     /// Relative owner name, `@` for the apex.
     pub name: String,
     /// Record type.
+    #[serde(rename = "type")]
     pub record_type: RecordType,
     /// Per-record TTL, `None` inherits the zone default.
     pub ttl: Option<u32>,

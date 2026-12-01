@@ -160,6 +160,8 @@ DnsPublisher
   de publicación. `neodns-core` no depende de `neodns-dns`.
 - `FilePublisher` escribe `zones/<zone>.zone` en formato BIND y un
   `manifest.json`; `FakePublisher` se usa en tests.
+- `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf` y
+  ejecuta `rndc reconfig` directamente. No usa shell ni una API de BIND.
 - El snapshot es de instalación completa: incluye todas las organizaciones. El
   adaptador debe detectar nombres de zona duplicados entre organizaciones antes
   de publicar.

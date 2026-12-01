@@ -60,6 +60,9 @@ usuario: no usa sesión ni cookies. Si no hay token configurado, responde `503`.
 normalizados y un publicador falso para tests. BIND, PowerDNS o un servidor
 propio se añaden como adaptadores sin tocar el modelo ni la API.
 
+El agente BIND de pruebas vive en `deploy/bind-test/`: levanta BIND 9 aislado en
+`10.0.1.10:5354`, consume el snapshot y publica `test.home.arpa`.
+
 ```toml
 [dns]
 snapshot_token_file = "deploy/secrets/snapshot_token"

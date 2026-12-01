@@ -1,0 +1,67 @@
+name: neodns-bind-test
+
+services:
+  zones-init:
+    image: alpine:latest
+    command: ["touch", "/zones/zones.conf"]
+    volumes:
+      - ./zones:/zones
+    restart: "no"
+
+  bind:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.bind
+    image: neodns-bind:test
+    restart: unless-stopped
+    ports:
+      - "10.0.1.10:5354:53/udp"
+      - "10.0.1.10:5354:53/tcp"
+    secrets:
+      - source: rndc_key
+        target: rndc.key
+    volumes:
+      - ./named.conf:/etc/bind/named.conf:ro
+      - ./zones:/zones:ro
+    tmpfs:
+      - /var/cache/bind:size=16m,mode=1777
+    depends_on:
+      zones-init:
+        condition: service_completed_successfully
+    networks:
+      - dns-test
+
+  agent:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: neodns-bind-agent:test
+    restart: unless-stopped
+    environment:
+      NEO_DNS_AGENT_CONFIG: /etc/neodns/agent.toml
+      SSL_CERT_FILE: /run/ca/myhomeca.crt
+      RUST_LOG: neodns_bind_agent=info
+    secrets:
+      - snapshot_token
+      - source: rndc_key
+        target: rndc.key
+    volumes:
+      - ./agent.toml:/etc/neodns/agent.toml:ro
+      - ./zones:/zones
+      - /home/amartinper/cert_generator/myCA/ca.crt:/run/ca/myhomeca.crt:ro
+    depends_on:
+      - bind
+    networks:
+      - dns-test
+
+secrets:
+  snapshot_token:
+    file: ../secrets/snapshot_token
+  rndc_key:
+    file: ./secrets/rndc.key
+
+networks:
+  dns-test:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

@@ -1,0 +1,14 @@
+# NeoDNS -> BIND test agent.
+[agent]
+url = "https://10.0.1.10:8444"
+snapshot_token_file = "/run/secrets/snapshot_token"
+zones_dir = "/zones"
+bind_zones_dir = "/zones/zones"
+primary_ns = "ns1.test.home.arpa"
+admin_email = "hostmaster.test.home.arpa"
+rndc_binary = "/usr/sbin/rndc"
+rndc_server = "bind"
+rndc_port = 953
+rndc_key_file = "/run/secrets/rndc.key"
+interval_seconds = 15
+once = false

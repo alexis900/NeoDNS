@@ -1,0 +1,7 @@
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bind9 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+EXPOSE 53/udp 53/tcp 953/tcp
+CMD ["/usr/sbin/named", "-g", "-c", "/etc/bind/named.conf"]

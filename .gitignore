@@ -3,6 +3,11 @@
 /.env
 /deploy/secrets/
 /deploy/tls
+/deploy/bind-test/secrets/
+/deploy/bind-test/zones/*.zone
+/deploy/bind-test/zones/zones/
+/deploy/bind-test/zones/zones.conf
+/deploy/bind-test/zones/manifest.json
 /web/dist
 /web/node_modules
 *.key

@@ -11,6 +11,8 @@
 
 - [x] Contrato de snapshot versionado y endpoint de servicio.
 - [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
+- [x] Agente BIND 9: snapshot -> ficheros -> `rndc reconfig`, con servidor de
+  pruebas en `:5354`.
 - [ ] Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
   reconciliación de zonas.
 - [ ] Importación y exportación de zonas en formato BIND.

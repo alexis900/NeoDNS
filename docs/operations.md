@@ -135,8 +135,25 @@ El endpoint es de instalación completa e incluye todas las organizaciones. No l
 publiques en Internet ni lo expongas a través de un proxy sin autenticación.
 
 `neodns-dns` incluye `FilePublisher`, que genera `zones/<zona>.zone` y
-`manifest.json` para que un agente los cargue en BIND o en otro motor. Aún no
-está conectado a un comando del servidor ni a un motor real.
+`manifest.json` para que un agente los cargue en BIND o en otro motor.
+
+### BIND de pruebas
+
+`deploy/bind-test/` levanta BIND 9 y el agente:
+
+```bash
+cd deploy/bind-test
+docker compose up -d --build
+docker compose ps
+dig @10.0.1.10 -p 5354 test.home.arpa SOA +short
+dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
+```
+
+- DNS en `10.0.1.10:5354` (5353 está ocupado por mDNS).
+- Zona de prueba `test.home.arpa`.
+- El agente escribe `zones/` y ejecuta `rndc reconfig` directamente, sin shell.
+- Necesita una clave `rndc.key` compartida y el token de snapshot.
+- BIND exige un A/AAAA para el NS de la zona; el registro `ns1` debe existir.
 
 ## Healthcheck
 

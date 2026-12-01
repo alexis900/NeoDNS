@@ -1,0 +1,44 @@
+# BIND 9 test target
+
+This compose file runs an isolated BIND 9 authoritative server and the NeoDNS
+agent. It does not touch `ns1` or port 53.
+
+- DNS: `10.0.1.10:5354` (UDP/TCP). Port 5353 is already used by mDNS on the host.
+- Test zone: `test.home.arpa`.
+- Agent: pulls `/v1/dns/snapshot`, writes `zones/` and calls `rndc reconfig`.
+
+## Start
+
+```bash
+cd deploy/bind-test
+# The token is shared with the main NeoDNS deployment.
+test -s ../secrets/snapshot_token || openssl rand -base64 32 > ../secrets/snapshot_token
+chmod 644 ../secrets/snapshot_token
+mkdir -p secrets
+if [ ! -s secrets/rndc.key ]; then
+  secret=$(openssl rand -base64 32 | tr -d '\n')
+  printf 'key "rndc-key" {\n  algorithm hmac-sha256;\n  secret "%s";\n};\n' "$secret" > secrets/rndc.key
+fi
+chmod 644 secrets/rndc.key
+docker compose up -d --build
+```
+
+## Verify
+
+```bash
+docker compose ps
+docker logs --tail 20 neodns-bind-test-agent-1
+dig @10.0.1.10 -p 5354 test.home.arpa SOA +short
+dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
+```
+
+The zone must include an A/AAAA record for the NS target (`ns1`), otherwise BIND
+refuses to load it.
+
+## Stop
+
+```bash
+docker compose down
+```
+
+Generated zone files are ignored; `secrets/rndc.key` is ignored too.

@@ -1547,6 +1547,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "neodns-bind-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "neodns-core",
+ "neodns-dns",
+ "reqwest",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "neodns-core"
 version = "0.1.0"
 dependencies = [
