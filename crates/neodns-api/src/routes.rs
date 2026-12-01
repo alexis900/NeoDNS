@@ -13,7 +13,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
-use crate::{auth, publications, records, services, snapshot, system, zones};
+use crate::{auth, publications, records, services, settings, snapshot, system, zones};
 
 /// Builds the complete router.
 pub fn router(state: AppState) -> Router {
@@ -44,7 +44,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/audit", get(system::audit))
         .route("/v1/dns/snapshot", get(snapshot::snapshot))
         .route("/v1/dns/publications", post(publications::report))
+        .route("/v1/dns/publications/retry", post(publications::retry))
+        .route("/v1/dns/heartbeat", post(publications::heartbeat))
         .route("/v1/services", get(services::services))
+        .route(
+            "/v1/settings/dns",
+            get(settings::get_settings).put(settings::update_settings),
+        )
         .route("/healthz", get(system::health))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TimeoutLayer::with_status_code(

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use neodns_core::Snapshot;
+use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{DnsPublisher, FilePublisher};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,8 @@ struct AgentConfig {
     rndc_binary: String,
     #[serde(default = "default_checkzone")]
     checkzone_binary: String,
+    #[serde(default = "default_checkconf")]
+    checkconf_binary: String,
     #[serde(default = "default_rndc_server")]
     rndc_server: String,
     #[serde(default = "default_rndc_port")]
@@ -58,6 +60,10 @@ fn default_rndc() -> String {
 
 fn default_checkzone() -> String {
     "/usr/bin/named-checkzone".to_owned()
+}
+
+fn default_checkconf() -> String {
+    "/usr/bin/named-checkconf".to_owned()
 }
 
 fn default_status_timeout() -> u64 {
@@ -128,6 +134,14 @@ async fn main() -> Result<()> {
     let mut etag: Option<String> = None;
 
     loop {
+        match heartbeat(&client, &base, &token, &agent).await {
+            Ok(true) => {
+                info!("refresh requested by NeoDNS");
+                etag = None;
+            }
+            Ok(false) => {}
+            Err(error) => warn!(error = %error, "heartbeat failed"),
+        }
         match sync(&client, &base, &token, &agent, &publisher, etag.as_deref()).await {
             Ok(next) => {
                 if next.is_some() {
@@ -142,6 +156,28 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_secs(agent.interval_seconds)).await;
     }
     Ok(())
+}
+
+async fn heartbeat(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+) -> Result<bool> {
+    let response = client
+        .post(format!("{base}/v1/dns/heartbeat"))
+        .bearer_auth(token)
+        .json(&HeartbeatBody {
+            engine: &agent.engine,
+            agent_version: env!("CARGO_PKG_VERSION"),
+        })
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        anyhow::bail!("heartbeat endpoint returned {}", response.status());
+    }
+    let body: HeartbeatResponse = response.json().await?;
+    Ok(body.refresh_requested)
 }
 
 async fn sync(
@@ -198,6 +234,14 @@ async fn publish(
         report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
         return Err(error).context("cannot write zone catalog");
     }
+    if let Err(error) = write_options(Path::new(&agent.zones_dir), snapshot.settings.as_ref()) {
+        report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
+        return Err(error).context("cannot write options");
+    }
+    if let Err(error) = validate_options(agent).await {
+        report_all_failed(client, base, token, agent, snapshot, &error).await;
+        anyhow::bail!("options validation failed: {error}");
+    }
 
     let validation = validate_zones(agent, snapshot).await;
     if !validation.is_empty() {
@@ -234,7 +278,10 @@ async fn publish(
         }
     }
 
-    let failures = verify_zones(agent, snapshot).await;
+    // `rndc reconfig` only re-reads the configuration: it does not reload a
+    // zone whose file changed. Reload each zone explicitly before verifying.
+    let mut failures = reload_zones(agent, snapshot).await;
+    failures.extend(verify_zones(agent, snapshot, &failures).await);
     let states = snapshot
         .zones
         .iter()
@@ -295,14 +342,37 @@ async fn validate_zones(
     failures
 }
 
+async fn reload_zones(
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) -> std::collections::HashMap<Uuid, String> {
+    let mut failures = std::collections::HashMap::new();
+    for zone in &snapshot.zones {
+        match rndc(agent, &["reload", &zone.name]).await {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                failures.insert(zone.id, command_detail(&output));
+            }
+            Err(error) => {
+                failures.insert(zone.id, error.to_string());
+            }
+        }
+    }
+    failures
+}
+
 async fn verify_zones(
     agent: &AgentConfig,
     snapshot: &Snapshot,
+    skip: &std::collections::HashMap<Uuid, String>,
 ) -> std::collections::HashMap<Uuid, String> {
     let mut failures = std::collections::HashMap::new();
     let timeout = Duration::from_secs(agent.status_timeout_seconds);
     let expected_serial = neodns_dns::soa_serial(&snapshot.version);
     for zone in &snapshot.zones {
+        if skip.contains_key(&zone.id) {
+            continue;
+        }
         if let Err(error) = verify_zone(agent, &zone.name, expected_serial, timeout).await {
             failures.insert(zone.id, error);
         }
@@ -383,6 +453,18 @@ fn parse_serial(output: &str) -> Option<u32> {
 
 fn truncate_error(error: &str) -> String {
     error.chars().take(2000).collect()
+}
+
+#[derive(Serialize)]
+struct HeartbeatBody<'a> {
+    engine: &'a str,
+    agent_version: &'a str,
+}
+
+#[derive(Deserialize)]
+struct HeartbeatResponse {
+    #[serde(default)]
+    refresh_requested: bool,
 }
 
 #[derive(Serialize)]
@@ -473,6 +555,100 @@ fn write_catalog(root: &Path, bind_zones_dir: &str, snapshot: &Snapshot) -> Resu
     Ok(())
 }
 
+fn write_options(root: &Path, settings: Option<&EngineSettings>) -> Result<()> {
+    let defaults = EngineSettings::defaults("bind");
+    let settings = settings.unwrap_or(&defaults);
+    let mut body = String::from("// Generated by neodns-bind-agent. Do not edit.\n");
+    writeln!(
+        &mut body,
+        "recursion {};",
+        if settings.recursion { "yes" } else { "no" }
+    )
+    .expect("write to string");
+    writeln!(
+        &mut body,
+        "dnssec-validation {};",
+        if settings.dnssec_validation {
+            "auto"
+        } else {
+            "no"
+        }
+    )
+    .expect("write to string");
+    if !settings.forwarders.is_empty() {
+        writeln!(
+            &mut body,
+            "forwarders {{ {} }};",
+            entries(&settings.forwarders)?
+        )
+        .expect("write to string");
+    }
+    if !settings.listen_addresses.is_empty() {
+        writeln!(
+            &mut body,
+            "listen-on {{ {} }};",
+            entries(&settings.listen_addresses)?
+        )
+        .expect("write to string");
+    }
+    if settings.allow_transfer.is_empty() {
+        body.push_str("allow-transfer { none; };\n");
+    } else {
+        writeln!(
+            &mut body,
+            "allow-transfer {{ {} }};",
+            entries(&settings.allow_transfer)?
+        )
+        .expect("write to string");
+    }
+    let path = root.join("options.conf");
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, body)?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn entries(values: &[String]) -> Result<String> {
+    let mut out = String::new();
+    for value in values {
+        if !safe_value(value) {
+            anyhow::bail!("unsafe settings value {value:?}");
+        }
+        out.push_str(value);
+        out.push_str("; ");
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn safe_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/' | '-'))
+}
+
+async fn validate_options(agent: &AgentConfig) -> std::result::Result<(), String> {
+    let root = Path::new(&agent.zones_dir);
+    let body = std::fs::read_to_string(root.join("options.conf"))
+        .map_err(|error| format!("cannot read options.conf: {error}"))?;
+    let wrapper = format!("options {{\n{body}}};\n");
+    let path = root.join("options.check.conf");
+    std::fs::write(&path, wrapper).map_err(|error| format!("cannot write check file: {error}"))?;
+    let output = Command::new(&agent.checkconf_binary)
+        .arg(&path)
+        .output()
+        .await;
+    let _ = std::fs::remove_file(&path);
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(command_detail(&output)),
+        Err(error) => Err(format!(
+            "cannot execute {}: {error}",
+            agent.checkconf_binary
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +667,7 @@ mod tests {
                 default_ttl: 300,
                 records: Vec::new(),
             }],
+            settings: None,
         };
         write_catalog(directory.path(), "/zones", &snapshot).unwrap();
         let catalog = std::fs::read_to_string(directory.path().join("zones.conf")).unwrap();
@@ -498,6 +675,42 @@ mod tests {
             catalog,
             "zone \"test.home.arpa\" { type primary; file \"/zones/test.home.arpa.zone\"; };\n"
         );
+    }
+
+    #[test]
+    fn renders_forwarders_and_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        write_options(directory.path(), None).unwrap();
+        let body = std::fs::read_to_string(directory.path().join("options.conf")).unwrap();
+        assert!(body.contains("recursion no;"));
+        assert!(body.contains("dnssec-validation auto;"));
+        assert!(body.contains("allow-transfer { none; };"));
+        assert!(!body.contains("forwarders"));
+
+        let settings = neodns_core::EngineSettings {
+            engine: "bind".to_owned(),
+            forwarders: vec!["8.8.8.8".to_owned(), "1.1.1.1:53".to_owned()],
+            recursion: true,
+            dnssec_validation: false,
+            listen_addresses: vec!["10.0.1.10".to_owned()],
+            allow_transfer: vec!["10.0.0.0/8".to_owned()],
+            updated_at: None,
+        };
+        write_options(directory.path(), Some(&settings)).unwrap();
+        let body = std::fs::read_to_string(directory.path().join("options.conf")).unwrap();
+        assert!(body.contains("recursion yes;"));
+        assert!(body.contains("dnssec-validation no;"));
+        assert!(body.contains("forwarders { 8.8.8.8; 1.1.1.1:53; };"));
+        assert!(body.contains("listen-on { 10.0.1.10; };"));
+        assert!(body.contains("allow-transfer { 10.0.0.0/8; };"));
+    }
+
+    #[test]
+    fn rejects_unsafe_settings_values() {
+        assert!(!safe_value("8.8.8.8; }; zone \"x\""));
+        assert!(!safe_value(""));
+        assert!(safe_value("10.0.0.0/8"));
+        assert!(safe_value("2001:db8::/32"));
     }
 
     #[test]

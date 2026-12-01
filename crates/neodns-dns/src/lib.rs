@@ -359,6 +359,7 @@ mod tests {
                     },
                 ],
             }],
+            settings: None,
         }
     }
 

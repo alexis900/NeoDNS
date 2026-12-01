@@ -53,6 +53,12 @@
 - El reporte de publicación usa el mismo token de servicio y solo admite el
   `engine` configurado. Cada `zone_id` debe existir; no se aceptan estados
   arbitrarios.
+- El heartbeat usa el token de servicio; sin latido reciente el motor se marca
+  `stale`. El reintento exige `neodns.publication.retry`.
+- La pestaña Servicios exige `neodns.services.read`; la publicación y el agente,
+  `neodns.publication.read`; la configuración del motor, `settings.read` y
+  `settings.write`. Los ajustes se validan antes de publicarse y el agente los
+  valida otra vez con `named-checkconf`.
 - El agente BIND corre sin privilegios, valida cada zona con `named-checkzone` y
   exige que `rndc zonestatus` confirme el serial antes de reportar `applied`.
 - El adaptador debe rechazar nombres de zona duplicados entre organizaciones.

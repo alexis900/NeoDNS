@@ -41,6 +41,9 @@ neodns.record.read
 neodns.record.write
 neodns.settings.read
 neodns.settings.write
+neodns.services.read
+neodns.publication.read
+neodns.publication.retry
 neodns.admin
 ```
 
@@ -57,15 +60,18 @@ neodns.admin
 | `neodns.record.write` | Crear, actualizar y eliminar registros |
 | `neodns.settings.read` | Consultar configuración y auditoría |
 | `neodns.settings.write` | Modificar configuración |
+| `neodns.services.read` | Abrir la pestaña Servicios y su estado básico |
+| `neodns.publication.read` | Ver publicación, drift, agente y estado por zona |
+| `neodns.publication.retry` | Forzar la reaplicación del snapshot |
 | `neodns.admin` | Administración avanzada |
 
 ## Roles de la organización
 
 | Rol | Permisos |
 |---|---|
-| `neodns-viewer` | `zone.read`, `record.read`, `settings.read` |
+| `neodns-viewer` | `zone.read`, `record.read`, `settings.read`, `services.read`, `publication.read` |
 | `neodns-editor` | viewer + `zone.write`, `record.write` |
-| `neodns-admin` | editor + `settings.write`, `admin` |
+| `neodns-admin` | editor + `settings.write`, `publication.retry`, `admin` |
 
 Con `access_policy = roles`, solo un miembro con al menos uno de estos roles
 puede completar la autorización. Asigna los roles desde la consola de NeoID.

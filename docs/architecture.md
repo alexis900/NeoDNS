@@ -150,21 +150,28 @@ DnsPublisher
   └── servidor propio (snapshot pull)
 ```
 
-- `Snapshot { version, generated_at, zones }`; cada zona incluye
+- `Snapshot { version, generated_at, zones, settings }`; cada zona incluye
   `organization_id`, `organization_slug`, `name`, `default_ttl` y sus registros.
-- `version` es un SHA-256 del contenido; se usa como `ETag` y token de
-  reconciliación.
+  `settings` lleva forwarders, recursión, validación DNSSEC, direcciones de
+  escucha y ACL de transferencia del motor configurado.
+- `version` es un SHA-256 del contenido, incluidos los ajustes del motor; se usa
+  como `ETag` y token de reconciliación.
 - `GET /v1/dns/snapshot` exige `Authorization: Bearer ...` con
   `dns.snapshot_token`; no acepta sesiones de usuario.
 - `DnsPublisher` declara `EngineInfo`, `EngineCapabilities`, `apply` y el estado
   de publicación. `neodns-core` no depende de `neodns-dns`.
 - `POST /v1/dns/publications` recibe el resultado por zona del agente y lo guarda
-  en `dns_publications` (`pending`, `applied`, `failed`). `GET /v1/services`
-  agrega versión aplicada, drift, zonas pendientes y último error.
+  en `dns_publications`, con historial append-only en
+  `dns_publication_events`. `GET /v1/services` agrega versión aplicada, drift,
+  zonas pendientes, último error y estado por zona.
+- `POST /v1/dns/heartbeat` mantiene `dns_agents`; sin latido reciente la consola
+  marca el agente como `stale`. `POST /v1/dns/publications/retry` pide al agente
+  que ignore su ETag y reaplique el snapshot.
 - `FilePublisher` escribe `zones/<zone>.zone` en formato BIND y un
   `manifest.json`; `FakePublisher` se usa en tests.
-- `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf` y
-  ejecuta `rndc reconfig` directamente. No usa shell ni una API de BIND.
+- `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf`, el
+  fragmento `options.conf` y ejecuta `rndc reconfig` + `rndc reload <zona>`
+  directamente. No usa shell ni una API de BIND.
 - Antes de `rndc`, valida cada zona con `named-checkzone`. Después verifica el
   serial cargado con `rndc zonestatus`; `applied` implica que BIND cargó esa
   versión, no solo que `rndc` respondió.

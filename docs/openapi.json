@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/healthz": {
@@ -200,6 +200,54 @@
         }
       }
     },
+    "/v1/dns/heartbeat": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Records a heartbeat and returns whether a refresh was requested.",
+        "operationId": "heartbeat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeartbeatResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/dns/publications": {
       "post": {
         "tags": [
@@ -238,6 +286,27 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/publications/retry": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Requests the agent to reapply the snapshot on its next heartbeat.",
+        "operationId": "retry",
+        "responses": {
+          "204": {},
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -470,6 +539,81 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServicesDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/settings/dns": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Returns the settings published to the configured DNS engine.",
+        "operationId": "get_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Replaces the settings published to the configured DNS engine.",
+        "operationId": "update_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -914,6 +1058,42 @@
   },
   "components": {
     "schemas": {
+      "AgentStatusDto": {
+        "type": "object",
+        "description": "Agent heartbeat status.",
+        "required": [
+          "engine",
+          "last_seen_at",
+          "stale",
+          "refresh_requested"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent version."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last heartbeat."
+          },
+          "refresh_requested": {
+            "type": "boolean",
+            "description": "Whether a refresh is pending."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "Whether the heartbeat is older than the configured threshold."
+          }
+        }
+      },
       "AuditDto": {
         "type": "object",
         "description": "Audit event representation.",
@@ -1081,6 +1261,39 @@
           }
         }
       },
+      "HeartbeatRequest": {
+        "type": "object",
+        "description": "Heartbeat body.",
+        "required": [
+          "engine"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent version."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          }
+        }
+      },
+      "HeartbeatResponse": {
+        "type": "object",
+        "description": "Heartbeat response.",
+        "required": [
+          "refresh_requested"
+        ],
+        "properties": {
+          "refresh_requested": {
+            "type": "boolean",
+            "description": "Whether the agent must clear its ETag and fetch the snapshot again."
+          }
+        }
+      },
       "InfoDto": {
         "type": "object",
         "description": "Application metadata.",
@@ -1183,7 +1396,8 @@
           "pending_zones",
           "failed_zones",
           "drift",
-          "state"
+          "state",
+          "zones"
         ],
         "properties": {
           "applied_at": {
@@ -1239,6 +1453,13 @@
             "type": "integer",
             "description": "Zones in the current snapshot.",
             "minimum": 0
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZonePublicationDto"
+            },
+            "description": "Per-zone status."
           }
         }
       },
@@ -1357,10 +1578,20 @@
         "required": [
           "version",
           "public_url",
-          "snapshot",
-          "publication"
+          "snapshot"
         ],
         "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentStatusDto",
+                "description": "Agent heartbeat, when it has ever reported."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "bind": {
             "oneOf": [
               {
@@ -1377,8 +1608,15 @@
             "description": "Public console URL."
           },
           "publication": {
-            "$ref": "#/components/schemas/PublicationStatusDto",
-            "description": "Latest publication report for the configured engine."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PublicationStatusDto",
+                "description": "Latest publication report, when the session may read it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotStatusDto",
@@ -1462,6 +1700,96 @@
           }
         }
       },
+      "SettingsDto": {
+        "type": "object",
+        "description": "Engine settings published to the agent.",
+        "required": [
+          "engine",
+          "forwarders",
+          "recursion",
+          "dnssec_validation",
+          "listen_addresses",
+          "allow_transfer"
+        ],
+        "properties": {
+          "allow_transfer": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Transfer ACL."
+          },
+          "dnssec_validation": {
+            "type": "boolean",
+            "description": "Whether DNSSEC validation is enabled."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "forwarders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Upstream resolvers."
+          },
+          "listen_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Listen addresses."
+          },
+          "recursion": {
+            "type": "boolean",
+            "description": "Whether recursion is enabled."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last change."
+          }
+        }
+      },
+      "SettingsUpdateRequest": {
+        "type": "object",
+        "description": "Settings update body.",
+        "properties": {
+          "allow_transfer": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Transfer ACL, IP or CIDR."
+          },
+          "dnssec_validation": {
+            "type": "boolean",
+            "description": "Whether DNSSEC validation is enabled."
+          },
+          "forwarders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Upstream resolvers, IP or `IP:port`."
+          },
+          "listen_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Listen addresses."
+          },
+          "recursion": {
+            "type": "boolean",
+            "description": "Whether recursion is enabled."
+          }
+        }
+      },
       "SnapshotDto": {
         "type": "object",
         "description": "Engine-neutral snapshot response.",
@@ -1475,6 +1803,17 @@
             "type": "string",
             "format": "date-time",
             "description": "Generation timestamp."
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SettingsDto",
+                "description": "Engine settings, when the snapshot targets a concrete engine."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "version": {
             "type": "string",
@@ -1755,6 +2094,56 @@
             "type": "string",
             "format": "date-time",
             "description": "Last update timestamp."
+          }
+        }
+      },
+      "ZonePublicationDto": {
+        "type": "object",
+        "description": "Per-zone publication status.",
+        "required": [
+          "zone_id",
+          "zone_name",
+          "state",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last successful apply."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last error."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `applied` or `failed`."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last report."
+          },
+          "version": {
+            "type": "string",
+            "description": "Reported version."
+          },
+          "zone_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
+          },
+          "zone_name": {
+            "type": "string",
+            "description": "Zone name."
           }
         }
       }

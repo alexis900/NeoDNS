@@ -154,6 +154,13 @@ pub struct DnsConfig {
     /// Engine key used for publication status.
     #[serde(default = "default_engine")]
     pub engine: String,
+    /// Seconds without a heartbeat before the agent is stale.
+    #[serde(default = "default_stale_seconds")]
+    pub agent_stale_seconds: i64,
+}
+
+fn default_stale_seconds() -> i64 {
+    120
 }
 
 fn default_engine() -> String {
@@ -363,6 +370,7 @@ impl Config {
             } else {
                 self.dns.engine.trim().to_owned()
             },
+            agent_stale_seconds: self.dns.agent_stale_seconds.max(30),
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),

@@ -9,22 +9,31 @@ import {
   LoadingState,
   PageHeader,
   Stack,
+  Table,
+  type TableColumn,
 } from '@neoui/react';
 import type { ApiClient, ServicesStatus } from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
+import { EngineSettingsCard } from './EngineSettingsCard.js';
 
 export function ServicesView({
   client,
+  permissions,
   onSessionExpired,
 }: {
   client: ApiClient;
+  permissions: string[];
   onSessionExpired: () => void;
 }) {
   const { t, locale } = useI18n();
+  const canPublication = permissions.includes('neodns.publication.read');
+  const canRetry = permissions.includes('neodns.publication.retry');
+  const canSettings = permissions.includes('neodns.settings.read');
   const [status, setStatus] = useState<ServicesStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -52,15 +61,42 @@ export function ServicesView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
+  async function retry() {
+    setRetrying(true);
+    try {
+      await client.retryPublications();
+      await load();
+    } catch (cause) {
+      setError(
+        cause instanceof ApiRequestError && cause.status === 403
+          ? t('common.permissionDenied')
+          : t('services.retryError'),
+      );
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   return (
     <div className="neodns-main">
       <PageHeader
         title={t('services.title')}
         description={t('services.description')}
         actions={
-          <Button variant="secondary" loading={loading} onClick={() => void load()}>
-            {t('services.refresh')}
-          </Button>
+          <div className="neodns-actions">
+            {canRetry ? (
+              <Button
+                variant="secondary"
+                loading={retrying}
+                onClick={() => void retry()}
+              >
+                {t('services.retry')}
+              </Button>
+            ) : null}
+            <Button variant="secondary" loading={loading} onClick={() => void load()}>
+              {t('services.refresh')}
+            </Button>
+          </div>
         }
       />
 
@@ -116,6 +152,26 @@ export function ServicesView({
                     items={[
                       { term: t('services.address'), description: status.bind.address },
                       { term: t('services.serverVersion'), description: status.version },
+                      ...(status.agent && canPublication
+                        ? [
+                            {
+                              term: t('services.agent'),
+                              description: status.agent.stale
+                                ? t('services.agentStale')
+                                : t('services.agentActive'),
+                            },
+                            {
+                              term: t('services.agentVersion'),
+                              description: status.agent.agent_version ?? '—',
+                            },
+                            {
+                              term: t('services.lastSeen'),
+                              description: new Date(
+                                status.agent.last_seen_at,
+                              ).toLocaleString(locale),
+                            },
+                          ]
+                        : []),
                     ]}
                   />
                 </>
@@ -127,7 +183,7 @@ export function ServicesView({
         </Grid>
       ) : null}
 
-      {status ? (
+      {status?.publication ? (
         <Card>
           <Stack gap={3}>
             <h2 className="neodns-account__heading">{t('services.publication')}</h2>
@@ -140,7 +196,11 @@ export function ServicesView({
               items={[
                 {
                   term: t('services.appliedVersion'),
-                  description: status.publication.applied_version ?? t('account.none'),
+                  description: (
+                    <code className="neodns-account__subject">
+                      {status.publication.applied_version ?? t('account.none')}
+                    </code>
+                  ),
                 },
                 {
                   term: t('services.appliedAt'),
@@ -166,7 +226,69 @@ export function ServicesView({
         </Card>
       ) : null}
 
+      {status?.publication ? (
+        <Card>
+          <Stack gap={3}>
+            <h2 className="neodns-account__heading">{t('services.zoneStatus')}</h2>
+            <Table
+              rows={status.publication.zones}
+              getRowId={(row) => row.zone_id}
+              caption={t('services.zoneStatus')}
+              empty={<span>{t('services.noZones')}</span>}
+              columns={zoneColumns(t, locale)}
+            />
+          </Stack>
+        </Card>
+      ) : null}
+
+      {canSettings ? (
+        <EngineSettingsCard client={client} onSessionExpired={onSessionExpired} />
+      ) : null}
+
       <Alert tone="info">{t('services.note')}</Alert>
     </div>
   );
+}
+
+function zoneColumns(
+  t: (key: string) => string,
+  locale: string,
+): TableColumn<NonNullable<ServicesStatus['publication']>['zones'][number]>[] {
+  return [
+    { key: 'zone', header: t('services.zone'), render: (row) => row.zone_name },
+    {
+      key: 'state',
+      header: t('services.state'),
+      render: (row) => (
+        <Badge
+          tone={
+            row.state === 'applied'
+              ? 'success'
+              : row.state === 'failed'
+                ? 'danger'
+                : 'warning'
+          }
+        >
+          {row.state}
+        </Badge>
+      ),
+    },
+    {
+      key: 'version',
+      header: t('services.version'),
+      render: (row) => (
+        <code className="neodns-account__subject">{row.version.slice(0, 12)}…</code>
+      ),
+    },
+    {
+      key: 'updated',
+      header: t('services.updatedAt'),
+      render: (row) => new Date(row.updated_at).toLocaleString(locale),
+    },
+    {
+      key: 'error',
+      header: t('services.lastError'),
+      render: (row) => row.error ?? t('account.none'),
+    },
+  ];
 }

@@ -149,6 +149,10 @@ const ALL: &[&str] = &[
     "neodns.record.read",
     "neodns.record.write",
     "neodns.settings.read",
+    "neodns.settings.write",
+    "neodns.services.read",
+    "neodns.publication.read",
+    "neodns.publication.retry",
     "neodns.admin",
 ];
 
@@ -671,4 +675,197 @@ async fn publication_reports_drive_services_status() {
         publication_call(admin.app.clone(), "wrong-token", body).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+async fn service_post_json(
+    app: Router,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Option<Value>) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&bytes).ok()
+    };
+    (status, value)
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn heartbeat_and_retry_drive_agent_refresh() {
+    let admin = harness(ALL).await;
+    let body = json!({ "engine": "bind", "agent_version": "test" });
+
+    let (status, _) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "wrong",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_requested"], false);
+
+    let (status, _) = admin
+        .call("POST", "/v1/dns/publications/retry", true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_requested"], true);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_requested"], false);
+
+    let (_, services) = admin.call("GET", "/v1/services", false, None).await;
+    let services = services.expect("services");
+    assert_eq!(services["agent"]["engine"], "bind");
+    assert_eq!(services["agent"]["agent_version"], "test");
+    assert_eq!(services["agent"]["stale"], false);
+
+    sqlx::query(
+        "UPDATE dns_agents SET last_seen_at = now() - interval '10 minutes' WHERE engine = 'bind'",
+    )
+    .execute(&admin.pool)
+    .await
+    .expect("age the heartbeat");
+    let (_, services) = admin.call("GET", "/v1/services", false, None).await;
+    assert_eq!(services.expect("services")["agent"]["stale"], true);
+
+    let reader = harness(&["neodns.zone.read"]).await;
+    let (status, _) = reader
+        .call("POST", "/v1/dns/publications/retry", true, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn dns_settings_default_blank_and_validate_forwarders() {
+    let admin = harness(ALL).await;
+    sqlx::query("DELETE FROM dns_settings WHERE engine = 'bind'")
+        .execute(&admin.pool)
+        .await
+        .expect("clear settings");
+    let (status, settings) = admin.call("GET", "/v1/settings/dns", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let settings = settings.expect("settings");
+    assert_eq!(settings["engine"], "bind");
+    assert_eq!(settings["forwarders"].as_array().unwrap().len(), 0);
+    assert_eq!(settings["recursion"], false);
+    assert_eq!(settings["dnssec_validation"], true);
+
+    let (status, updated) = admin
+        .call(
+            "PUT",
+            "/v1/settings/dns",
+            true,
+            Some(json!({
+                "forwarders": ["8.8.8.8"],
+                "recursion": true,
+                "dnssec_validation": true,
+                "listen_addresses": [],
+                "allow_transfer": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated.unwrap()["forwarders"][0], "8.8.8.8");
+
+    let (status, _) = admin
+        .call(
+            "PUT",
+            "/v1/settings/dns",
+            true,
+            Some(json!({
+                "forwarders": ["not-an-ip"],
+                "recursion": true,
+                "dnssec_validation": true,
+                "listen_addresses": [],
+                "allow_transfer": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let reader = harness(&["neodns.settings.read"]).await;
+    let (status, _) = reader
+        .call(
+            "PUT",
+            "/v1/settings/dns",
+            true,
+            Some(json!({
+                "forwarders": [],
+                "recursion": false,
+                "dnssec_validation": true,
+                "listen_addresses": [],
+                "allow_transfer": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn services_sections_follow_permissions() {
+    let services_only = harness(&["neodns.services.read"]).await;
+    let (status, body) = services_only.call("GET", "/v1/services", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.expect("services");
+    assert!(body["publication"].is_null());
+    assert!(body["agent"].is_null());
+
+    let publication = harness(&["neodns.services.read", "neodns.publication.read"]).await;
+    let (status, body) = publication.call("GET", "/v1/services", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.expect("services")["publication"].is_null());
+
+    let (status, _) = publication
+        .call("POST", "/v1/dns/publications/retry", true, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

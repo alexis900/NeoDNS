@@ -42,7 +42,41 @@ export type ServicesStatus = {
     drift: boolean;
     state: string;
     last_error: string | null;
-  };
+    zones: Array<{
+      zone_id: string;
+      zone_name: string;
+      state: string;
+      version: string;
+      applied_at: string | null;
+      error: string | null;
+      updated_at: string;
+    }>;
+  } | null;
+  agent: {
+    engine: string;
+    agent_version: string | null;
+    last_seen_at: string;
+    stale: boolean;
+    refresh_requested: boolean;
+  } | null;
+};
+
+export type DnsSettings = {
+  engine: string;
+  forwarders: string[];
+  recursion: boolean;
+  dnssec_validation: boolean;
+  listen_addresses: string[];
+  allow_transfer: string[];
+  updated_at: string | null;
+};
+
+export type DnsSettingsInput = {
+  forwarders: string[];
+  recursion: boolean;
+  dnssec_validation: boolean;
+  listen_addresses: string[];
+  allow_transfer: string[];
 };
 
 export type Zone = {
@@ -93,6 +127,9 @@ export type ApiClient = {
   getSession(): Promise<Session | null>;
   getSystemInfo(): Promise<SystemInfo>;
   getServices(): Promise<ServicesStatus>;
+  getDnsSettings(): Promise<DnsSettings>;
+  updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings>;
+  retryPublications(): Promise<void>;
   logout(): Promise<string | null>;
   listZones(search?: string): Promise<Zone[]>;
   createZone(input: ZoneInput): Promise<Zone>;

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use neodns_core::Permission;
+use chrono::Utc;
+use neodns_core::{Permission, PublicationState, ZonePublication};
 use serde::Serialize;
 use tokio::net::TcpStream;
 
@@ -24,8 +25,10 @@ pub struct ServicesDto {
     pub snapshot: SnapshotStatusDto,
     /// BIND test target, when configured.
     pub bind: Option<BindStatusDto>,
-    /// Latest publication report for the configured engine.
-    pub publication: PublicationStatusDto,
+    /// Latest publication report, when the session may read it.
+    pub publication: Option<PublicationStatusDto>,
+    /// Agent heartbeat, when it has ever reported.
+    pub agent: Option<AgentStatusDto>,
 }
 
 /// Snapshot status.
@@ -52,6 +55,54 @@ pub struct BindStatusDto {
     pub reachable: bool,
 }
 
+/// Agent heartbeat status.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AgentStatusDto {
+    /// Engine key.
+    pub engine: String,
+    /// Agent version.
+    pub agent_version: Option<String>,
+    /// Last heartbeat.
+    pub last_seen_at: chrono::DateTime<Utc>,
+    /// Whether the heartbeat is older than the configured threshold.
+    pub stale: bool,
+    /// Whether a refresh is pending.
+    pub refresh_requested: bool,
+}
+
+/// Per-zone publication status.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ZonePublicationDto {
+    /// Zone id.
+    pub zone_id: uuid::Uuid,
+    /// Zone name.
+    pub zone_name: String,
+    /// `pending`, `applied` or `failed`.
+    pub state: String,
+    /// Reported version.
+    pub version: String,
+    /// Last successful apply.
+    pub applied_at: Option<chrono::DateTime<Utc>>,
+    /// Last error.
+    pub error: Option<String>,
+    /// Last report.
+    pub updated_at: chrono::DateTime<Utc>,
+}
+
+impl From<ZonePublication> for ZonePublicationDto {
+    fn from(zone: ZonePublication) -> Self {
+        Self {
+            zone_id: zone.zone_id,
+            zone_name: zone.zone_name,
+            state: zone.state.as_str().to_owned(),
+            version: zone.version,
+            applied_at: zone.applied_at,
+            error: zone.error,
+            updated_at: zone.updated_at,
+        }
+    }
+}
+
 /// Returns the DNS services status visible to an administrator.
 #[utoipa::path(
     get,
@@ -66,17 +117,59 @@ pub async fn services(
     State(state): State<AppState>,
     CurrentSession(session): CurrentSession,
 ) -> Result<Json<ServicesDto>, ApiError> {
-    session.principal.require(Permission::Admin)?;
-    let snapshot = state.snapshots.load().await?;
-    let records = snapshot.zones.iter().map(|zone| zone.records.len()).sum();
-    let publication = state
-        .publications
-        .summary(
-            &state.config.dns_engine,
-            &snapshot.version,
-            snapshot.zones.len(),
-        )
+    session.principal.require(Permission::ServicesRead)?;
+    let snapshot = state
+        .snapshots
+        .load_for_engine(&state.config.dns_engine)
         .await?;
+    let records = snapshot.zones.iter().map(|zone| zone.records.len()).sum();
+    let (publication, agent) = if session.principal.has(Permission::PublicationRead) {
+        let summary = state
+            .publications
+            .summary(
+                &state.config.dns_engine,
+                &snapshot.version,
+                snapshot.zones.len(),
+            )
+            .await?;
+        let mut zones = state.publications.zones(&state.config.dns_engine).await?;
+        for zone in &snapshot.zones {
+            if !zones.iter().any(|row| row.zone_id == zone.id) {
+                zones.push(ZonePublication {
+                    zone_id: zone.id,
+                    zone_name: zone.name.clone(),
+                    state: PublicationState::Pending,
+                    version: snapshot.version.clone(),
+                    applied_at: None,
+                    error: None,
+                    updated_at: Utc::now(),
+                });
+            }
+        }
+        zones.sort_by(|left, right| left.zone_name.cmp(&right.zone_name));
+        let mut publication = PublicationStatusDto::from(summary);
+        publication.zones = zones.into_iter().map(ZonePublicationDto::from).collect();
+        let agent = state
+            .publications
+            .agent(&state.config.dns_engine)
+            .await?
+            .map(|agent| {
+                let heartbeat_stale = Utc::now()
+                    .signed_duration_since(agent.last_seen_at)
+                    .num_seconds()
+                    > state.config.agent_stale_seconds;
+                AgentStatusDto {
+                    engine: agent.engine,
+                    agent_version: agent.agent_version,
+                    last_seen_at: agent.last_seen_at,
+                    stale: heartbeat_stale,
+                    refresh_requested: agent.refresh_requested,
+                }
+            });
+        (Some(publication), agent)
+    } else {
+        (None, None)
+    };
     let bind = match state.config.dns_bind_address.as_deref() {
         Some(address) => {
             let reachable =
@@ -104,6 +197,7 @@ pub async fn services(
             ),
         },
         bind,
-        publication: publication.into(),
+        publication,
+        agent,
     }))
 }

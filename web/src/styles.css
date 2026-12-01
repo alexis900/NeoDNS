@@ -17,6 +17,17 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.82em;
   overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.neodns-main .neo-description-list__row {
+  min-width: 0;
+}
+
+.neodns-main .neo-description-list__row dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .neodns-login {

@@ -1,6 +1,8 @@
 import type {
   ApiClient,
   DnsRecord,
+  DnsSettings,
+  DnsSettingsInput,
   RecordInput,
   RecordUpdate,
   Session,
@@ -101,6 +103,21 @@ export const httpClient: ApiClient = {
 
   getServices(): Promise<ServicesStatus> {
     return json<ServicesStatus>('/v1/services');
+  },
+
+  getDnsSettings(): Promise<DnsSettings> {
+    return json<DnsSettings>('/v1/settings/dns');
+  },
+
+  updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings> {
+    return json<DnsSettings>('/v1/settings/dns', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  },
+
+  retryPublications(): Promise<void> {
+    return empty('/v1/dns/publications/retry', { method: 'POST' });
   },
 
   async logout(): Promise<string | null> {

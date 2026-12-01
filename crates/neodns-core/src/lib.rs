@@ -12,6 +12,7 @@ pub mod model;
 pub mod permissions;
 pub mod publications;
 pub mod records;
+pub mod settings;
 pub mod snapshot;
 pub mod zones;
 
@@ -24,8 +25,10 @@ pub use error::{DomainError, Result};
 pub use model::{Actor, NewRecord, NewZone, Record, RecordUpdate, Zone, ZoneUpdate};
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use publications::{
-    PublicationReport, PublicationService, PublicationState, PublicationSummary, PublicationZone,
+    AgentStatus, PublicationReport, PublicationService, PublicationState, PublicationSummary,
+    PublicationZone, ZonePublication,
 };
 pub use records::RecordService;
+pub use settings::{EngineSettings, SettingsService, SettingsUpdate};
 pub use snapshot::{Snapshot, SnapshotRecord, SnapshotService, SnapshotZone, snapshot_version};
 pub use zones::ZoneService;

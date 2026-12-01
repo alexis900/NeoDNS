@@ -21,19 +21,28 @@ pub enum Permission {
     SettingsRead,
     /// Change application settings.
     SettingsWrite,
+    /// Open the services view and read its basic status.
+    ServicesRead,
+    /// Read publication state, drift and per-zone results.
+    PublicationRead,
+    /// Ask the engine agent to reapply the snapshot.
+    PublicationRetry,
     /// Advanced application administration.
     Admin,
 }
 
 impl Permission {
     /// Every permission understood by NeoDNS 0.1.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::ZoneRead,
         Self::ZoneWrite,
         Self::RecordRead,
         Self::RecordWrite,
         Self::SettingsRead,
         Self::SettingsWrite,
+        Self::ServicesRead,
+        Self::PublicationRead,
+        Self::PublicationRetry,
         Self::Admin,
     ];
 
@@ -47,6 +56,9 @@ impl Permission {
             Self::RecordWrite => "neodns.record.write",
             Self::SettingsRead => "neodns.settings.read",
             Self::SettingsWrite => "neodns.settings.write",
+            Self::ServicesRead => "neodns.services.read",
+            Self::PublicationRead => "neodns.publication.read",
+            Self::PublicationRetry => "neodns.publication.retry",
             Self::Admin => "neodns.admin",
         }
     }
@@ -77,6 +89,8 @@ pub fn role_permissions(role: &str) -> Option<&'static [Permission]> {
         Permission::ZoneRead,
         Permission::RecordRead,
         Permission::SettingsRead,
+        Permission::ServicesRead,
+        Permission::PublicationRead,
     ];
     const EDITOR: &[Permission] = &[
         Permission::ZoneRead,
@@ -84,6 +98,8 @@ pub fn role_permissions(role: &str) -> Option<&'static [Permission]> {
         Permission::RecordRead,
         Permission::RecordWrite,
         Permission::SettingsRead,
+        Permission::ServicesRead,
+        Permission::PublicationRead,
     ];
     const ADMIN: &[Permission] = &[
         Permission::ZoneRead,
@@ -92,6 +108,9 @@ pub fn role_permissions(role: &str) -> Option<&'static [Permission]> {
         Permission::RecordWrite,
         Permission::SettingsRead,
         Permission::SettingsWrite,
+        Permission::ServicesRead,
+        Permission::PublicationRead,
+        Permission::PublicationRetry,
         Permission::Admin,
     ];
     match role {

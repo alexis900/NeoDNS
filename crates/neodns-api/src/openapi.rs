@@ -35,7 +35,11 @@ use utoipa::OpenApi;
         crate::system::audit,
         crate::snapshot::snapshot,
         crate::services::services,
-        crate::publications::report
+        crate::publications::report,
+        crate::publications::heartbeat,
+        crate::publications::retry,
+        crate::settings::get_settings,
+        crate::settings::update_settings
     ),
     components(schemas(
         crate::dto::ZoneDto,
@@ -53,12 +57,18 @@ use utoipa::OpenApi;
         crate::dto::SnapshotDto,
         crate::dto::SnapshotZoneDto,
         crate::dto::SnapshotRecordDto,
+        crate::dto::SettingsDto,
+        crate::dto::SettingsUpdateRequest,
         crate::services::ServicesDto,
         crate::services::SnapshotStatusDto,
         crate::services::BindStatusDto,
+        crate::services::AgentStatusDto,
+        crate::services::ZonePublicationDto,
         crate::publications::PublicationReportRequest,
         crate::publications::PublicationZoneRequest,
-        crate::publications::PublicationStatusDto
+        crate::publications::PublicationStatusDto,
+        crate::publications::HeartbeatRequest,
+        crate::publications::HeartbeatResponse
     ))
 )]
 pub struct ApiDoc;

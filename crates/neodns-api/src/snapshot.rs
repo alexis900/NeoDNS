@@ -33,7 +33,10 @@ pub async fn snapshot(
 ) -> Result<Response, ApiError> {
     service_auth::authorize(&state, &headers)?;
 
-    let snapshot = state.snapshots.load().await?;
+    let snapshot = state
+        .snapshots
+        .load_for_engine(&state.config.dns_engine)
+        .await?;
     let etag = format!("\"{}\"", snapshot.version);
     let unchanged = headers
         .get(IF_NONE_MATCH)

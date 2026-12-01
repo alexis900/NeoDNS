@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::dns::RecordType;
 use crate::error::{DomainError, Result};
+use crate::settings::{EngineSettings, SettingsService};
 
 /// Complete DNS snapshot for one installation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +26,9 @@ pub struct Snapshot {
     pub generated_at: DateTime<Utc>,
     /// Zones with their records.
     pub zones: Vec<SnapshotZone>,
+    /// Engine settings, when the snapshot is generated for a concrete engine.
+    #[serde(default)]
+    pub settings: Option<EngineSettings>,
 }
 
 /// One zone in a snapshot.
@@ -81,6 +85,16 @@ impl SnapshotService {
 
     /// Loads all zones and records and computes the content version.
     pub async fn load(&self) -> Result<Snapshot> {
+        self.load_inner(None).await
+    }
+
+    /// Loads the snapshot for an engine, including its settings.
+    pub async fn load_for_engine(&self, engine: &str) -> Result<Snapshot> {
+        let settings = SettingsService::new(self.pool.clone()).load(engine).await?;
+        self.load_inner(Some(settings)).await
+    }
+
+    async fn load_inner(&self, settings: Option<EngineSettings>) -> Result<Snapshot> {
         let zone_rows = sqlx::query(
             "SELECT id, organization_id, organization_slug, name, default_ttl
                FROM zones
@@ -128,11 +142,12 @@ impl SnapshotService {
             });
         }
 
-        let version = snapshot_version(&zones);
+        let version = snapshot_version_with(&zones, settings.as_ref());
         Ok(Snapshot {
             version,
             generated_at: Utc::now(),
             zones,
+            settings,
         })
     }
 }
@@ -148,8 +163,12 @@ fn to_u16(value: Option<i32>) -> Option<u16> {
 /// Computes the content hash used as snapshot version and ETag.
 #[must_use]
 pub fn snapshot_version(zones: &[SnapshotZone]) -> String {
+    snapshot_version_with(zones, None)
+}
+
+fn snapshot_version_with(zones: &[SnapshotZone], settings: Option<&EngineSettings>) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"neodns-snapshot-v1");
+    hasher.update(b"neodns-snapshot-v2");
     for zone in zones {
         hasher.update(zone.id.as_bytes());
         hasher.update(zone.organization_id.as_bytes());
@@ -170,6 +189,23 @@ pub fn snapshot_version(zones: &[SnapshotZone]) -> String {
             hasher.update(record.priority.unwrap_or(0).to_be_bytes());
             hasher.update(record.weight.unwrap_or(0).to_be_bytes());
             hasher.update(record.port.unwrap_or(0).to_be_bytes());
+        }
+    }
+    if let Some(settings) = settings {
+        hasher.update(settings.engine.as_bytes());
+        hasher.update([u8::from(settings.recursion)]);
+        hasher.update([u8::from(settings.dnssec_validation)]);
+        for value in &settings.forwarders {
+            hasher.update(value.as_bytes());
+            hasher.update([0]);
+        }
+        for value in &settings.listen_addresses {
+            hasher.update(value.as_bytes());
+            hasher.update([0]);
+        }
+        for value in &settings.allow_transfer {
+            hasher.update(value.as_bytes());
+            hasher.update([0]);
         }
     }
     hex::encode(hasher.finalize())

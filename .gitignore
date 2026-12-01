@@ -14,3 +14,4 @@
 *.crt
 *.pem
 .DS_Store
+/deploy/bind-test/zones/options.conf

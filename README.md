@@ -1,7 +1,7 @@
 # NeoDNS
 
-- **Versión:** 0.1.0
-- **Estado:** modelo, API y consola propios; **todavía no sirve DNS ni publica zonas en un motor**
+- **Versión:** 0.2.0
+- **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat y configuración del motor
 - **Aplicación NeoID:** `neodns` en la organización `homelab`
 - **Licencia:** Apache-2.0
 

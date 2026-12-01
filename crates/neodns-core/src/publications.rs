@@ -7,6 +7,38 @@ use uuid::Uuid;
 
 use crate::error::{DomainError, Result};
 
+/// Registered engine agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatus {
+    /// Engine key.
+    pub engine: String,
+    /// Agent version, when reported.
+    pub agent_version: Option<String>,
+    /// Last heartbeat.
+    pub last_seen_at: DateTime<Utc>,
+    /// Whether a refresh was requested.
+    pub refresh_requested: bool,
+}
+
+/// Current per-zone publication row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZonePublication {
+    /// Zone id.
+    pub zone_id: Uuid,
+    /// Zone name.
+    pub zone_name: String,
+    /// Current state.
+    pub state: PublicationState,
+    /// Reported version.
+    pub version: String,
+    /// Last successful apply.
+    pub applied_at: Option<DateTime<Utc>>,
+    /// Last error.
+    pub error: Option<String>,
+    /// Last report.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Publication state of one zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -147,9 +179,126 @@ impl PublicationService {
             if affected.rows_affected() == 0 {
                 return Err(DomainError::NotFound);
             }
+            sqlx::query(
+                "INSERT INTO dns_publication_events (
+                    id, engine, zone_id, organization_id, version, state, error, occurred_at
+                 )
+                 SELECT $1, $2, z.id, z.organization_id, $4, $5, $6, now()
+                   FROM zones z
+                  WHERE z.id = $3",
+            )
+            .bind(Uuid::now_v7())
+            .bind(&report.engine)
+            .bind(zone.zone_id)
+            .bind(&report.version)
+            .bind(zone.state.as_str())
+            .bind(&zone.error)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Records a heartbeat and returns whether a refresh was requested.
+    pub async fn heartbeat(&self, engine: &str, agent_version: Option<&str>) -> Result<bool> {
+        let refresh: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+            "INSERT INTO dns_agents (
+                engine, agent_version, last_seen_at, refresh_requested_at,
+                created_at, updated_at
+             )
+             VALUES ($1, $2, now(), NULL, now(), now())
+             ON CONFLICT (engine) DO UPDATE
+                SET agent_version = EXCLUDED.agent_version,
+                    last_seen_at = now(),
+                    updated_at = now()
+             RETURNING refresh_requested_at",
+        )
+        .bind(engine)
+        .bind(agent_version)
+        .fetch_one(&self.pool)
+        .await?;
+        let requested = refresh.flatten().is_some();
+        if requested {
+            sqlx::query(
+                "UPDATE dns_agents SET refresh_requested_at = NULL, updated_at = now()
+                  WHERE engine = $1",
+            )
+            .bind(engine)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(requested)
+    }
+
+    /// Requests a full refresh on the next heartbeat.
+    pub async fn request_refresh(&self, engine: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO dns_agents (
+                engine, agent_version, last_seen_at, refresh_requested_at,
+                created_at, updated_at
+             )
+             VALUES ($1, NULL, now(), now(), now(), now())
+             ON CONFLICT (engine) DO UPDATE
+                SET refresh_requested_at = now(), updated_at = now()",
+        )
+        .bind(engine)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns the last heartbeat for an engine.
+    pub async fn agent(&self, engine: &str) -> Result<Option<AgentStatus>> {
+        let row = sqlx::query(
+            "SELECT engine, agent_version, last_seen_at, refresh_requested_at
+               FROM dns_agents
+              WHERE engine = $1",
+        )
+        .bind(engine)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(AgentStatus {
+                engine: row.try_get("engine")?,
+                agent_version: row.try_get("agent_version")?,
+                last_seen_at: row.try_get("last_seen_at")?,
+                refresh_requested: row
+                    .try_get::<Option<DateTime<Utc>>, _>("refresh_requested_at")?
+                    .is_some(),
+            })
+        })
+        .transpose()
+    }
+
+    /// Lists the current publication status per zone for one engine.
+    pub async fn zones(&self, engine: &str) -> Result<Vec<ZonePublication>> {
+        let rows = sqlx::query(
+            "SELECT p.zone_id, z.name AS zone_name, p.state, p.version,
+                    p.applied_at, p.error, p.updated_at
+               FROM dns_publications p
+               JOIN zones z ON z.id = p.zone_id
+              WHERE p.engine = $1
+              ORDER BY lower(z.name)",
+        )
+        .bind(engine)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let state: String = row.try_get("state")?;
+                Ok(ZonePublication {
+                    zone_id: row.try_get("zone_id")?,
+                    zone_name: row.try_get("zone_name")?,
+                    state: PublicationState::parse(&state)
+                        .ok_or_else(|| DomainError::validation("invalid publication state"))?,
+                    version: row.try_get("version")?,
+                    applied_at: row.try_get("applied_at")?,
+                    error: row.try_get("error")?,
+                    updated_at: row.try_get("updated_at")?,
+                })
+            })
+            .collect()
     }
 
     /// Summarizes the publication state for one engine.

@@ -1,13 +1,13 @@
 # Roadmap
 
-## 0.1 — Base funcional (actual)
+## 0.1 — Base funcional
 
 - Login OIDC contra NeoID y sesiones de servidor.
 - CRUD de zonas y registros con permisos `neodns.*`.
 - Aislamiento por organización, auditoría append-only y OpenAPI.
 - Consola NeoUI con ES/EN.
 
-## 0.2 — Motor DNS (en curso)
+## 0.2 — Motor DNS (actual)
 
 - [x] Contrato de snapshot versionado y endpoint de servicio.
 - [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
@@ -16,6 +16,10 @@
 - [x] Estado de publicación por zona y drift en la vista Servicios.
 - [x] Endurecimiento del agente BIND: `named-checkzone`, verificación con
   `rndc zonestatus` y ejecución sin root.
+- [x] Heartbeat, estado `stale`, historial de publicación y reintento.
+- [x] Configuración del motor en el snapshot: forwarders, recursión, DNSSEC,
+  escucha y transferencia, validada con `named-checkconf`.
+- [x] Permisos por sección de Servicios y runbook de producción BIND.
 - [ ] Adaptador de publicación para PowerDNS (API HTTP), con modo de solo lectura y
   reconciliación de zonas.
 - [ ] Importación y exportación de zonas en formato BIND.

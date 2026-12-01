@@ -52,6 +52,7 @@ export function Workspace({
   const canWriteZones = session.permissions.includes('neodns.zone.write');
   const canWriteRecords = session.permissions.includes('neodns.record.write');
   const canAdmin = session.permissions.includes('neodns.admin');
+  const canServices = session.permissions.includes('neodns.services.read');
 
   useEffect(() => {
     let active = true;
@@ -212,7 +213,7 @@ export function Workspace({
           {t('account.title')}
         </SidebarItem>
       </SidebarGroup>
-      {canAdmin ? (
+      {canServices ? (
         <SidebarGroup label={t('services.group')}>
           <SidebarItem
             active={view === 'services'}
@@ -236,7 +237,7 @@ export function Workspace({
       organization={<Badge tone="neutral">{session.organization}</Badge>}
       actions={
         <div className="neodns-actions">
-          {canAdmin ? (
+          {canServices ? (
             <Button
               className="neodns-header__services"
               size="sm"
@@ -283,7 +284,7 @@ export function Workspace({
           signOutLabel={t('logout')}
           onSignOut={() => void logout()}
         >
-          {canAdmin ? (
+          {canServices ? (
             <MenuItem onSelect={() => setView('services')}>
               {t('services.title')}
             </MenuItem>
@@ -305,7 +306,11 @@ export function Workspace({
       {view === 'account' ? (
         <AccountView session={session} info={info} onLogout={() => void logout()} />
       ) : view === 'services' ? (
-        <ServicesView client={client} onSessionExpired={onSessionExpired} />
+        <ServicesView
+          client={client}
+          permissions={session.permissions}
+          onSessionExpired={onSessionExpired}
+        />
       ) : loadError ? (
         <Alert tone="error" title={loadError}>
           <Button

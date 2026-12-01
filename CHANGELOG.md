@@ -6,7 +6,7 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
-## [Unreleased]
+## [0.2.0] - 2026-12-01
 
 ### Added
 
@@ -18,6 +18,15 @@ Todas las versiones notables se documentan aquí. El formato sigue
   snapshot -> ficheros de zona -> `rndc reconfig`.
 - Endurecimiento del agente: `named-checkzone` antes de recargar, verificación
   del serial con `rndc zonestatus` y ejecución como UID `65532`.
+- Heartbeat del agente, estado `stale`, estado por zona, historial de publicación
+  y botón **Reintentar publicación**.
+- Configuración del motor publicada en el snapshot: forwarders, recursión,
+  validación DNSSEC, direcciones de escucha y ACL de transferencia. El agente
+  escribe y valida `options.conf` con `named-checkconf`.
+- Permisos `neodns.services.read`, `neodns.publication.read` y
+  `neodns.publication.retry`; la pestaña Servicios y sus tarjetas se muestran
+  según permisos.
+- Runbook de producción BIND en `docs/production-bind.md`.
 - Vista **Servicios** en la consola con estado del snapshot, endpoint y BIND de
   pruebas, y actualización bajo demanda.
 - Publicación por zona en `dns_publications`, reporte del agente en

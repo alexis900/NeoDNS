@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use neodns_auth::{LoginService, SessionService};
-use neodns_core::{AuditLog, PublicationService, RecordService, SnapshotService, ZoneService};
+use neodns_core::{
+    AuditLog, PublicationService, RecordService, SettingsService, SnapshotService, ZoneService,
+};
 use sqlx::PgPool;
 
 /// HTTP-facing configuration that is not secret.
@@ -19,6 +21,8 @@ pub struct ApiConfig {
     pub dns_bind_address: Option<String>,
     /// Engine key used for publication status, default `bind`.
     pub dns_engine: String,
+    /// Seconds without a heartbeat before the agent is considered stale.
+    pub agent_stale_seconds: i64,
     /// Add `Secure` to cookies. Mandatory outside local development.
     pub cookie_secure: bool,
     /// Session cookie name.
@@ -43,6 +47,7 @@ impl Default for ApiConfig {
             snapshot_token: None,
             dns_bind_address: None,
             dns_engine: "bind".to_owned(),
+            agent_stale_seconds: 120,
             cookie_secure: false,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),
@@ -75,6 +80,8 @@ pub struct AppState {
     pub snapshots: Arc<SnapshotService>,
     /// Publication reports from DNS agents.
     pub publications: Arc<PublicationService>,
+    /// Engine settings published with the snapshot.
+    pub settings: Arc<SettingsService>,
 }
 
 impl AppState {
@@ -93,6 +100,7 @@ impl AppState {
             audit: Arc::new(AuditLog::new(pool.clone())),
             snapshots: Arc::new(SnapshotService::new(pool.clone())),
             publications: Arc::new(PublicationService::new(pool.clone())),
+            settings: Arc::new(SettingsService::new(pool.clone())),
             sessions,
             login,
             pool,

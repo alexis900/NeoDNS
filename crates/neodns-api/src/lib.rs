@@ -9,6 +9,7 @@ pub mod records;
 pub mod routes;
 pub mod service_auth;
 pub mod services;
+pub mod settings;
 pub mod snapshot;
 pub mod state;
 pub mod system;

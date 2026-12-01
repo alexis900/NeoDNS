@@ -3,11 +3,12 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use neodns_core::{PublicationReport, PublicationState, PublicationZone};
+use neodns_core::{Permission, PublicationReport, PublicationState, PublicationZone};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::CurrentSession;
 use crate::error::{ApiError, Problem};
 use crate::service_auth;
 use crate::state::AppState;
@@ -58,6 +59,8 @@ pub struct PublicationStatusDto {
     pub state: String,
     /// Last failure message.
     pub last_error: Option<String>,
+    /// Per-zone status.
+    pub zones: Vec<crate::services::ZonePublicationDto>,
 }
 
 impl From<neodns_core::PublicationSummary> for PublicationStatusDto {
@@ -73,8 +76,79 @@ impl From<neodns_core::PublicationSummary> for PublicationStatusDto {
             drift: summary.drift,
             state: summary.state.as_str().to_owned(),
             last_error: summary.last_error,
+            zones: Vec::new(),
         }
     }
+}
+
+/// Records a heartbeat and returns whether a refresh was requested.
+#[utoipa::path(
+    post,
+    path = "/v1/dns/heartbeat",
+    tag = "dns",
+    request_body = HeartbeatRequest,
+    responses(
+        (status = 200, body = HeartbeatResponse),
+        (status = 401, body = Problem),
+        (status = 503, body = Problem)
+    )
+)]
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HeartbeatRequest>,
+) -> Result<Json<HeartbeatResponse>, ApiError> {
+    service_auth::authorize(&state, &headers)?;
+    if body.engine != state.config.dns_engine {
+        return Err(ApiError::Validation(format!(
+            "unknown engine {:?}; expected {:?}",
+            body.engine, state.config.dns_engine
+        )));
+    }
+    let refresh_requested = state
+        .publications
+        .heartbeat(&body.engine, body.agent_version.as_deref())
+        .await?;
+    Ok(Json(HeartbeatResponse { refresh_requested }))
+}
+
+/// Requests the agent to reapply the snapshot on its next heartbeat.
+#[utoipa::path(
+    post,
+    path = "/v1/dns/publications/retry",
+    tag = "dns",
+    responses(
+        (status = 204),
+        (status = 403, body = Problem)
+    )
+)]
+pub async fn retry(
+    State(state): State<AppState>,
+    CurrentSession(session): CurrentSession,
+) -> Result<StatusCode, ApiError> {
+    session.principal.require(Permission::PublicationRetry)?;
+    state
+        .publications
+        .request_refresh(&state.config.dns_engine)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Heartbeat body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct HeartbeatRequest {
+    /// Engine key.
+    pub engine: String,
+    /// Agent version.
+    #[serde(default)]
+    pub agent_version: Option<String>,
+}
+
+/// Heartbeat response.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HeartbeatResponse {
+    /// Whether the agent must clear its ETag and fetch the snapshot again.
+    pub refresh_requested: bool,
 }
 
 /// Records the result of applying a snapshot.

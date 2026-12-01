@@ -6,7 +6,7 @@ services:
     command:
       - sh
       - -c
-      - "touch /zones/zones.conf && chown -R 65532:65532 /zones"
+      - "touch /zones/zones.conf && printf 'recursion no;\\ndnssec-validation auto;\\nallow-transfer { none; };\\n' > /zones/options.conf && chown -R 65532:65532 /zones"
     volumes:
       - ./zones:/zones
     restart: "no"

@@ -114,7 +114,10 @@ Purga `login_requests` caducados y sesiones caducadas o revocadas con más de
 
 ### Vista Servicios
 
-La consola muestra `Servicios` para administradores (`neodns.admin`):
+La consola muestra `Servicios` con `neodns.services.read`. Cada sección tiene su
+propio permiso: `neodns.publication.read` (publicación y zonas),
+`neodns.publication.retry` (reintento) y `neodns.settings.read/write`
+(configuración del motor). `neodns.admin` no es necesario para ver la pestaña.
 
 - Versión y contenido del snapshot.
 - Endpoint `/v1/dns/snapshot`.
@@ -123,8 +126,31 @@ La consola muestra `Servicios` para administradores (`neodns.admin`):
 - Botón **Actualizar estado**.
 
 El agente reporta en `POST /v1/dns/publications`; la vista muestra la versión
-aplicada, si hay drift, zonas aplicadas/con error y el último error. No arranca ni
-para contenedores; eso queda fuera de la API de NeoDNS a propósito.
+aplicada, si hay drift, zonas aplicadas/con error, el último error y el estado por
+zona. También muestra el último latido del agente y permite **Reintentar
+publicación** (`POST /v1/dns/publications/retry`), que fuerza al agente a ignorar
+su ETag. No arranca ni para contenedores; eso queda fuera de la API de NeoDNS a
+propósito.
+
+### Configuración del motor
+
+La tarjeta **Configuración del motor DNS** publica estos ajustes en el snapshot:
+
+- **Forwarders**: IP o `IP:puerto`, separados por comas. Por defecto, vacío.
+- **Recursión**: por defecto, desactivada.
+- **Validación DNSSEC**: activa por defecto.
+- **Direcciones de escucha**: vacío usa el valor por defecto del motor.
+- **Transferencia de zona**: IP o CIDR; vacío deniega todas.
+
+El agente escribe `options.conf` y lo valida con `named-checkconf` antes de
+recargar. BIND debe incluirlo dentro de su bloque `options`:
+
+```bind
+options {
+    directory "/var/cache/bind";
+    include "/zones/options.conf";
+};
+```
 
 Configura la dirección del motor:
 
@@ -172,8 +198,9 @@ dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
 
 - DNS en `10.0.1.10:5354` (5353 está ocupado por mDNS).
 - Zona de prueba `test.home.arpa`.
-- El agente escribe `zones/` y ejecuta `rndc reconfig` directamente, sin shell.
-- Antes de recargar valida cada zona con `named-checkzone`.
+- El agente escribe `zones/` y ejecuta `rndc reconfig` + `rndc reload` sin shell.
+- Antes de recargar valida cada zona con `named-checkzone` y `options.conf` con
+  `named-checkconf`.
 - Después comprueba el serial cargado con `rndc zonestatus`; solo entonces
   reporta `applied`. Si falla, reporta `failed` con el detalle.
 - El agente corre como UID `65532`, no como root.
@@ -186,7 +213,7 @@ dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
 curl -fsS https://neodns.home.arpa/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.1.0"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.2.0"}` cuando PostgreSQL responde.
 
 ## Logs
 
