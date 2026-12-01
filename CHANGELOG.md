@@ -20,6 +20,15 @@ Todas las versiones notables se documentan aquí. El formato sigue
   reinicio.
 - El servidor rechaza reportes de versiones atrasadas, deduplica eventos y
   conserva la versión realmente servida frente a intentos fallidos.
+- El fast path reconcilia BIND con `reconfig`/`reload` si el serial ya no
+  coincide, en vez de quedarse reintentando sin actuar.
+- Un fallo de poda no invalida una confirmación ya durable; un fallo al borrar
+  un reporte aceptado tampoco convierte la publicación en fallida.
+- La recuperación sin `current` no poda la única release disponible.
+- El resumen ignora fallos de versiones anteriores y no los confunde con el
+  snapshot actual.
+- Los errores globales de rollback/verificación no envían nombres de zonas de
+  otras organizaciones; se reporta un texto genérico.
 
 ### Added
 
