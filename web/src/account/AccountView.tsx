@@ -1,14 +1,16 @@
-import { Button, PageHeader, ProfileSummary } from '@neoui/react';
-import type { Session, SystemInfo } from '../api/types.js';
+import { Button, PageHeader, ProfileSummary, ReleaseNotes } from '@neoui/react';
+import type { Changelog, Session, SystemInfo } from '../api/types.js';
 import { useI18n } from '../i18n.js';
 
 export function AccountView({
   session,
   info,
+  changelog,
   onLogout,
 }: {
   session: Session;
   info: SystemInfo | null;
+  changelog: Changelog | null;
   onLogout: () => void;
 }) {
   const { t, locale } = useI18n();
@@ -64,6 +66,13 @@ export function AccountView({
         permissions={session.permissions}
         permissionsEmptyLabel={t('account.none')}
         notice={t('account.manage')}
+      />
+
+      <ReleaseNotes
+        title={t('account.changelog', {
+          version: changelog?.version ?? info?.version ?? '',
+        })}
+        markdown={changelog?.markdown ?? t('account.changelog.empty')}
       />
     </div>
   );

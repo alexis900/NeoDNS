@@ -695,6 +695,22 @@ async fn record_types_come_from_the_catalogue_and_extended_types_are_accepted() 
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn changelog_exposes_the_running_version() {
+    let admin = harness(ALL).await;
+    let (status, body) = admin.call("GET", "/v1/system/changelog", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.expect("changelog");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        body["markdown"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("## [{}]", env!("CARGO_PKG_VERSION")))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn anonymous_requests_are_rejected() {
     let harness = harness(ALL).await;
     let request = Request::builder()

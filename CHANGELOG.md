@@ -53,6 +53,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
   los SHA-256 de los ficheros existentes.
 - Una release BIND no se confirma sin el marcador `verified`, y el agente
   comprueba que `rndc zonestatus` cargó el fichero de la release esperada.
+- La consola muestra las novedades de la versión actual desde
+  `GET /v1/system/changelog`.
 
 ### Added
 

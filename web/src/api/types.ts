@@ -17,6 +17,11 @@ export type SystemInfo = {
   issuer: string;
 };
 
+export type Changelog = {
+  version: string;
+  markdown: string;
+};
+
 export type ServicesStatus = {
   version: string;
   public_url: string;
@@ -135,6 +140,7 @@ export type RecordUpdate = Omit<RecordInput, 'type'>;
 export type ApiClient = {
   getSession(): Promise<Session | null>;
   getSystemInfo(): Promise<SystemInfo>;
+  getChangelog(): Promise<Changelog>;
   getServices(): Promise<ServicesStatus>;
   getDnsSettings(): Promise<DnsSettings>;
   updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings>;

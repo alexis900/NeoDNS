@@ -732,6 +732,26 @@
         }
       }
     },
+    "/v1/system/changelog": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Changelog for the running version.",
+        "operationId": "changelog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangelogDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/system/info": {
       "get": {
         "tags": [
@@ -1261,6 +1281,24 @@
           "reachable": {
             "type": "boolean",
             "description": "Whether the TCP port accepted a connection within one second."
+          }
+        }
+      },
+      "ChangelogDto": {
+        "type": "object",
+        "description": "Changelog response.",
+        "required": [
+          "version",
+          "markdown"
+        ],
+        "properties": {
+          "markdown": {
+            "type": "string",
+            "description": "Markdown for this version."
+          },
+          "version": {
+            "type": "string",
+            "description": "Running version."
           }
         }
       },
