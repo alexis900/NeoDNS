@@ -36,6 +36,14 @@ Todas las versiones notables se documentan aquí. El formato sigue
 - Heartbeat y limpieza de `refresh_requested_at` sin perder peticiones
   concurrentes.
 - Política explícita de primera publicación sin release previa.
+- Toda release usada para recuperación, rollback o pruning debe superar la
+  validación del manifiesto, versión, hashes, rutas, ficheros regulares,
+  ausencia de symlinks, ficheros no esperados y marcador de confirmación.
+- El consumo de `refresh_requested_at` usa una secuencia monotónica
+  (`refresh_request_seq`/`refresh_consumed_seq`) en una sola sentencia, sin
+  comparar timestamps.
+- `next_sequence` detecta desbordamiento y secuencias corruptas, y no reescribe
+  el valor anterior.
 
 ### Added
 

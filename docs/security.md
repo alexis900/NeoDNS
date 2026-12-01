@@ -117,13 +117,22 @@
   y `reload`. Un fallo que dure más puede provocar rollback.
 - **Orden de recuperación:** las releases confirmadas se ordenan por una
   secuencia persistida (`.sequence` y `sequence` por release), no por `mtime`;
-  las releases antiguas sin secuencia usan `mtime` como fallback.
+  las releases antiguas sin secuencia usan `mtime` como fallback. Un contador
+  raíz corrupto o desbordado falla de forma explícita; una secuencia de release
+  inválida excluye esa release y se registra.
 - **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero; una
-  release truncada o modificada se detecta antes de marcarla como verificada o
-  confirmada.
+  release truncada, modificada, con rutas inseguras, symlinks o ficheros no
+  listados se detecta antes de usarla para recuperación, rollback o pruning.
 - **Bloqueo advisory:** `flock` protege al agente y las operaciones que mutan el
   almacén exigen un `LockedPublisher`. Sigue sin proteger frente a escrituras
   manuales ni frente a NFS/overlay que ignoren `flock`.
+- **Invariantes del publicador:** `FilePublisher` es genérico y `apply` puede
+  confirmar sin marcador `verified`; el agente BIND siempre llama a
+  `mark_verified` y exige `named.conf` hasheado antes de `confirm`. Un consumidor
+  nuevo de la librería debe respetar ese orden.
+- **Refresh at-most-once:** si se pierde la respuesta HTTP después de consumir
+  la secuencia de refresh, la solicitud no se reentrega; hace falta otro `retry`
+  o reiniciar el agente.
 - **Restricción de login no retroactiva:** endurecer `oidc.organization_id` no
   revoca sesiones ya emitidas de otras organizaciones; siguen vigentes hasta que
   caduquen (12 h por defecto) o se revoquen en NeoID. No concede administración

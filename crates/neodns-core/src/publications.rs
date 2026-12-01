@@ -223,38 +223,33 @@ impl PublicationService {
     /// The read and the clear happen in one statement so a concurrent
     /// `request_refresh` cannot be lost between them.
     pub async fn heartbeat(&self, engine: &str, agent_version: Option<&str>) -> Result<bool> {
-        let requested: Option<DateTime<Utc>> = sqlx::query_scalar(
+        sqlx::query(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
-                created_at, updated_at
+                refresh_request_seq, refresh_consumed_seq, created_at, updated_at
              )
-             VALUES ($1, $2, now(), NULL, now(), now())
+             VALUES ($1, $2, now(), NULL, 0, 0, now(), now())
              ON CONFLICT (engine) DO UPDATE
                 SET agent_version = EXCLUDED.agent_version,
                     last_seen_at = now(),
-                    updated_at = now()
-             RETURNING refresh_requested_at",
+                    updated_at = now()",
         )
         .bind(engine)
         .bind(agent_version)
-        .fetch_one(&self.pool)
+        .execute(&self.pool)
         .await?;
-        if let Some(requested_at) = requested {
-            // Clear only the request we observed. A newer concurrent request
-            // keeps its timestamp and is returned by the next heartbeat.
-            sqlx::query(
-                "UPDATE dns_agents
-                    SET refresh_requested_at = NULL, updated_at = now()
-                  WHERE engine = $1 AND refresh_requested_at = $2",
-            )
-            .bind(engine)
-            .bind(requested_at)
-            .execute(&self.pool)
-            .await?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let requested: Option<i64> = sqlx::query_scalar(
+            "UPDATE dns_agents
+                SET refresh_consumed_seq = refresh_request_seq,
+                    refresh_requested_at = NULL,
+                    updated_at = now()
+              WHERE engine = $1 AND refresh_request_seq > refresh_consumed_seq
+              RETURNING refresh_request_seq",
+        )
+        .bind(engine)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(requested.is_some())
     }
 
     /// Requests a full refresh on the next heartbeat.
@@ -262,11 +257,13 @@ impl PublicationService {
         sqlx::query(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
-                created_at, updated_at
+                refresh_request_seq, refresh_consumed_seq, created_at, updated_at
              )
-             VALUES ($1, NULL, now(), now(), now(), now())
+             VALUES ($1, NULL, now(), now(), 1, 0, now(), now())
              ON CONFLICT (engine) DO UPDATE
-                SET refresh_requested_at = now(), updated_at = now()",
+                SET refresh_requested_at = now(),
+                    refresh_request_seq = dns_agents.refresh_request_seq + 1,
+                    updated_at = now()",
         )
         .bind(engine)
         .execute(&self.pool)
@@ -277,7 +274,8 @@ impl PublicationService {
     /// Returns the last heartbeat for an engine.
     pub async fn agent(&self, engine: &str) -> Result<Option<AgentStatus>> {
         let row = sqlx::query(
-            "SELECT engine, agent_version, last_seen_at, refresh_requested_at
+            "SELECT engine, agent_version, last_seen_at,
+                    refresh_request_seq > refresh_consumed_seq AS refresh_requested
                FROM dns_agents
               WHERE engine = $1",
         )
@@ -289,9 +287,7 @@ impl PublicationService {
                 engine: row.try_get("engine")?,
                 agent_version: row.try_get("agent_version")?,
                 last_seen_at: row.try_get("last_seen_at")?,
-                refresh_requested: row
-                    .try_get::<Option<DateTime<Utc>>, _>("refresh_requested_at")?
-                    .is_some(),
+                refresh_requested: row.try_get("refresh_requested")?,
             })
         })
         .transpose()

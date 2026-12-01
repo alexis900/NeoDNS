@@ -91,6 +91,13 @@ docker compose -f deploy/compose.yaml ps
   falla con un mensaje claro si falta una migración.
 - Antes de actualizar: copia de seguridad, `neodns-server migrate`, luego
   reinicia.
+- No mantengas instancias antiguas y nuevas en paralelo durante la migración
+  `0008`: las antiguas usan `refresh_requested_at` y las nuevas la secuencia
+  `refresh_request_seq`. Para el despliegue, para las instancias antiguas,
+  migra y arranca las nuevas.
+- El consumo de refresh es *at-most-once*: si se pierde la respuesta HTTP
+  después de que el servidor marque la solicitud como consumida, el agente debe
+  reiniciarse o recibir otro `retry`. Es una limitación de red, no una carrera.
 - Un cambio destructivo se hace en dos releases (expand/contract).
 
 ## Copias de seguridad

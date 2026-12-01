@@ -1100,6 +1100,48 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn concurrent_heartbeats_consume_a_refresh_only_once() {
+    let admin = control_harness(ALL).await;
+    let (status, _) = admin
+        .call("POST", "/v1/dns/publications/retry", true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let body = json!({ "engine": "bind", "agent_version": "test" });
+    let first = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body.clone(),
+    );
+    let second = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body.clone(),
+    );
+    let ((status_a, response_a), (status_b, response_b)) = tokio::join!(first, second);
+    assert_eq!(status_a, StatusCode::OK);
+    assert_eq!(status_b, StatusCode::OK);
+    let delivered = [response_a, response_b]
+        .into_iter()
+        .flatten()
+        .filter(|response| response["refresh_requested"] == true)
+        .count();
+    assert_eq!(delivered, 1);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_requested"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn dns_settings_default_blank_and_validate_forwarders() {
     let admin = control_harness(ALL).await;
     sqlx::query("DELETE FROM dns_settings WHERE engine = 'bind'")
