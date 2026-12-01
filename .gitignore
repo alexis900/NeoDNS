@@ -15,6 +15,10 @@
 *.pem
 .DS_Store
 /deploy/bind-test/zones/options.conf
+/deploy/bind-test/zones/releases/
+/deploy/bind-test/zones/current
+/deploy/bind-test/zones/current.conf
+/deploy/bind-test/zones/.publish.lock
 
 /deploy/neodns.lan.toml
 /deploy/bind-test/agent.toml

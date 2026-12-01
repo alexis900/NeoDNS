@@ -7,7 +7,7 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -23,6 +23,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/callback", get(auth::callback))
         .route("/v1/auth/session", get(auth::session))
         .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/record-types", get(records::list_record_types))
+        .route("/v1/record-types/{code}", put(records::update_record_type))
         .route("/v1/zones", get(zones::list_zones).post(zones::create_zone))
         .route(
             "/v1/zones/{zone_id}",

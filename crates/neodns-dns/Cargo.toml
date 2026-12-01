@@ -10,6 +10,7 @@ description = "Engine-neutral DNS publishing contracts and file adapter"
 [dependencies]
 neodns-core.workspace = true
 async-trait.workspace = true
+fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

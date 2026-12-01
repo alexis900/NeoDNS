@@ -24,7 +24,7 @@ crate escribe tablas de otro.
 ```text
 zones
   id, organization_id, organization_slug, name, description,
-  default_ttl, created_by, created_at, updated_at
+  default_ttl, soa_serial, created_by, created_at, updated_at
   unique (organization_id, lower(name))
 
 records
@@ -86,6 +86,22 @@ dominio reciben el tenant como parámetro obligatorio y filtran todas las
 consultas por él. Un recurso de otra organización se comporta como inexistente
 (`404`), no como prohibido, para no filtrar su existencia.
 
+## Organización OIDC y organización de control
+
+Son dos decisiones distintas y tienen configuración distinta:
+
+- `oidc.organization` / `oidc.organization_id` restringen qué organización puede
+  autenticarse. En producción el UUID es obligatorio; el slug se envía a NeoID y
+  el UUID es la comprobación estable.
+- `control.organization_id` autoriza las operaciones de instalación: ajustes del
+  motor y reintento de publicación. `control.organization` es un slug opcional
+  que se contrasta, nunca la fuente de autorización.
+- Si no hay organización de control, `require_control_organization` devuelve
+  `403`: no existe un modo "sin restricción". Permitir varias organizaciones en
+  OIDC no las convierte en administradoras.
+- Sesiones y login guardan `organization_id` y `organization_slug`; el refresco
+  compara el UUID y revoca la sesión si cambia.
+
 ## Sesiones
 
 - Cookie de sesión: 32 bytes aleatorios en base64url; en base de datos solo se
@@ -128,6 +144,11 @@ roles documentada es `role_permissions` en `neodns-core`.
 - CNAME no puede estar en el ápice ni convivir con otro registro del mismo
   nombre.
 - TTL entre 0 y 604800; TXT hasta 4096 bytes y sin NUL.
+- El catálogo de tipos se define en `neodns-core` (tipo, descripción y campos) y
+  se expone en `GET /v1/record-types`; no hay una lista fija en el frontend. La
+  tabla `record_type_settings` solo guarda overrides de despliegue (`enabled`,
+  `sort_order`). Un código sin implementación en el núcleo se ignora, de modo que
+  la base de datos no puede ofrecer tipos que el código no sepa validar.
 
 ## Publicación DNS
 
@@ -151,11 +172,19 @@ DnsPublisher
 ```
 
 - `Snapshot { version, generated_at, zones, settings }`; cada zona incluye
-  `organization_id`, `organization_slug`, `name`, `default_ttl` y sus registros.
-  `settings` lleva forwarders, recursión, validación DNSSEC, direcciones de
-  escucha y ACL de transferencia del motor configurado.
-- `version` es un SHA-256 del contenido, incluidos los ajustes del motor; se usa
-  como `ETag` y token de reconciliación.
+  `organization_id`, `organization_slug`, `name`, `default_ttl`, `soa_serial`
+  y sus registros.
+  `organization_id` es la identidad de aislamiento; el slug es solo
+  presentación. `settings` lleva forwarders, recursión, validación DNSSEC,
+  direcciones de escucha y ACL de transferencia del motor configurado.
+- `version` es un SHA-256 del contenido, incluidos los ajustes del motor y el
+  serial SOA; se usa como `ETag` y token de reconciliación. El slug no participa
+  en el hash: un cambio de nombre visible no altera la versión ni el aislamiento.
+- Cada zona guarda un `soa_serial` persistente que solo avanza: se inicializa al
+  crear la zona y se incrementa en la misma transacción que cualquier alta,
+  cambio o baja de registros, o cambio de la zona. El publicador usa ese valor
+  en el SOA y el agente verifica el serial cargado contra él, no contra el hash
+  del snapshot.
 - `GET /v1/dns/snapshot` exige `Authorization: Bearer ...` con
   `dns.snapshot_token`; no acepta sesiones de usuario.
 - `DnsPublisher` declara `EngineInfo`, `EngineCapabilities`, `apply` y el estado
@@ -167,14 +196,27 @@ DnsPublisher
 - `POST /v1/dns/heartbeat` mantiene `dns_agents`; sin latido reciente la consola
   marca el agente como `stale`. `POST /v1/dns/publications/retry` pide al agente
   que ignore su ETag y reaplique el snapshot.
-- `FilePublisher` escribe `zones/<zone>.zone` en formato BIND y un
-  `manifest.json`; `FakePublisher` se usa en tests.
-- `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf`, el
-  fragmento `options.conf` y ejecuta `rndc reconfig` + `rndc reload <zona>`
-  directamente. No usa shell ni una API de BIND.
-- Antes de `rndc`, valida cada zona con `named-checkzone`. Después verifica el
-  serial cargado con `rndc zonestatus`; `applied` implica que BIND cargó esa
-  versión, no solo que `rndc` respondió.
+- `FilePublisher` publica por releases inmutables. `stage` escribe
+  `releases/<versión>-<uuid>/zones/<zone>.zone`, `manifest.json` y (el agente)
+  `named.conf`; `activate` conmuta el symlink `current` con un solo `rename(2)`;
+  `confirm` marca la release y poda las antiguas; `rollback` devuelve `current`
+  a la release anterior. `FakePublisher` se usa en tests.
+- `neodns-bind-agent` descarga el snapshot, escribe un único `named.conf` con el
+  bloque `options` y todas las zonas, valida el candidato y ejecuta
+  `rndc reconfig` + `rndc reload <zona>` directamente. No usa shell ni una API
+  de BIND.
+- Activación: `current.conf` es un symlink fijo a `current/named.conf`; solo se
+  conmuta `current`. Las rutas de las zonas dentro de `named.conf` son absolutas
+  y específicas de la release, de modo que configuración y ficheros cambian
+  juntos. No hay ventana de conjunto parcialmente activo.
+- Concurrencia y recuperación: el agente toma un `flock` exclusivo (`.publish.lock`),
+  conserva la release anterior hasta confirmar, elimina candidatos abandonados
+  al arrancar y repara `current` desde la release confirmada más reciente.
+- Antes de `rndc`, valida cada zona con `named-checkzone` y el `named.conf`
+  completo con `named-checkconf`. Después verifica el serial cargado con
+  `rndc zonestatus`; `applied` implica que BIND cargó esa versión, no solo que
+  `rndc` respondió. Un fallo de activación, recarga o verificación restaura la
+  release anterior y vuelve a cargarla.
 - El agente se ejecuta como UID `65532` y el volumen de zonas se prepara con ese
   propietario.
 - El snapshot es de instalación completa: incluye todas las organizaciones. Si

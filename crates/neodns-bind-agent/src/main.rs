@@ -5,12 +5,13 @@
 //! zone catalog and asks BIND to reconfig through `rndc`. No shell is involved.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
-use neodns_dns::{DnsPublisher, FilePublisher};
+use neodns_dns::{Activation, FilePublisher, PendingRelease};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -18,6 +19,13 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const DEFAULT_INTERVAL: u64 = 30;
+
+/// Tenant-facing text for failures that can involve other organizations.
+///
+/// The detailed error, which may name zones or paths from another tenant, is
+/// written to the agent log only. `/v1/services` returns reports per
+/// organization, so forwarding the detail would leak cross-tenant metadata.
+const GENERIC_PUBLICATION_ERROR: &str = "publication rejected; see the agent logs for details";
 
 #[derive(Debug, Clone, Deserialize)]
 struct Config {
@@ -29,10 +37,18 @@ struct AgentConfig {
     url: String,
     snapshot_token_file: String,
     zones_dir: String,
+    /// Path where BIND sees `zones_dir`. Defaults to `zones_dir`; it is only
+    /// different when the agent and BIND mount the same volume at other paths.
     #[serde(default)]
     bind_zones_dir: Option<String>,
     primary_ns: String,
     admin_email: String,
+    #[serde(default = "default_bind_directory")]
+    bind_directory: String,
+    #[serde(default)]
+    listen_on_v6: bool,
+    #[serde(default = "default_allow_query")]
+    allow_query: Vec<String>,
     #[serde(default = "default_rndc")]
     rndc_binary: String,
     #[serde(default = "default_checkzone")]
@@ -57,6 +73,14 @@ struct AgentConfig {
     once: bool,
     #[serde(default = "default_engine")]
     engine: String,
+}
+
+fn default_bind_directory() -> String {
+    "/var/cache/bind".to_owned()
+}
+
+fn default_allow_query() -> Vec<String> {
+    vec!["any".to_owned()]
 }
 
 fn default_rndc() -> String {
@@ -194,6 +218,9 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(15))
         .build()?;
     let base = validate_base_url(&agent.url, agent.allow_insecure_http)?;
+    if let Err(error) = recover_at_startup(&publisher, &agent) {
+        warn!(error = %error, "cannot recover the previous publication at startup");
+    }
     let mut etag: Option<String> = None;
     let mut sync_failed;
 
@@ -220,6 +247,25 @@ async fn main() -> Result<()> {
             break;
         }
         tokio::time::sleep(Duration::from_secs(agent.interval_seconds)).await;
+    }
+    Ok(())
+}
+
+/// Repairs a broken `current`/`current.conf` before the first snapshot fetch.
+///
+/// This runs even when NeoDNS is unreachable, so a restart after a crash leaves
+/// BIND pointing to the last confirmed release instead of a dangling symlink.
+fn recover_at_startup(publisher: &FilePublisher, agent: &AgentConfig) -> Result<()> {
+    let _lock = publisher.lock()?;
+    let recovery = publisher.recover()?;
+    ensure_current_conf(Path::new(&agent.zones_dir))?;
+    if recovery.restored {
+        warn!(
+            active_version = ?recovery.active_version,
+            "repaired the active release pointer at startup"
+        );
+    } else if let Some(version) = &recovery.active_version {
+        info!(version = %version, "active release detected at startup");
     }
     Ok(())
 }
@@ -285,110 +331,172 @@ async fn publish(
     publisher: &FilePublisher,
     snapshot: &Snapshot,
 ) -> Result<()> {
-    let report = match publisher.apply(snapshot).await {
-        Ok(report) => report,
-        Err(error) => {
-            let _ =
-                report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
-            return Err(error).context("cannot write zone files");
-        }
-    };
-    if let Err(error) = write_catalog(
-        Path::new(&agent.zones_dir),
-        agent.bind_zones_dir(),
-        snapshot,
-    ) {
-        let _ = report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
-        return Err(error).context("cannot write zone catalog");
-    }
-    if let Err(error) = write_options(Path::new(&agent.zones_dir), snapshot.settings.as_ref()) {
-        let _ = report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
-        return Err(error).context("cannot write options");
-    }
-    if let Err(error) = validate_options(agent).await {
-        let _ = report_all_failed(client, base, token, agent, snapshot, &error).await;
-        anyhow::bail!("options validation failed: {error}");
+    let _lock = publisher
+        .lock()
+        .map_err(|error| anyhow::anyhow!("cannot acquire publication lock: {error}"))?;
+    let recovery = publisher
+        .recover()
+        .context("cannot recover the previous publication")?;
+    ensure_current_conf(Path::new(&agent.zones_dir))?;
+    if recovery.restored {
+        warn!(
+            active_version = ?recovery.active_version,
+            "repaired the active release pointer after an interrupted publication"
+        );
+    } else if let Some(version) = &recovery.active_version {
+        info!(version = %version, "active release detected");
     }
 
-    let validation = validate_zones(agent, snapshot).await;
+    let pending = match publisher.stage(snapshot) {
+        Ok(pending) => pending,
+        Err(error) => {
+            report_generic_failure(client, base, token, agent, snapshot).await;
+            return Err(error).context("cannot stage the snapshot");
+        }
+    };
+
+    if let Err(error) = write_named_conf(&pending, agent, snapshot) {
+        let _ = publisher.discard(&pending);
+        report_generic_failure(client, base, token, agent, snapshot).await;
+        return Err(error).context("cannot render named.conf");
+    }
+
+    let validation = match validate_candidate(agent, &pending, snapshot).await {
+        Ok(validation) => validation,
+        Err(error) => {
+            let _ = publisher.discard(&pending);
+            report_generic_failure(client, base, token, agent, snapshot).await;
+            anyhow::bail!("configuration validation failed: {error}");
+        }
+    };
     if !validation.is_empty() {
         let detail = validation
             .values()
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("; ");
-        let states = snapshot
-            .zones
-            .iter()
-            .map(|zone| {
-                validation.get(&zone.id).map_or_else(
-                    || ("pending".to_owned(), None),
-                    |error| ("failed".to_owned(), Some(error.clone())),
-                )
-            })
-            .collect::<Vec<_>>();
-        let _ = report_zones(client, base, token, agent, snapshot, states).await;
+        report_zone_failures(client, base, token, agent, snapshot, &validation).await;
+        let _ = publisher.discard(&pending);
         anyhow::bail!("zone validation failed: {detail}");
     }
 
-    let reconfig = rndc(agent, &["reconfig"]).await;
-    match reconfig {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let detail = command_detail(&output);
-            let _ = report_all_failed(client, base, token, agent, snapshot, &detail).await;
-            anyhow::bail!("rndc reconfig failed: {detail}");
-        }
+    let activation = match publisher.activate(&pending) {
+        Ok(activation) => activation,
         Err(error) => {
-            let _ = report_all_failed(client, base, token, agent, snapshot, &error).await;
-            anyhow::bail!("cannot execute rndc: {error}");
+            let _ = publisher.discard(&pending);
+            report_generic_failure(client, base, token, agent, snapshot).await;
+            return Err(error).context("cannot activate the release");
         }
+    };
+
+    if let Err(detail) = reconfig(agent).await {
+        let rollback = restore_previous(agent, publisher, &activation).await;
+        let message = combine_failure(&detail, &rollback);
+        report_generic_failure(client, base, token, agent, snapshot).await;
+        anyhow::bail!("rndc reconfig failed: {message}");
     }
 
     // `rndc reconfig` only re-reads the configuration: it does not reload a
     // zone whose file changed. Reload each zone explicitly before verifying.
     let mut failures = reload_zones(agent, snapshot).await;
     failures.extend(verify_zones(agent, snapshot, &failures).await);
-    let states = snapshot
-        .zones
-        .iter()
-        .map(|zone| {
-            failures.get(&zone.id).map_or_else(
-                || ("applied".to_owned(), None),
-                |error| ("failed".to_owned(), Some(error.clone())),
-            )
-        })
-        .collect::<Vec<_>>();
-    if let Err(error) = report_zones(client, base, token, agent, snapshot, states).await {
-        anyhow::bail!("cannot report publication: {error}");
-    }
     if !failures.is_empty() {
         let detail = failures
             .values()
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("; ");
-        anyhow::bail!("BIND did not load every zone: {detail}");
+        let rollback = restore_previous(agent, publisher, &activation).await;
+        let message = combine_failure(&detail, &rollback);
+        report_zone_failures(client, base, token, agent, snapshot, &failures).await;
+        anyhow::bail!("BIND did not load every zone: {message}");
+    }
+
+    if let Err(error) = publisher.confirm(&activation) {
+        // BIND already accepted the release. A missing marker only affects
+        // recovery when the `current` symlink is also lost.
+        warn!(error = %error, "cannot confirm the release; keeping the active configuration");
+    }
+    let states = snapshot
+        .zones
+        .iter()
+        .map(|_| ("applied".to_owned(), None))
+        .collect::<Vec<_>>();
+    if let Err(error) = report_zones(client, base, token, agent, snapshot, states).await {
+        anyhow::bail!("cannot report publication: {error}");
     }
 
     info!(
-        version = %report.version,
-        zones = report.zones,
-        records = report.records,
+        version = %pending.version(),
+        zones = pending.zones(),
+        records = pending.records(),
         "snapshot applied and verified"
     );
     Ok(())
 }
 
-async fn validate_zones(
+fn combine_failure(detail: &str, rollback: &std::result::Result<String, String>) -> String {
+    match rollback {
+        Ok(note) => format!("{detail}; rollback: {note}"),
+        Err(error) => format!("{detail}; rollback failed: {error}"),
+    }
+}
+
+async fn reconfig(agent: &AgentConfig) -> std::result::Result<(), String> {
+    match rndc(agent, &["reconfig"]).await {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(command_detail(&output)),
+        Err(error) => Err(format!("cannot execute rndc: {error}")),
+    }
+}
+
+/// Restores the previous release and asks BIND to load it again.
+///
+/// Returns `Ok` with a human-readable note when the rollback completed, and
+/// `Err` when the previous configuration could not be restored. When there is
+/// no previous release the validated new release is intentionally kept: it is
+/// the only configuration available and it passed validation.
+async fn restore_previous(
     agent: &AgentConfig,
+    publisher: &FilePublisher,
+    activation: &Activation,
+) -> std::result::Result<String, String> {
+    let restored = publisher
+        .rollback(activation)
+        .map_err(|error| error.to_string())?;
+    if !restored {
+        return Ok("no previous release; the validated release remains on disk".to_owned());
+    }
+    reconfig(agent).await?;
+    match rndc(agent, &["reload"]).await {
+        Ok(output) if output.status.success() => {
+            Ok("previous release restored and reloaded".to_owned())
+        }
+        Ok(output) => Err(format!(
+            "previous release restored but rndc reload failed: {}",
+            command_detail(&output)
+        )),
+        Err(error) => Err(format!(
+            "previous release restored but rndc reload could not run: {error}"
+        )),
+    }
+}
+
+async fn validate_candidate(
+    agent: &AgentConfig,
+    pending: &PendingRelease,
     snapshot: &Snapshot,
-) -> std::collections::HashMap<Uuid, String> {
+) -> std::result::Result<std::collections::HashMap<Uuid, String>, String> {
     let mut failures = std::collections::HashMap::new();
     for zone in &snapshot.zones {
-        let file = Path::new(&agent.zones_dir)
-            .join("zones")
-            .join(format!("{}.zone", zone.name));
+        let file = pending.zone_path(&zone.name);
+        if !file.is_file() {
+            failures.insert(
+                zone.id,
+                format!("missing rendered zone file {}", file.display()),
+            );
+            continue;
+        }
         let mut command = Command::new(&agent.checkzone_binary);
         command.arg("-q").arg(&zone.name).arg(&file);
         match output_with_timeout(command, command_timeout(agent)).await {
@@ -404,7 +512,60 @@ async fn validate_zones(
             }
         }
     }
-    failures
+
+    let config = pending.directory().join("named.conf");
+    validate_config(
+        agent,
+        &config,
+        Path::new(&agent.zones_dir),
+        pending.directory(),
+    )
+    .await?;
+    Ok(failures)
+}
+
+/// Runs `named-checkconf` against the candidate. `named.conf` uses the paths
+/// BIND will see; when the agent sees the same volume at a different path, a
+/// temporary copy rewrites the prefix so the check also validates the files.
+async fn validate_config(
+    agent: &AgentConfig,
+    config: &Path,
+    filesystem_root: &Path,
+    release_directory: &Path,
+) -> std::result::Result<(), String> {
+    let bind_root = agent.bind_zones_dir().trim_end_matches('/');
+    let filesystem_root = filesystem_root.display().to_string();
+    let filesystem_root = filesystem_root.trim_end_matches('/');
+    let bind_root = if bind_root.is_empty() { "/" } else { bind_root };
+    let (path, temporary) = if bind_root == filesystem_root {
+        (config.to_path_buf(), None)
+    } else {
+        let body = std::fs::read_to_string(config)
+            .map_err(|error| format!("cannot read {}: {error}", config.display()))?;
+        let rewritten = body.replace(&format!("{bind_root}/"), &format!("{filesystem_root}/"));
+        let temporary = release_directory.join("named.check.conf");
+        std::fs::write(&temporary, rewritten)
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        (temporary.clone(), Some(temporary))
+    };
+    let mut command = Command::new(&agent.checkconf_binary);
+    command.arg(&path);
+    let output = output_with_timeout(command, command_timeout(agent)).await;
+    if let Some(temporary) = temporary {
+        let _ = std::fs::remove_file(temporary);
+    }
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "{} rejected the candidate: {}",
+            agent.checkconf_binary,
+            command_detail(&output)
+        )),
+        Err(error) => Err(format!(
+            "cannot execute {}: {error}",
+            agent.checkconf_binary
+        )),
+    }
 }
 
 async fn reload_zones(
@@ -433,11 +594,11 @@ async fn verify_zones(
 ) -> std::collections::HashMap<Uuid, String> {
     let mut failures = std::collections::HashMap::new();
     let timeout = Duration::from_secs(agent.status_timeout_seconds);
-    let expected_serial = neodns_dns::soa_serial(&snapshot.version);
     for zone in &snapshot.zones {
         if skip.contains_key(&zone.id) {
             continue;
         }
+        let expected_serial = zone.soa_serial;
         if let Err(error) = verify_zone(agent, &zone.name, expected_serial, timeout).await {
             failures.insert(zone.id, error);
         }
@@ -631,6 +792,45 @@ async fn report_zones(
     Err(last)
 }
 
+async fn report_zone_failures(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+    failures: &std::collections::HashMap<Uuid, String>,
+) {
+    let states = snapshot
+        .zones
+        .iter()
+        .map(|zone| {
+            failures.get(&zone.id).map_or_else(
+                || ("pending".to_owned(), None),
+                |error| ("failed".to_owned(), Some(error.clone())),
+            )
+        })
+        .collect::<Vec<_>>();
+    let _ = report_zones(client, base, token, agent, snapshot, states).await;
+}
+
+async fn report_generic_failure(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) {
+    let _ = report_all_failed(
+        client,
+        base,
+        token,
+        agent,
+        snapshot,
+        GENERIC_PUBLICATION_ERROR,
+    )
+    .await;
+}
+
 async fn report_all_failed(
     client: &reqwest::Client,
     base: &str,
@@ -647,38 +847,83 @@ async fn report_all_failed(
     report_zones(client, base, token, agent, snapshot, states).await
 }
 
-fn write_catalog(root: &Path, bind_zones_dir: &str, snapshot: &Snapshot) -> Result<()> {
-    let mut body = String::new();
-    for zone in &snapshot.zones {
-        writeln!(
-            &mut body,
-            "zone \"{}\" {{ type primary; file \"{}/{}.zone\"; }};",
-            zone.name,
-            bind_zones_dir.trim_end_matches('/'),
-            zone.name
-        )
-        .expect("write to string");
+/// Writes one self-contained BIND configuration inside the candidate release.
+///
+/// The `options` block and every `zone` declaration live in the same file, so
+/// activating one symlink switches the whole configuration. Zone paths are
+/// absolute and release-specific: after the switch BIND can only read files
+/// from the same release that the configuration names.
+/// Creates the fixed `current.conf -> current/named.conf` symlink.
+///
+/// `named.conf` includes only `current.conf`; switching `current` therefore
+/// switches the whole generated configuration. An existing file with another
+/// target is a migration error, never silently overwritten.
+fn ensure_current_conf(root: &Path) -> Result<()> {
+    let link = root.join("current.conf");
+    let expected = Path::new("current/named.conf");
+    match std::fs::symlink_metadata(&link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = std::fs::read_link(&link)?;
+            if target != expected {
+                anyhow::bail!(
+                    "{} points to {}; expected {}",
+                    link.display(),
+                    target.display(),
+                    expected.display()
+                );
+            }
+            Ok(())
+        }
+        Ok(_) => anyhow::bail!(
+            "{} exists and is not managed by the agent; remove the legacy file and include current.conf instead",
+            link.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let temporary = root.join(format!(".current-conf-{}", Uuid::now_v7().simple()));
+            std::os::unix::fs::symlink(expected, &temporary)?;
+            std::fs::rename(&temporary, &link)?;
+            sync_directory(root)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
-    let path = root.join("zones.conf");
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, body)?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
 }
 
-fn write_options(root: &Path, settings: Option<&EngineSettings>) -> Result<()> {
+fn write_named_conf(
+    pending: &PendingRelease,
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) -> Result<()> {
     let defaults = EngineSettings::defaults("bind");
-    let settings = settings.unwrap_or(&defaults);
+    let settings = snapshot.settings.as_ref().unwrap_or(&defaults);
+    let bind_root = agent.bind_zones_dir().trim_end_matches('/');
+    if !safe_path(&agent.bind_directory) {
+        anyhow::bail!("unsafe bind_directory {:?}", agent.bind_directory);
+    }
     let mut body = String::from("// Generated by neodns-bind-agent. Do not edit.\n");
+    body.push_str("options {\n");
+    writeln!(&mut body, "    directory \"{}\";", agent.bind_directory).expect("write to string");
     writeln!(
         &mut body,
-        "recursion {};",
+        "    listen-on-v6 {{ {}; }};",
+        if agent.listen_on_v6 { "any" } else { "none" }
+    )
+    .expect("write to string");
+    writeln!(
+        &mut body,
+        "    allow-query {{ {} }};",
+        acl_entries(&agent.allow_query)?
+    )
+    .expect("write to string");
+    writeln!(
+        &mut body,
+        "    recursion {};",
         if settings.recursion { "yes" } else { "no" }
     )
     .expect("write to string");
     writeln!(
         &mut body,
-        "dnssec-validation {};",
+        "    dnssec-validation {};",
         if settings.dnssec_validation {
             "auto"
         } else {
@@ -689,7 +934,7 @@ fn write_options(root: &Path, settings: Option<&EngineSettings>) -> Result<()> {
     if !settings.forwarders.is_empty() {
         writeln!(
             &mut body,
-            "forwarders {{ {} }};",
+            "    forwarders {{ {} }};",
             entries(&settings.forwarders)?
         )
         .expect("write to string");
@@ -697,25 +942,58 @@ fn write_options(root: &Path, settings: Option<&EngineSettings>) -> Result<()> {
     if !settings.listen_addresses.is_empty() {
         writeln!(
             &mut body,
-            "listen-on {{ {} }};",
+            "    listen-on {{ {} }};",
             entries(&settings.listen_addresses)?
         )
         .expect("write to string");
     }
     if settings.allow_transfer.is_empty() {
-        body.push_str("allow-transfer { none; };\n");
+        body.push_str("    allow-transfer { none; };\n");
     } else {
         writeln!(
             &mut body,
-            "allow-transfer {{ {} }};",
+            "    allow-transfer {{ {} }};",
             entries(&settings.allow_transfer)?
         )
         .expect("write to string");
     }
-    let path = root.join("options.conf");
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, body)?;
-    std::fs::rename(temporary, path)?;
+    body.push_str("};\n");
+    for zone in &snapshot.zones {
+        writeln!(
+            &mut body,
+            "zone \"{}\" {{ type primary; file \"{bind_root}/releases/{}/zones/{}.zone\"; }};",
+            zone.name,
+            pending.release_name(),
+            zone.name
+        )
+        .expect("write to string");
+    }
+    let path = pending.directory().join("named.conf");
+    write_synced_file(&path, body.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    sync_directory(pending.directory())
+        .with_context(|| format!("cannot sync {}", pending.directory().display()))?;
+    Ok(())
+}
+
+fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -738,25 +1016,33 @@ fn safe_value(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/' | '-'))
 }
 
-async fn validate_options(agent: &AgentConfig) -> std::result::Result<(), String> {
-    let root = Path::new(&agent.zones_dir);
-    let body = std::fs::read_to_string(root.join("options.conf"))
-        .map_err(|error| format!("cannot read options.conf: {error}"))?;
-    let wrapper = format!("options {{\n{body}}};\n");
-    let path = root.join("options.check.conf");
-    std::fs::write(&path, wrapper).map_err(|error| format!("cannot write check file: {error}"))?;
-    let mut command = Command::new(&agent.checkconf_binary);
-    command.arg(&path);
-    let output = output_with_timeout(command, command_timeout(agent)).await;
-    let _ = std::fs::remove_file(&path);
-    match output {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => Err(command_detail(&output)),
-        Err(error) => Err(format!(
-            "cannot execute {}: {error}",
-            agent.checkconf_binary
-        )),
+fn safe_acl(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | '!' | '*')
+        })
+}
+
+fn acl_entries(values: &[String]) -> Result<String> {
+    if values.is_empty() {
+        return Ok("none;".to_owned());
     }
+    let mut out = String::new();
+    for value in values {
+        if !safe_acl(value) {
+            anyhow::bail!("unsafe ACL value {value:?}");
+        }
+        out.push_str(value);
+        out.push_str("; ");
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn safe_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\'))
 }
 
 #[cfg(test)]
@@ -764,40 +1050,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_is_engine_neutral() {
+    fn current_conf_is_a_fixed_symlink() {
         let directory = tempfile::tempdir().unwrap();
-        let snapshot = Snapshot {
-            version: "abc".to_owned(),
-            generated_at: chrono::Utc::now(),
-            zones: vec![neodns_core::SnapshotZone {
-                id: uuid::Uuid::now_v7(),
-                organization_id: uuid::Uuid::now_v7(),
-                organization_slug: "homelab".to_owned(),
-                name: "test.home.arpa".to_owned(),
-                default_ttl: 300,
-                records: Vec::new(),
-            }],
-            settings: None,
-        };
-        write_catalog(directory.path(), "/zones", &snapshot).unwrap();
-        let catalog = std::fs::read_to_string(directory.path().join("zones.conf")).unwrap();
+        ensure_current_conf(directory.path()).unwrap();
         assert_eq!(
-            catalog,
-            "zone \"test.home.arpa\" { type primary; file \"/zones/test.home.arpa.zone\"; };\n"
+            std::fs::read_link(directory.path().join("current.conf")).unwrap(),
+            Path::new("current/named.conf")
         );
+        ensure_current_conf(directory.path()).expect("idempotent");
+
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::write(legacy.path().join("current.conf"), "legacy").unwrap();
+        assert!(ensure_current_conf(legacy.path()).is_err());
+    }
+
+    #[test]
+    fn named_conf_is_engine_neutral_and_release_specific() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let snapshot = single_zone_snapshot();
+        let pending = publisher.stage(&snapshot).unwrap();
+        let mut agent = agent_config();
+        agent.bind_zones_dir = Some("/zones".to_owned());
+        write_named_conf(&pending, &agent, &snapshot).unwrap();
+
+        let catalog = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
+        assert!(catalog.contains(&format!(
+            "zone \"test.home.arpa\" {{ type primary; file \"/zones/releases/{}/zones/test.home.arpa.zone\"; }};",
+            pending.release_name()
+        )));
+        assert!(catalog.contains("options {"));
+        assert!(catalog.contains("listen-on-v6 { none; };"));
+        assert!(catalog.contains("allow-query { any; };"));
+        assert!(catalog.contains("recursion no;"));
+        assert!(catalog.contains("allow-transfer { none; };"));
     }
 
     #[test]
     fn renders_forwarders_and_defaults() {
         let directory = tempfile::tempdir().unwrap();
-        write_options(directory.path(), None).unwrap();
-        let body = std::fs::read_to_string(directory.path().join("options.conf")).unwrap();
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let mut snapshot = single_zone_snapshot();
+        let pending = publisher.stage(&snapshot).unwrap();
+        let agent = agent_config();
+        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion no;"));
         assert!(body.contains("dnssec-validation auto;"));
         assert!(body.contains("allow-transfer { none; };"));
         assert!(!body.contains("forwarders"));
 
-        let settings = neodns_core::EngineSettings {
+        snapshot.settings = Some(neodns_core::EngineSettings {
             engine: "bind".to_owned(),
             forwarders: vec!["8.8.8.8".to_owned(), "1.1.1.1:53".to_owned()],
             recursion: true,
@@ -805,14 +1108,23 @@ mod tests {
             listen_addresses: vec!["192.0.2.10".to_owned()],
             allow_transfer: vec!["10.0.0.0/8".to_owned()],
             updated_at: None,
-        };
-        write_options(directory.path(), Some(&settings)).unwrap();
-        let body = std::fs::read_to_string(directory.path().join("options.conf")).unwrap();
+        });
+        let pending = publisher
+            .stage(&snapshot_with_version(&snapshot, "settings"))
+            .unwrap();
+        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion yes;"));
         assert!(body.contains("dnssec-validation no;"));
         assert!(body.contains("forwarders { 8.8.8.8; 1.1.1.1:53; };"));
         assert!(body.contains("listen-on { 192.0.2.10; };"));
         assert!(body.contains("allow-transfer { 10.0.0.0/8; };"));
+    }
+
+    fn snapshot_with_version(snapshot: &Snapshot, version: &str) -> Snapshot {
+        let mut next = snapshot.clone();
+        next.version = version.to_owned();
+        next
     }
 
     #[test]
@@ -859,6 +1171,9 @@ mod tests {
             bind_zones_dir: None,
             primary_ns: "ns1.example".to_owned(),
             admin_email: "hostmaster.example".to_owned(),
+            bind_directory: "/var/cache/bind".to_owned(),
+            listen_on_v6: false,
+            allow_query: vec!["any".to_owned()],
             rndc_binary: "rndc".to_owned(),
             checkzone_binary: "named-checkzone".to_owned(),
             checkconf_binary: "named-checkconf".to_owned(),
@@ -884,6 +1199,7 @@ mod tests {
                 organization_slug: "homelab".to_owned(),
                 name: "test.home.arpa".to_owned(),
                 default_ttl: 300,
+                soa_serial: 1,
                 records: Vec::new(),
             }],
             settings: None,
@@ -915,6 +1231,118 @@ mod tests {
             }
         });
         (format!("http://{address}"), calls)
+    }
+
+    fn script(directory: &Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = directory.join(format!("check-{}.sh", uuid::Uuid::now_v7()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn candidate() -> (tempfile::TempDir, Snapshot, PendingRelease, AgentConfig) {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let snapshot = single_zone_snapshot();
+        let pending = publisher.stage(&snapshot).unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        agent.bind_zones_dir = None;
+        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        (directory, snapshot, pending, agent)
+    }
+
+    #[tokio::test]
+    async fn candidate_validation_reports_a_checkzone_failure() {
+        let (directory, snapshot, pending, mut agent) = candidate();
+        agent.checkzone_binary = script(directory.path(), "exit 1");
+        agent.checkconf_binary = script(directory.path(), "exit 0");
+        let failures = validate_candidate(&agent, &pending, &snapshot)
+            .await
+            .expect("checkconf succeeds");
+        assert_eq!(failures.len(), 1);
+        assert!(failures.values().any(|error| error.contains("exit")));
+    }
+
+    #[tokio::test]
+    async fn candidate_validation_rejects_a_bad_configuration() {
+        let (directory, snapshot, pending, mut agent) = candidate();
+        agent.checkzone_binary = script(directory.path(), "exit 0");
+        agent.checkconf_binary = script(directory.path(), "echo broken >&2; exit 1");
+        let error = validate_candidate(&agent, &pending, &snapshot)
+            .await
+            .expect_err("checkconf must reject the candidate");
+        assert!(error.contains("rejected the candidate"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_rendered_zone_file_is_a_zone_failure() {
+        let (directory, snapshot, pending, mut agent) = candidate();
+        std::fs::remove_file(pending.zone_path(&snapshot.zones[0].name)).unwrap();
+        agent.checkzone_binary = script(directory.path(), "exit 0");
+        agent.checkconf_binary = script(directory.path(), "exit 0");
+        let failures = validate_candidate(&agent, &pending, &snapshot)
+            .await
+            .expect("checkconf succeeds");
+        assert!(failures.values().any(|error| error.contains("missing")));
+    }
+
+    async fn capture_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0_u8; 8192];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            sink.lock().unwrap().extend_from_slice(&buffer[..read]);
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        (format!("http://{address}"), captured)
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_identifiers_are_not_sent_in_publication_errors() {
+        let (base, captured) = capture_server().await;
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let mut snapshot = single_zone_snapshot();
+        let mut duplicate = snapshot.zones[0].clone();
+        duplicate.id = uuid::Uuid::now_v7();
+        duplicate.organization_id = uuid::Uuid::now_v7();
+        duplicate.organization_slug = "other-tenant".to_owned();
+        let secret_id = duplicate.organization_id;
+        snapshot.zones.push(duplicate);
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        agent.checkzone_binary = "/bin/true".to_owned();
+        agent.checkconf_binary = "/bin/true".to_owned();
+
+        let error = publish(
+            &reqwest::Client::new(),
+            &base,
+            "token",
+            &agent,
+            &publisher,
+            &snapshot,
+        )
+        .await
+        .expect_err("duplicate zones must fail");
+        assert!(format!("{error:#}").contains("duplicate zone name"));
+        let body = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(body.contains("publication rejected"));
+        assert!(!body.contains(&secret_id.to_string()));
+        assert!(!body.contains("other-tenant"));
     }
 
     #[tokio::test]

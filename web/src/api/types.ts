@@ -95,7 +95,16 @@ export type ZoneInput = {
   default_ttl: number;
 };
 
-export type RecordType = 'A' | 'AAAA' | 'CNAME' | 'MX' | 'NS' | 'SRV' | 'TXT';
+export type RecordType = string;
+
+export type RecordTypeInfo = {
+  code: RecordType;
+  description: string;
+  uses_priority: boolean;
+  uses_weight: boolean;
+  uses_port: boolean;
+  enabled: boolean;
+};
 
 export type DnsRecord = {
   id: string;
@@ -135,6 +144,7 @@ export type ApiClient = {
   createZone(input: ZoneInput): Promise<Zone>;
   updateZone(id: string, input: ZoneInput): Promise<Zone>;
   deleteZone(id: string): Promise<void>;
+  listRecordTypes(): Promise<RecordTypeInfo[]>;
   listRecords(zoneId: string): Promise<DnsRecord[]>;
   createRecord(zoneId: string, input: RecordInput): Promise<DnsRecord>;
   updateRecord(id: string, input: RecordUpdate): Promise<DnsRecord>;

@@ -7,6 +7,17 @@ use neodns_core::{
     AuditLog, PublicationService, RecordService, SettingsService, SnapshotService, ZoneService,
 };
 use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Organization allowed to run installation-wide operations.
+///
+/// Only the stable id is kept: a slug is mutable and never participates in an
+/// authorization decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlOrganization {
+    /// Stable organization id.
+    pub id: Uuid,
+}
 
 /// HTTP-facing configuration that is not secret.
 #[derive(Debug, Clone)]
@@ -22,7 +33,8 @@ pub struct ApiConfig {
     /// Engine key used for publication status, default `bind`.
     pub dns_engine: String,
     /// Organization that owns installation-wide engine settings.
-    pub control_organization: Option<String>,
+    /// `None` disables every global operation.
+    pub control_organization: Option<ControlOrganization>,
     /// Seconds without a heartbeat before the agent is considered stale.
     pub agent_stale_seconds: i64,
     /// Add `Secure` to cookies. Mandatory outside local development.

@@ -103,8 +103,11 @@ impl LoginService {
         let userinfo = self.oidc.userinfo(&tokens.access_token).await?;
         let userinfo_aal = userinfo.aal;
         let userinfo_amr = userinfo.amr.clone();
-        let mut principal =
-            crate::oidc::principal_from_userinfo(userinfo, self.oidc.organization())?;
+        let mut principal = crate::oidc::principal_from_userinfo(
+            userinfo,
+            self.oidc.organization(),
+            self.oidc.organization_id(),
+        )?;
         // UserInfo is the authoritative, current assurance source. The ID token
         // only fills gaps when UserInfo omits the claim.
         if userinfo_aal.is_none()

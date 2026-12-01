@@ -92,6 +92,7 @@ async fn serve() -> Result<()> {
             redirect_uri: config.oidc.redirect_uri.clone(),
             post_logout_redirect_uri: config.oidc.post_logout_redirect_uri.clone(),
             organization: config.oidc.organization.clone(),
+            organization_id: config.oidc_organization_id()?,
             scopes: config.oidc.scopes.clone(),
             end_session_endpoint: config.oidc.end_session_endpoint.clone(),
             revocation_endpoint: config.oidc.revocation_endpoint.clone(),

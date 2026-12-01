@@ -4,6 +4,7 @@ import type {
   DnsSettings,
   DnsSettingsInput,
   RecordInput,
+  RecordTypeInfo,
   RecordUpdate,
   Session,
   ServicesStatus,
@@ -148,6 +149,10 @@ export const httpClient: ApiClient = {
 
   deleteZone(id: string): Promise<void> {
     return empty(`/v1/zones/${id}`, { method: 'DELETE' });
+  },
+
+  listRecordTypes(): Promise<RecordTypeInfo[]> {
+    return json<RecordTypeInfo[]>('/v1/record-types');
   },
 
   listRecords(zoneId: string): Promise<DnsRecord[]> {

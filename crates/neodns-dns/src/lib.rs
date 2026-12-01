@@ -4,16 +4,35 @@
 //! behind [`DnsPublisher`]; the domain never depends on BIND, PowerDNS or a
 //! custom server. [`FilePublisher`] is the first adapter and writes a normalized
 //! zone set that any engine agent can consume.
+//!
+//! Publications are transactional. [`FilePublisher::stage`] writes a complete,
+//! inactive release; the agent validates it and only then calls
+//! [`FilePublisher::activate`], which switches the `current` symlink with one
+//! `rename(2)`. The previous release is kept until
+//! [`FilePublisher::confirm`] succeeds, so a failed publication can roll back
+//! without touching the active configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use fs2::FileExt as _;
 use neodns_core::{RecordType, Snapshot, SnapshotZone};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Directory holding immutable, complete releases.
+const RELEASES: &str = "releases";
+/// Symlink that selects the active release. It is the only activation pointer.
+const CURRENT: &str = "current";
+/// Marker written only after the engine accepted a release.
+const CONFIRMED: &str = "confirmed";
+/// Number of confirmed releases kept in addition to the active one.
+const RETAINED: usize = 2;
 
 /// Publication errors.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +43,9 @@ pub enum PublishError {
     /// JSON failure.
     #[error("manifest error: {0}")]
     Json(#[from] serde_json::Error),
+    /// Another process holds the publication lock.
+    #[error("another publication is already in progress")]
+    Busy,
     /// The engine does not support a record in the snapshot.
     #[error("engine does not support {0} records")]
     Unsupported(RecordType),
@@ -89,6 +111,118 @@ pub trait DnsPublisher: Send + Sync {
     async fn apply(&self, snapshot: &Snapshot) -> PublishResult<ApplyReport>;
 }
 
+/// A complete release that is written but not yet active.
+#[derive(Debug)]
+pub struct PendingRelease {
+    release_name: String,
+    directory: PathBuf,
+    version: String,
+    zones: usize,
+    records: usize,
+}
+
+impl PendingRelease {
+    /// Absolute directory of the candidate release.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Release name, used by engines that build their own paths.
+    #[must_use]
+    pub fn release_name(&self) -> &str {
+        &self.release_name
+    }
+
+    /// Snapshot version carried by the release.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Number of zones in the release.
+    #[must_use]
+    pub fn zones(&self) -> usize {
+        self.zones
+    }
+
+    /// Number of records in the release.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.records
+    }
+
+    /// Path of one zone file inside the candidate.
+    #[must_use]
+    pub fn zone_path(&self, zone_name: &str) -> PathBuf {
+        self.directory
+            .join("zones")
+            .join(format!("{zone_name}.zone"))
+    }
+}
+
+/// A release that is currently selected by the `current` symlink.
+#[derive(Debug)]
+pub struct Activation {
+    release_name: String,
+    directory: PathBuf,
+    previous: Option<(String, PathBuf)>,
+    version: String,
+}
+
+impl Activation {
+    /// Release name.
+    #[must_use]
+    pub fn release_name(&self) -> &str {
+        &self.release_name
+    }
+
+    /// Absolute release directory.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Version of the activated release.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Whether a previous release exists and can still be restored.
+    #[must_use]
+    pub fn has_previous(&self) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|(_, directory)| directory.is_dir())
+    }
+}
+
+/// Result of startup recovery.
+#[derive(Debug, Clone)]
+pub struct Recovery {
+    /// Version of the release selected by `current`, when it can be read.
+    pub active_version: Option<String>,
+    /// Whether `current` had to be repaired.
+    pub restored: bool,
+}
+
+/// Exclusive publication lock.
+///
+/// The lock is advisory and released by the operating system when the process
+/// exits, including crashes. Waiting is not attempted: a concurrent agent must
+/// not publish over an in-flight transaction.
+#[derive(Debug)]
+pub struct PublicationLock {
+    file: File,
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Writes the snapshot as BIND-style zone files plus a JSON manifest.
 #[derive(Debug, Clone)]
 pub struct FilePublisher {
@@ -118,15 +252,316 @@ impl FilePublisher {
         &self.root
     }
 
-    fn render(&self, zone: &SnapshotZone, snapshot: &Snapshot) -> String {
+    /// Acquires the exclusive publication lock.
+    ///
+    /// Returns [`PublishError::Busy`] instead of waiting so two agents never
+    /// interleave a stage/activate sequence.
+    pub fn lock(&self) -> PublishResult<PublicationLock> {
+        self.initialize()?;
+        let path = self.root.join(".publish.lock");
+        let file = open_lock_file(&path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(PublicationLock { file }),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(PublishError::Busy),
+            Err(error) => Err(PublishError::Io(error)),
+        }
+    }
+
+    /// Creates the directory layout and repairs an interrupted publication.
+    pub fn recover(&self) -> PublishResult<Recovery> {
+        self.initialize()?;
+        let current = self.current_release();
+        let mut restored = false;
+        let active = match current {
+            Ok(Some(release)) if release.1.is_dir() && release.1.join(CONFIRMED).is_file() => {
+                Some(release)
+            }
+            Ok(Some(release)) if release.1.is_dir() => {
+                // A release that was activated but never confirmed may be the
+                // result of a crash during rndc/verification. Prefer the last
+                // confirmed release; only keep the candidate when this is the
+                // first publication and there is nothing safer to use.
+                if let Some(newest) = self.newest_confirmed()? {
+                    self.set_current(&newest.0)?;
+                    restored = true;
+                    Some(newest)
+                } else {
+                    Some(release)
+                }
+            }
+            Ok(_) | Err(_) => {
+                self.clear_current()?;
+                restored = true;
+                if let Some(newest) = self.newest_confirmed()? {
+                    self.set_current(&newest.0)?;
+                    Some(newest)
+                } else {
+                    None
+                }
+            }
+        };
+        let active_name = active.as_ref().map(|(name, _)| name.clone());
+        self.prune(active_name.as_deref(), None)?;
+        let active_version = active
+            .as_ref()
+            .and_then(|(_, directory)| read_manifest_version(directory).ok());
+        Ok(Recovery {
+            active_version,
+            restored,
+        })
+    }
+
+    /// Version selected by the `current` symlink.
+    pub fn active_version(&self) -> PublishResult<Option<String>> {
+        let Some((_, directory)) = self.current_release()? else {
+            return Ok(None);
+        };
+        Ok(Some(read_manifest_version(&directory)?))
+    }
+
+    /// Writes a complete candidate release without making it active.
+    pub fn stage(&self, snapshot: &Snapshot) -> PublishResult<PendingRelease> {
+        self.initialize()?;
+        validate_snapshot(snapshot)?;
+        let release_name = release_name(&snapshot.version);
+        let directory = self.root.join(RELEASES).join(&release_name);
+        fs::create_dir(&directory)?;
+        set_directory_mode(&directory)?;
+        let result = self.stage_inner(snapshot, &directory);
+        match result {
+            Ok((zones, records)) => Ok(PendingRelease {
+                release_name,
+                directory,
+                version: snapshot.version.clone(),
+                zones,
+                records,
+            }),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                Err(error)
+            }
+        }
+    }
+
+    fn stage_inner(&self, snapshot: &Snapshot, directory: &Path) -> PublishResult<(usize, usize)> {
+        let zones_dir = directory.join("zones");
+        fs::create_dir(&zones_dir)?;
+        set_directory_mode(&zones_dir)?;
+
+        let mut record_count = 0;
+        for zone in &snapshot.zones {
+            let path = zones_dir.join(format!("{}.zone", zone.name));
+            write_new_file(&path, self.render(zone).as_bytes())?;
+            record_count += zone.records.len();
+        }
+        sync_directory(&zones_dir)?;
+
+        let manifest = serde_json::json!({
+            "version": snapshot.version,
+            "generated_at": snapshot.generated_at,
+            "engine": self.engine(),
+            "zones": snapshot.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
+            "records": record_count,
+        });
+        write_new_file(
+            &directory.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?.as_slice(),
+        )?;
+        sync_directory(directory)?;
+        Ok((snapshot.zones.len(), record_count))
+    }
+
+    /// Discards a candidate that was never activated.
+    pub fn discard(&self, pending: &PendingRelease) -> PublishResult<()> {
+        if pending.directory.parent() != Some(self.root.join(RELEASES).as_path()) {
+            return Err(PublishError::Engine(
+                "refusing to discard a directory outside the release store".to_owned(),
+            ));
+        }
+        match fs::remove_dir_all(&pending.directory) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PublishError::Io(error)),
+        }
+    }
+
+    /// Atomically points `current` at the candidate release.
+    ///
+    /// The previous release is preserved so [`Self::rollback`] can restore it
+    /// until [`Self::confirm`] succeeds.
+    pub fn activate(&self, pending: &PendingRelease) -> PublishResult<Activation> {
+        if pending.directory.parent() != Some(self.root.join(RELEASES).as_path())
+            || !pending.directory.is_dir()
+        {
+            return Err(PublishError::Engine(
+                "release directory is not a staged publication".to_owned(),
+            ));
+        }
+        // Only a confirmed release is a valid rollback target. An activated but
+        // unconfirmed candidate may never have been accepted by the engine.
+        let previous = self
+            .current_release()?
+            .filter(|(_, directory)| directory.is_dir() && directory.join(CONFIRMED).is_file());
+        self.set_current(&pending.release_name)?;
+        Ok(Activation {
+            release_name: pending.release_name.clone(),
+            directory: pending.directory.clone(),
+            previous,
+            version: pending.version.clone(),
+        })
+    }
+
+    /// Marks the release as accepted and prunes old releases.
+    pub fn confirm(&self, activation: &Activation) -> PublishResult<()> {
+        let marker = activation.directory.join(CONFIRMED);
+        write_new_file(&marker, activation.version.as_bytes())?;
+        sync_directory(&activation.directory)?;
+        self.prune(
+            Some(&activation.release_name),
+            activation.previous.as_ref().map(|(name, _)| name.as_str()),
+        )
+    }
+
+    /// Restores the release that was active before [`Self::activate`].
+    ///
+    /// Returns `true` when a previous release was restored and `false` when this
+    /// was the first publication, in which case the validated release is left in
+    /// place because there is nothing safer to return to.
+    pub fn rollback(&self, activation: &Activation) -> PublishResult<bool> {
+        let Some((name, directory)) = &activation.previous else {
+            return Ok(false);
+        };
+        if !directory.is_dir() {
+            return Err(PublishError::Engine(format!(
+                "previous release {name:?} is no longer available"
+            )));
+        }
+        self.set_current(name)?;
+        Ok(true)
+    }
+
+    fn initialize(&self) -> PublishResult<()> {
+        ensure_directory(&self.root)?;
+        ensure_directory(&self.root.join(RELEASES))
+    }
+
+    fn current_release(&self) -> PublishResult<Option<(String, PathBuf)>> {
+        let link = self.root.join(CURRENT);
+        let target = match fs::read_link(&link) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(PublishError::Io(error)),
+        };
+        let Some(name) = release_from_target(&target) else {
+            return Err(PublishError::Engine(format!(
+                "current symlink points outside the release store: {}",
+                target.display()
+            )));
+        };
+        let directory = self.root.join(RELEASES).join(&name);
+        Ok(Some((name, directory)))
+    }
+
+    fn set_current(&self, name: &str) -> PublishResult<()> {
+        let temporary = self
+            .root
+            .join(format!(".current-{}", Uuid::now_v7().simple()));
+        let target = Path::new(RELEASES).join(name);
+        std::os::unix::fs::symlink(&target, &temporary)?;
+        match fs::rename(&temporary, self.root.join(CURRENT)) {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(PublishError::Io(error));
+            }
+        }
+        sync_directory(&self.root)?;
+        Ok(())
+    }
+
+    fn clear_current(&self) -> PublishResult<()> {
+        let link = self.root.join(CURRENT);
+        match fs::symlink_metadata(&link) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                fs::remove_file(&link)?;
+                Ok(())
+            }
+            Ok(_) => Err(PublishError::Engine(format!(
+                "{} exists and is not a symlink; refusing to remove it",
+                link.display()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PublishError::Io(error)),
+        }
+    }
+
+    fn newest_confirmed(&self) -> PublishResult<Option<(String, PathBuf)>> {
+        let releases = self.confirmed_releases()?;
+        // Tie-break by name so recovery is deterministic even when the
+        // filesystem reports the same mtime for several releases.
+        Ok(releases
+            .into_iter()
+            .max_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)))
+            .map(|(name, directory, _)| (name, directory)))
+    }
+
+    fn confirmed_releases(&self) -> PublishResult<Vec<(String, PathBuf, std::time::SystemTime)>> {
+        let mut releases = Vec::new();
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_dir() || !path.join(CONFIRMED).is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+            releases.push((name.to_owned(), path, modified));
+        }
+        Ok(releases)
+    }
+
+    fn prune(&self, active: Option<&str>, previous: Option<&str>) -> PublishResult<()> {
+        let mut keep = BTreeSet::new();
+        if let Some(active) = active {
+            keep.insert(active.to_owned());
+        }
+        if let Some(previous) = previous {
+            keep.insert(previous.to_owned());
+        }
+        let mut confirmed = self.confirmed_releases()?;
+        confirmed.sort_by(|left, right| right.2.cmp(&left.2));
+        for (name, _, _) in confirmed.into_iter().take(RETAINED) {
+            keep.insert(name);
+        }
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if keep.contains(name) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn render(&self, zone: &SnapshotZone) -> String {
         let mut out = String::new();
         writeln!(&mut out, "$TTL {}", zone.default_ttl).expect("write to string");
         writeln!(
             &mut out,
             "@ IN SOA {} {} (\n  {} 3600 600 86400 300\n)",
-            self.primary_ns,
-            self.admin_email,
-            soa_serial(&snapshot.version)
+            self.primary_ns, self.admin_email, zone.soa_serial
         )
         .expect("write to string");
         writeln!(&mut out, "@ IN NS {}", self.primary_ns).expect("write to string");
@@ -156,75 +591,21 @@ impl DnsPublisher for FilePublisher {
     }
 
     async fn apply(&self, snapshot: &Snapshot) -> PublishResult<ApplyReport> {
-        let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
-        for zone in &snapshot.zones {
-            if let Some(previous) = owners.insert(&zone.name, &zone.organization_slug) {
-                return Err(PublishError::Engine(format!(
-                    "duplicate zone name {:?} in organizations {:?} and {:?}; a DNS engine cannot serve two zones with the same name",
-                    zone.name, previous, zone.organization_slug
-                )));
+        let _lock = self.lock()?;
+        self.recover()?;
+        let pending = self.stage(snapshot)?;
+        let activation = match self.activate(&pending) {
+            Ok(activation) => activation,
+            Err(error) => {
+                let _ = self.discard(&pending);
+                return Err(error);
             }
-        }
-        // Delegation inside one organization is legitimate. Across tenants an
-        // ancestor/descendant pair would let one tenant become authoritative for
-        // names that belong to another, so the whole snapshot fails closed.
-        let zones = &snapshot.zones;
-        for (index, left) in zones.iter().enumerate() {
-            for right in &zones[index + 1..] {
-                if left.organization_slug == right.organization_slug {
-                    continue;
-                }
-                if is_subdomain(&left.name, &right.name) || is_subdomain(&right.name, &left.name) {
-                    return Err(PublishError::Engine(format!(
-                        "overlapping zone names {:?} and {:?} in organizations {:?} and {:?}; one tenant would shadow the other",
-                        left.name, right.name, left.organization_slug, right.organization_slug
-                    )));
-                }
-            }
-        }
-        for zone in &snapshot.zones {
-            for record in &zone.records {
-                if !self.capabilities().supports(record.record_type) {
-                    return Err(PublishError::Unsupported(record.record_type));
-                }
-            }
-        }
-        fs::create_dir_all(&self.root)?;
-        let zones_dir = self.root.join("zones");
-        fs::create_dir_all(&zones_dir)?;
-
-        let mut written = BTreeSet::new();
-        let mut record_count = 0;
-        for zone in &snapshot.zones {
-            let path = zones_dir.join(format!("{}.zone", zone.name));
-            let body = self.render(zone, snapshot);
-            atomic_write(&path, body.as_bytes())?;
-            written.insert(path);
-            record_count += zone.records.len();
-        }
-        for entry in fs::read_dir(&zones_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "zone") && !written.contains(&path) {
-                fs::remove_file(path)?;
-            }
-        }
-
-        let manifest = serde_json::json!({
-            "version": snapshot.version,
-            "generated_at": snapshot.generated_at,
-            "engine": self.engine(),
-            "zones": snapshot.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
-        });
-        atomic_write(
-            &self.root.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest)?.as_slice(),
-        )?;
-
+        };
+        self.confirm(&activation)?;
         Ok(ApplyReport {
             version: snapshot.version.clone(),
-            zones: snapshot.zones.len(),
-            records: record_count,
+            zones: pending.zones,
+            records: pending.records,
         })
     }
 }
@@ -281,6 +662,182 @@ impl DnsPublisher for FakePublisher {
     }
 }
 
+fn validate_snapshot(snapshot: &Snapshot) -> PublishResult<()> {
+    for zone in &snapshot.zones {
+        if zone.name.is_empty()
+            || zone.name == "."
+            || zone.name == ".."
+            || zone
+                .name
+                .chars()
+                .any(|character| matches!(character, '/' | '\\' | '\0'))
+        {
+            return Err(PublishError::Engine(format!(
+                "unsafe zone name {:?}",
+                zone.name
+            )));
+        }
+    }
+
+    let mut owners: BTreeMap<&str, &SnapshotZone> = BTreeMap::new();
+    for zone in &snapshot.zones {
+        if owners.insert(&zone.name, zone).is_some() {
+            // Do not include organization ids or slugs here: callers may
+            // forward the message to a tenant-facing error channel.
+            return Err(PublishError::Engine(format!(
+                "duplicate zone name {:?} across organizations; a DNS engine cannot serve two zones with the same name",
+                zone.name
+            )));
+        }
+    }
+
+    // Delegation inside one organization is legitimate. Across tenants an
+    // ancestor/descendant pair would let one tenant become authoritative for
+    // names that belong to another, so the whole snapshot fails closed.
+    // Identity is the stable organization id; the slug is presentation only.
+    let zones = &snapshot.zones;
+    for (index, left) in zones.iter().enumerate() {
+        for right in &zones[index + 1..] {
+            if left.organization_id == right.organization_id {
+                continue;
+            }
+            if is_subdomain(&left.name, &right.name) || is_subdomain(&right.name, &left.name) {
+                // Organization identity stays out of the message on purpose;
+                // the agent logs it locally and the API receives a generic text.
+                return Err(PublishError::Engine(format!(
+                    "overlapping zone names {:?} and {:?} across organizations; one tenant would shadow the other",
+                    left.name, right.name
+                )));
+            }
+        }
+    }
+
+    let capabilities = FilePublisher::new("", "", "").capabilities();
+    for zone in &snapshot.zones {
+        for record in &zone.records {
+            if !capabilities.supports(record.record_type) {
+                return Err(PublishError::Unsupported(record.record_type));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn release_name(version: &str) -> String {
+    let mut safe: String = version
+        .chars()
+        .take(48)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        safe.push_str("snapshot");
+    }
+    format!("{safe}-{}", Uuid::now_v7().simple())
+}
+
+fn release_from_target(target: &Path) -> Option<String> {
+    if target.is_absolute() {
+        return None;
+    }
+    let mut components = target.components();
+    let first = components.next()?;
+    let name = components.next()?;
+    if components.next().is_some() {
+        return None;
+    }
+    if first != Component::Normal(Path::new(RELEASES).as_os_str()) {
+        return None;
+    }
+    let Component::Normal(name) = name else {
+        return None;
+    };
+    let name = name.to_str()?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn read_manifest_version(directory: &Path) -> PublishResult<String> {
+    let raw = fs::read(directory.join("manifest.json"))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| PublishError::Engine("release manifest has no version".to_owned()))
+}
+
+fn ensure_directory(path: &Path) -> PublishResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(PublishError::Engine(format!(
+            "{} must be a real directory, not a symlink",
+            path.display()
+        ))),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(PublishError::Engine(format!(
+            "{} exists and is not a directory",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            set_directory_mode(path)?;
+            Ok(())
+        }
+        Err(error) => Err(PublishError::Io(error)),
+    }
+}
+
+fn open_lock_file(path: &Path) -> PublishResult<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> PublishResult<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
+fn set_directory_mode(path: &Path) -> PublishResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> PublishResult<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn render_record(record: &neodns_core::SnapshotRecord) -> String {
     let name = if record.name == "@" {
         "@"
@@ -302,8 +859,13 @@ fn render_record(record: &neodns_core::SnapshotRecord) -> String {
             record.port.unwrap_or(0),
             finish_name(record.value.clone())
         ),
-        RecordType::Cname | RecordType::Ns => finish_name(record.value.clone()),
-        RecordType::A | RecordType::Aaaa => record.value.clone(),
+        RecordType::Cname | RecordType::Ns | RecordType::Ptr => finish_name(record.value.clone()),
+        RecordType::A
+        | RecordType::Aaaa
+        | RecordType::Caa
+        | RecordType::Ds
+        | RecordType::Sshfp
+        | RecordType::Tlsa => record.value.clone(),
     };
     format!("{name} {ttl}IN {} {value}\n", record.record_type.as_str())
 }
@@ -315,12 +877,6 @@ fn finish_name(mut name: String) -> String {
     name
 }
 
-/// Quotes TXT rdata as one or more BIND character-strings.
-///
-/// Backslashes and quotes are escaped, control or non-ASCII bytes become
-/// decimal escapes (`\DDD`) and long values are split into chunks of at most
-/// 255 decoded bytes, the DNS character-string limit. No byte of the value can
-/// terminate the string or start a new record.
 /// Whether `child` is a proper subdomain of `parent`.
 fn is_subdomain(child: &str, parent: &str) -> bool {
     child.len() > parent.len()
@@ -328,6 +884,12 @@ fn is_subdomain(child: &str, parent: &str) -> bool {
         && child.as_bytes()[child.len() - parent.len() - 1] == b'.'
 }
 
+/// Quotes TXT rdata as one or more BIND character-strings.
+///
+/// Backslashes and quotes are escaped, control or non-ASCII bytes become
+/// decimal escapes (`\DDD`) and long values are split into chunks of at most
+/// 255 decoded bytes, the DNS character-string limit. No byte of the value can
+/// terminate the string or start a new record.
 fn quote_txt(value: &str) -> String {
     let bytes = value.as_bytes();
     if bytes.is_empty() {
@@ -354,22 +916,6 @@ fn quote_txt(value: &str) -> String {
     out
 }
 
-/// Derives the SOA serial from a snapshot version.
-#[must_use]
-pub fn soa_serial(version: &str) -> u32 {
-    let prefix: String = version.chars().take(8).collect();
-    u32::from_str_radix(&prefix, 16)
-        .ok()
-        .filter(|serial| *serial != 0)
-        .unwrap_or(1)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, path)
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -379,8 +925,12 @@ mod tests {
     use super::*;
 
     fn snapshot() -> Snapshot {
+        snapshot_with_version("0123456789abcdef")
+    }
+
+    fn snapshot_with_version(version: &str) -> Snapshot {
         Snapshot {
-            version: "0123456789abcdef".to_owned(),
+            version: version.to_owned(),
             generated_at: Utc::now(),
             zones: vec![SnapshotZone {
                 id: Uuid::now_v7(),
@@ -388,6 +938,7 @@ mod tests {
                 organization_slug: "homelab".to_owned(),
                 name: "test.home.arpa".to_owned(),
                 default_ttl: 300,
+                soa_serial: 1,
                 records: vec![
                     SnapshotRecord {
                         id: Uuid::now_v7(),
@@ -425,42 +976,88 @@ mod tests {
         }
     }
 
+    fn publisher(directory: &Path) -> FilePublisher {
+        FilePublisher::new(directory, "ns1.test.home.arpa", "hostmaster.test.home.arpa")
+    }
+
+    fn active_directory(root: &Path) -> PathBuf {
+        let target = fs::read_link(root.join(CURRENT)).expect("current symlink");
+        root.join(target)
+    }
+
     #[tokio::test]
     async fn writes_zone_files_and_manifest() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(
-            directory.path(),
-            "ns1.test.home.arpa",
-            "hostmaster.test.home.arpa",
-        );
+        let publisher = publisher(directory.path());
         let report = publisher.apply(&snapshot()).await.unwrap();
         assert_eq!(report.zones, 1);
         assert_eq!(report.records, 3);
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
 
-        let zone = fs::read_to_string(directory.path().join("zones/test.home.arpa.zone")).unwrap();
+        let active = active_directory(directory.path());
+        let zone = fs::read_to_string(active.join("zones/test.home.arpa.zone")).unwrap();
         assert!(zone.contains("@ IN SOA ns1.test.home.arpa. hostmaster.test.home.arpa."));
+        assert!(zone.contains("\n  1 3600 600 86400 300\n"));
         assert!(zone.contains("@ IN NS ns1.test.home.arpa."));
         assert!(zone.contains("www 60 IN A 192.0.2.10"));
         assert!(zone.contains("@ IN MX 10 mail.test.home.arpa."));
         assert!(zone.contains("txt IN TXT \"hello \\\"world\\\"\""));
+        assert!(active.join(CONFIRMED).is_file());
 
-        let manifest = fs::read_to_string(directory.path().join("manifest.json")).unwrap();
+        let manifest = fs::read_to_string(active.join("manifest.json")).unwrap();
         assert!(manifest.contains("\"version\": \"0123456789abcdef\""));
     }
 
     #[tokio::test]
-    async fn removes_stale_zone_files() {
+    async fn renders_extended_record_types() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(
-            directory.path(),
-            "ns1.test.home.arpa",
-            "hostmaster.test.home.arpa",
-        );
+        let publisher = publisher(directory.path());
+        let mut snapshot = snapshot();
+        let zone = &mut snapshot.zones[0];
+        zone.records = vec![
+            snapshot_record("caa", RecordType::Caa, "0 issue \"letsencrypt.org\""),
+            snapshot_record("ptr", RecordType::Ptr, "host.example"),
+            snapshot_record("_443._tcp", RecordType::Tlsa, "3 1 1 aabb"),
+            snapshot_record("host", RecordType::Sshfp, "1 1 aabb"),
+            snapshot_record("child", RecordType::Ds, "123 13 2 aabb"),
+        ];
+        publisher.apply(&snapshot).await.unwrap();
+        let active = active_directory(directory.path());
+        let body = fs::read_to_string(active.join("zones/test.home.arpa.zone")).unwrap();
+        assert!(body.contains("caa IN CAA 0 issue \"letsencrypt.org\""));
+        assert!(body.contains("ptr IN PTR host.example."));
+        assert!(body.contains("_443._tcp IN TLSA 3 1 1 aabb"));
+        assert!(body.contains("host IN SSHFP 1 1 aabb"));
+        assert!(body.contains("child IN DS 123 13 2 aabb"));
+    }
+
+    fn snapshot_record(name: &str, record_type: RecordType, value: &str) -> SnapshotRecord {
+        SnapshotRecord {
+            id: Uuid::now_v7(),
+            name: name.to_owned(),
+            record_type,
+            ttl: None,
+            value: value.to_owned(),
+            priority: None,
+            weight: None,
+            port: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn removes_stale_zone_files_by_switching_releases() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
         publisher.apply(&snapshot()).await.unwrap();
-        let stale = directory.path().join("zones/stale.home.arpa.zone");
-        fs::write(&stale, "stale").unwrap();
-        publisher.apply(&snapshot()).await.unwrap();
-        assert!(!stale.exists());
+        let mut next = snapshot_with_version("fedcba9876543210");
+        next.zones[0].name = "next.home.arpa".to_owned();
+        publisher.apply(&next).await.unwrap();
+        let active = active_directory(directory.path());
+        assert!(!active.join("zones/test.home.arpa.zone").exists());
+        assert!(active.join("zones/next.home.arpa.zone").exists());
     }
 
     #[test]
@@ -497,15 +1094,10 @@ mod tests {
     #[tokio::test]
     async fn duplicate_zone_names_are_rejected_before_writing() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(
-            directory.path(),
-            "ns1.test.home.arpa",
-            "hostmaster.test.home.arpa",
-        );
+        let publisher = publisher(directory.path());
         publisher.apply(&snapshot()).await.unwrap();
-        let live = directory.path().join("zones/test.home.arpa.zone");
-        let before = std::fs::read_to_string(&live).unwrap();
-        let mut snapshot = snapshot();
+        let before = publisher.active_version().unwrap();
+        let mut snapshot = snapshot_with_version("1111111111111111");
         let mut other = snapshot.zones[0].clone();
         other.id = Uuid::now_v7();
         other.organization_id = Uuid::now_v7();
@@ -513,16 +1105,7 @@ mod tests {
         snapshot.zones.push(other);
         let error = publisher.apply(&snapshot).await.unwrap_err();
         assert!(error.to_string().contains("duplicate zone name"));
-        assert_eq!(std::fs::read_to_string(&live).unwrap(), before);
-        snapshot.zones.pop();
-        publisher.apply(&snapshot).await.unwrap();
-    }
-
-    #[test]
-    fn soa_serial_handles_non_ascii_versions_without_panicking() {
-        assert_eq!(soa_serial("ááááááááá"), 1);
-        assert_eq!(soa_serial("0123456789abcdef"), 0x0123_4567);
-        assert_eq!(soa_serial("00000000"), 1);
+        assert_eq!(publisher.active_version().unwrap(), before);
     }
 
     #[test]
@@ -537,32 +1120,24 @@ mod tests {
     #[tokio::test]
     async fn overlapping_zone_names_across_organizations_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(
-            directory.path(),
-            "ns1.test.home.arpa",
-            "hostmaster.test.home.arpa",
-        );
+        let publisher = publisher(directory.path());
         let mut snapshot = snapshot();
         snapshot.zones[0].name = "example".to_owned();
-        snapshot.zones[0].organization_slug = "alpha".to_owned();
         let mut child = snapshot.zones[0].clone();
         child.id = Uuid::now_v7();
+        child.organization_id = Uuid::now_v7();
         child.name = "app.example".to_owned();
-        child.organization_slug = "beta".to_owned();
         snapshot.zones.push(child);
         let error = publisher.apply(&snapshot).await.unwrap_err();
         assert!(error.to_string().contains("overlapping zone names"));
-        assert!(!directory.path().join("zones").exists());
+        assert!(!directory.path().join(RELEASES).join("x").exists());
+        assert!(publisher.active_version().unwrap().is_none());
     }
 
     #[tokio::test]
     async fn delegation_inside_one_organization_is_allowed() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(
-            directory.path(),
-            "ns1.test.home.arpa",
-            "hostmaster.test.home.arpa",
-        );
+        let publisher = publisher(directory.path());
         let mut snapshot = snapshot();
         snapshot.zones[0].name = "example".to_owned();
         let mut child = snapshot.zones[0].clone();
@@ -570,6 +1145,181 @@ mod tests {
         child.name = "app.example".to_owned();
         snapshot.zones.push(child);
         publisher.apply(&snapshot).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_slug_with_different_ids_is_not_one_tenant() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let mut snapshot = snapshot();
+        snapshot.zones[0].name = "example".to_owned();
+        snapshot.zones[0].organization_slug = "shared".to_owned();
+        let mut child = snapshot.zones[0].clone();
+        child.id = Uuid::now_v7();
+        child.organization_id = Uuid::now_v7();
+        child.name = "app.example".to_owned();
+        snapshot.zones.push(child);
+        let error = publisher.apply(&snapshot).await.unwrap_err();
+        assert!(error.to_string().contains("overlapping zone names"));
+    }
+
+    #[tokio::test]
+    async fn same_id_with_different_slugs_is_one_tenant() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let mut snapshot = snapshot();
+        snapshot.zones[0].name = "example".to_owned();
+        snapshot.zones[0].organization_slug = "before".to_owned();
+        let mut child = snapshot.zones[0].clone();
+        child.id = Uuid::now_v7();
+        child.name = "app.example".to_owned();
+        child.organization_slug = "after".to_owned();
+        snapshot.zones.push(child);
+        publisher.apply(&snapshot).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsafe_zone_names_cannot_escape_the_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let mut snapshot = snapshot();
+        snapshot.zones[0].name = "../../etc/passwd".to_owned();
+        let error = publisher.apply(&snapshot).await.unwrap_err();
+        assert!(error.to_string().contains("unsafe zone name"));
+    }
+
+    #[test]
+    fn only_one_publication_lock_is_granted() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.lock().unwrap();
+        assert!(matches!(publisher.lock(), Err(PublishError::Busy)));
+        drop(first);
+        publisher.lock().expect("lock released");
+    }
+
+    #[test]
+    fn recovery_restores_the_newest_confirmed_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&activation).unwrap();
+        fs::remove_file(directory.path().join(CURRENT)).unwrap();
+
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.restored);
+        assert_eq!(recovery.active_version.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn recovery_prefers_the_last_confirmed_release_over_an_unconfirmed_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let second_directory = second.directory().to_path_buf();
+        publisher.activate(&second).unwrap();
+        assert_eq!(
+            publisher.recover().unwrap().active_version.as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert!(!second_directory.exists());
+    }
+
+    #[test]
+    fn recovery_repairs_a_malformed_current_pointer() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        fs::remove_file(directory.path().join(CURRENT)).unwrap();
+        std::os::unix::fs::symlink("../../etc", directory.path().join(CURRENT)).unwrap();
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.restored);
+        assert_eq!(recovery.active_version.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn recovery_removes_abandoned_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        let abandoned = pending.directory().to_path_buf();
+        drop(pending);
+        assert!(abandoned.is_dir());
+        publisher.recover().unwrap();
+        assert!(!abandoned.exists());
+    }
+
+    #[test]
+    fn activation_keeps_the_previous_release_until_confirmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+        let first_directory = first_activation.directory().to_path_buf();
+
+        let second = publisher
+            .stage(&snapshot_with_version("aaaaaaaaaaaaaaaa"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        assert!(first_directory.is_dir());
+        assert!(publisher.rollback(&second_activation).unwrap());
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+        publisher.discard(&second).unwrap();
+    }
+
+    #[test]
+    fn a_failed_activation_keeps_the_previous_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+
+        let second = publisher
+            .stage(&snapshot_with_version("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let link = directory.path().join(CURRENT);
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        fs::write(link.join("blocked"), b"x").unwrap();
+        assert!(publisher.activate(&second).is_err());
+        assert!(first_activation.directory().is_dir());
+
+        fs::remove_dir_all(&link).unwrap();
+        publisher
+            .set_current(first_activation.release_name())
+            .unwrap();
+        assert_eq!(
+            publisher.active_version().unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn release_store_must_not_be_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), directory.path().join(RELEASES)).unwrap();
+        let publisher = publisher(directory.path());
+        assert!(publisher.stage(&snapshot()).is_err());
     }
 
     #[tokio::test]

@@ -58,15 +58,29 @@
 - La pestaña Servicios exige `neodns.services.read`; la publicación y el agente,
   `neodns.publication.read`; la configuración del motor, `settings.read` y
   `settings.write`. Los ajustes globales y el reintento solo los puede usar la
-  organización de control (`oidc.organization`); el resto de organizaciones solo
-  ve sus propias zonas y publicaciones. Los ajustes se validan antes de
-  publicarse y el agente los valida otra vez con `named-checkconf`.
+  organización de control, identificada por `control.organization_id`; el resto
+  de organizaciones solo ve sus propias zonas y publicaciones. Sin organización
+  de control las operaciones globales devuelven `403` (fail-closed). Los ajustes
+  se validan antes de publicarse y el agente los valida otra vez con
+  `named-checkconf`.
+- `oidc.organization_id` restringe el login por UUID. `oidc.organization` solo es
+  la pista enviada a NeoID; un login con otro `org_id` se rechaza aunque el slug
+  coincida. Son claves independientes de `[control]`.
 - Dos organizaciones no pueden publicar zonas con el mismo nombre ni una zona
   ancestro/descendiente de la otra; la publicación falla completa antes de
   escribir ficheros para evitar que un tenant suplante el espacio de nombres de
-  otro.
+  otro. La comparación usa `organization_id`; dos organizaciones con el mismo
+  slug siguen siendo tenants distintos.
 - El agente BIND corre sin privilegios, valida cada zona con `named-checkzone` y
   exige que `rndc zonestatus` confirme el serial antes de reportar `applied`.
+- La publicación es transaccional: candidato completo en `releases/`, validación
+  de todas las zonas y del `named.conf`, activación con un único `rename(2)` del
+  symlink `current`, y rollback a la release anterior si falla la recarga o la
+  verificación. Un candidato inválido no sustituye nunca a la última release
+  confirmada.
+- El agente toma un `flock` exclusivo, elimina candidatos abandonados y repara
+  `current` al arrancar. Las rutas de zona se validan y las releases usan
+  directorios creados por el propio agente, sin seguir symlinks ajenos.
 - El agente exige HTTPS para el token de servicio; `allow_insecure_http` es una
   excepción explícita de desarrollo. Rechaza credenciales en la URL.
 - Un reporte de publicación fallido se reintenta con backoff acotado y el agente
@@ -84,6 +98,10 @@
   Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
   local hasta que caduque el access token (10 minutos por defecto) y falle la
   renovación. La 0.2 puede añadir revalidación por UserInfo o introspección.
+- **Restricción de login no retroactiva:** endurecer `oidc.organization_id` no
+  revoca sesiones ya emitidas de otras organizaciones; siguen vigentes hasta que
+  caduquen (12 h por defecto) o se revoquen en NeoID. No concede administración
+  global, que depende de `control.organization_id`.
 - **Sin rate limiting:** el login y la API no tienen throttling propio; debe
   aplicarse en el proxy o en NeoID. La 0.2 añadirá límites por IP y sesión.
 - **Sin cadena de hashes:** `audit_events` es append-only por trigger, pero no
@@ -99,12 +117,19 @@
   nombres, el agente no recarga ninguna zona y conserva el estado anterior de
   BIND. Un tenant puede bloquear la publicación global hasta corregir su zona;
   es el precio de no publicar un conjunto parcial o incoherente.
-- **Sin staging atómico:** el agente escribe los ficheros nuevos en el
-  directorio vivo antes de validarlos. BIND mantiene en memoria la versión
-  anterior, pero un reinicio del motor antes de corregir la zona cargaría el
-  conjunto inválido. Pendiente de directorio temporal + intercambio atómico.
-- **Snapshot vacío:** un snapshot con cero zonas borra los `.zone` publicados;
-  no hay comprobación de cordura por caída brusca del número de zonas.
+- **Atomicidad limitada al filesystem:** el cambio de `current` es un
+  `rename(2)` atómico porque releases y symlink viven en el mismo directorio y
+  filesystem. No se garantiza atomicidad si un operador monta `releases/` o
+  `current` en filesystems distintos; el agente lo rechaza al exigir directorios
+  reales bajo la raíz. La durabilidad frente a corte de energía depende de las
+  garantías de `fsync` del sistema de archivos.
+- **Rollback sin versión previa:** en la primera publicación no hay release a la
+  que volver. Si BIND rechaza la recarga o `rndc`, el agente deja el candidato
+  validado en disco y reporta el fallo; no borra la única configuración
+  disponible. El disco puede apuntar a una release que BIND no cargó en memoria
+  hasta que el siguiente ciclo lo reintente o BIND se reinicie.
+- **Snapshot vacío:** un snapshot con cero zonas activa una release vacía; no hay
+  comprobación de cordura por caída brusca del número de zonas.
 - **Token de servicio global:** da acceso de lectura al snapshot completo de
   todas las organizaciones. No tiene rotación ni ámbito por motor.
 - **Una sola instancia:** la renovación de sesión se serializa con un lock en

@@ -11,7 +11,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use neodns_api::{ApiConfig, AppState, router};
+use neodns_api::{ApiConfig, AppState, ControlOrganization, router};
 use neodns_auth::{Principal, SecretCipher, SessionService, SessionSettings, TokenBundle};
 use neodns_core::{Actor, NewZone};
 use serde_json::{Value, json};
@@ -71,6 +71,23 @@ struct Harness {
 
 async fn harness(permissions: &[&str]) -> Harness {
     harness_for_org(Uuid::now_v7(), permissions).await
+}
+
+async fn control_harness(permissions: &[&str]) -> Harness {
+    let organization_id = Uuid::now_v7();
+    harness_with(
+        organization_id,
+        "homelab",
+        permissions,
+        ApiConfig {
+            snapshot_token: Some("test-snapshot-token".to_owned()),
+            control_organization: Some(ControlOrganization {
+                id: organization_id,
+            }),
+            ..ApiConfig::default()
+        },
+    )
+    .await
 }
 
 async fn harness_for_org(organization_id: Uuid, permissions: &[&str]) -> Harness {
@@ -473,6 +490,211 @@ async fn cross_tenant_reads_and_writes_are_denied() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn zone_soa_serial_increases_on_every_mutation() {
+    let admin = harness(ALL).await;
+    let (status, zone) = admin
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "serial.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let zone_id = zone.unwrap()["id"].as_str().unwrap().to_owned();
+    let first: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE id = $1")
+        .bind(Uuid::parse_str(&zone_id).unwrap())
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    assert!((0..=4_294_967_295).contains(&first));
+
+    let (status, record) = admin
+        .call(
+            "POST",
+            &format!("/v1/zones/{zone_id}/records"),
+            true,
+            Some(json!({ "name": "www", "type": "A", "value": "192.0.2.10" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let record = record.unwrap();
+    let record_id = record["id"].as_str().unwrap().to_owned();
+    let second: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE id = $1")
+        .bind(Uuid::parse_str(&zone_id).unwrap())
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    assert_eq!(second, (first + 1) % 4_294_967_296);
+
+    let (status, _) = admin
+        .call(
+            "PUT",
+            &format!("/v1/records/{record_id}"),
+            true,
+            Some(json!({ "name": "www", "type": "A", "value": "192.0.2.11" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let third: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE id = $1")
+        .bind(Uuid::parse_str(&zone_id).unwrap())
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    assert_eq!(third, (second + 1) % 4_294_967_296);
+
+    let (status, _) = admin
+        .call(
+            "PUT",
+            &format!("/v1/zones/{zone_id}"),
+            true,
+            Some(json!({
+                "name": "serial.arpa",
+                "description": "changed",
+                "default_ttl": 600
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let fourth: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE id = $1")
+        .bind(Uuid::parse_str(&zone_id).unwrap())
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    assert_eq!(fourth, (third + 1) % 4_294_967_296);
+
+    let (status, _) = admin
+        .call("DELETE", &format!("/v1/records/{record_id}"), true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let fifth: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE id = $1")
+        .bind(Uuid::parse_str(&zone_id).unwrap())
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    assert_eq!(fifth, (fourth + 1) % 4_294_967_296);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+#[allow(clippy::too_many_lines)]
+async fn record_types_come_from_the_catalogue_and_extended_types_are_accepted() {
+    let admin = control_harness(ALL).await;
+    let (status, types) = admin.call("GET", "/v1/record-types", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let types = types.expect("record types");
+    let codes: Vec<_> = types
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"CAA"));
+    assert!(codes.contains(&"TLSA"));
+    assert_eq!(
+        types.as_array().unwrap()[0],
+        json!({
+            "code": "A",
+            "description": "IPv4 address",
+            "uses_priority": false,
+            "uses_weight": false,
+            "uses_port": false,
+            "enabled": true
+        })
+    );
+
+    let (status, zone) = admin
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": "types.arpa", "default_ttl": 300 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let zone_id = zone.unwrap()["id"].as_str().unwrap().to_owned();
+    let (status, record) = admin
+        .call(
+            "POST",
+            &format!("/v1/zones/{zone_id}/records"),
+            true,
+            Some(json!({
+                "name": "@",
+                "type": "CAA",
+                "value": "0 issue letsencrypt.org"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(record.unwrap()["value"], "0 issue \"letsencrypt.org\"");
+
+    let (status, hidden) = admin
+        .call(
+            "PUT",
+            "/v1/record-types/CAA",
+            true,
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hidden.unwrap()["enabled"], false);
+    let (_, hidden) = admin.call("GET", "/v1/record-types", false, None).await;
+    assert!(
+        !hidden
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "CAA")
+    );
+    let (_, all) = admin
+        .call("GET", "/v1/record-types?include_disabled=true", false, None)
+        .await;
+    assert!(
+        all.unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "CAA" && item["enabled"] == false)
+    );
+    let (status, _) = admin
+        .call(
+            "POST",
+            &format!("/v1/zones/{zone_id}/records"),
+            true,
+            Some(json!({
+                "name": "hidden",
+                "type": "CAA",
+                "value": "0 issue letsencrypt.org"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let non_control = harness(ALL).await;
+    let (status, _) = non_control
+        .call(
+            "PUT",
+            "/v1/record-types/CAA",
+            true,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = admin
+        .call(
+            "PUT",
+            "/v1/record-types/CAA",
+            true,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn anonymous_requests_are_rejected() {
     let harness = harness(ALL).await;
     let request = Request::builder()
@@ -723,7 +945,7 @@ async fn service_post_json(
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn heartbeat_and_retry_drive_agent_refresh() {
-    let admin = harness(ALL).await;
+    let admin = control_harness(ALL).await;
     let body = json!({ "engine": "bind", "agent_version": "test" });
 
     let (status, _) = service_post_json(
@@ -795,7 +1017,7 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn dns_settings_default_blank_and_validate_forwarders() {
-    let admin = harness(ALL).await;
+    let admin = control_harness(ALL).await;
     sqlx::query("DELETE FROM dns_settings WHERE engine = 'bind'")
         .execute(&admin.pool)
         .await
@@ -872,7 +1094,11 @@ async fn services_sections_follow_permissions() {
     let publication = harness(&["neodns.services.read", "neodns.publication.read"]).await;
     let (status, body) = publication.call("GET", "/v1/services", false, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.expect("services")["publication"].is_null());
+    let body = body.expect("services");
+    assert!(!body["publication"].is_null());
+    // Installation-wide heartbeat and BIND topology are control-only.
+    assert!(body["agent"].is_null());
+    assert!(body["bind"].is_null());
 
     let (status, _) = publication
         .call("POST", "/v1/dns/publications/retry", true, None)
@@ -883,12 +1109,13 @@ async fn services_sections_follow_permissions() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn installation_settings_are_limited_to_the_control_organization() {
+    let control_id = Uuid::now_v7();
     let config = ApiConfig {
         snapshot_token: Some("test-snapshot-token".to_owned()),
-        control_organization: Some("homelab".to_owned()),
+        control_organization: Some(ControlOrganization { id: control_id }),
         ..ApiConfig::default()
     };
-    let control = harness_with(Uuid::now_v7(), "homelab", ALL, config.clone()).await;
+    let control = harness_with(control_id, "homelab", ALL, config.clone()).await;
     let (status, _) = control.call("GET", "/v1/settings/dns", false, None).await;
     assert_eq!(status, StatusCode::OK);
 
@@ -913,6 +1140,37 @@ async fn installation_settings_are_limited_to_the_control_organization() {
     let (status, _) = other
         .call("POST", "/v1/dns/publications/retry", true, None)
         .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn global_operations_fail_closed_without_a_control_organization() {
+    let config = ApiConfig {
+        snapshot_token: Some("test-snapshot-token".to_owned()),
+        control_organization: None,
+        ..ApiConfig::default()
+    };
+    let session = harness_with(Uuid::now_v7(), "homelab", ALL, config).await;
+    for (method, path, csrf) in [
+        ("GET", "/v1/settings/dns", false),
+        ("POST", "/v1/dns/publications/retry", true),
+    ] {
+        let (status, _) = session.call(method, path, csrf, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn control_organization_is_matched_by_id_not_slug() {
+    let config = ApiConfig {
+        snapshot_token: Some("test-snapshot-token".to_owned()),
+        control_organization: Some(ControlOrganization { id: Uuid::now_v7() }),
+        ..ApiConfig::default()
+    };
+    let impostor = harness_with(Uuid::now_v7(), "homelab", ALL, config).await;
+    let (status, _) = impostor.call("GET", "/v1/settings/dns", false, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 

@@ -355,7 +355,11 @@ impl SessionService {
         };
         let info_aal = info.aal;
         let info_amr = info.amr.clone();
-        let mut next = principal_from_userinfo(info, Some(&principal.organization_slug))?;
+        let mut next = principal_from_userinfo(
+            info,
+            Some(&principal.organization_slug),
+            Some(principal.organization_id),
+        )?;
         // UserInfo is authoritative; keep the stored assurance only when the
         // provider does not report it on refresh.
         if info_aal.is_none() {

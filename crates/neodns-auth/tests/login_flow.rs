@@ -185,6 +185,7 @@ async fn login(provider: &MockProvider, pool: PgPool) -> neodns_auth::LoginServi
         redirect_uri: "http://localhost:8081/v1/auth/callback".to_owned(),
         post_logout_redirect_uri: Some("http://localhost:8081/".to_owned()),
         organization: Some("homelab".to_owned()),
+        organization_id: None,
         scopes: vec![
             "openid".to_owned(),
             "neoid.permissions".to_owned(),

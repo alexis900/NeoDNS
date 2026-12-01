@@ -17,9 +17,12 @@ pub(crate) fn require_control_organization(
     state: &AppState,
     session: &AuthenticatedSession,
 ) -> Result<(), ApiError> {
-    if let Some(control) = state.config.control_organization.as_deref()
-        && session.principal.organization_slug != control
-    {
+    // No control organization means no organization may run global operations.
+    // This is the fail-closed counterpart of an unrestricted OIDC login.
+    let Some(control) = state.config.control_organization.as_ref() else {
+        return Err(ApiError::ControlOrganization);
+    };
+    if session.principal.organization_id != control.id {
         return Err(ApiError::ControlOrganization);
     }
     Ok(())

@@ -8,10 +8,14 @@ import {
   Stack,
   TextField,
 } from '@neoui/react';
-import type { DnsRecord, RecordInput, RecordType, RecordUpdate } from '../api/types.js';
+import type {
+  DnsRecord,
+  RecordInput,
+  RecordType,
+  RecordTypeInfo,
+  RecordUpdate,
+} from '../api/types.js';
 import { useI18n } from '../i18n.js';
-
-const TYPES: RecordType[] = ['A', 'AAAA', 'CNAME', 'MX', 'NS', 'SRV', 'TXT'];
 
 function numberOrNull(value: string): number | null {
   if (value.trim() === '') return null;
@@ -22,6 +26,7 @@ function numberOrNull(value: string): number | null {
 export function RecordDialog({
   open,
   record,
+  types,
   pending,
   error,
   onClose,
@@ -29,6 +34,7 @@ export function RecordDialog({
 }: {
   open: boolean;
   record: DnsRecord | null;
+  types: RecordTypeInfo[];
   pending: boolean;
   error: string | null;
   onClose: () => void;
@@ -36,7 +42,9 @@ export function RecordDialog({
 }) {
   const { t } = useI18n();
   const [name, setName] = useState(() => record?.name ?? '@');
-  const [type, setType] = useState<RecordType>(() => record?.type ?? 'A');
+  const [type, setType] = useState<RecordType>(
+    () => record?.type ?? types[0]?.code ?? '',
+  );
   const [ttl, setTtl] = useState(() => (record?.ttl == null ? '' : String(record.ttl)));
   const [value, setValue] = useState(() => record?.value ?? '');
   const [priority, setPriority] = useState(() =>
@@ -50,26 +58,28 @@ export function RecordDialog({
   useEffect(() => {
     if (!open) return;
     setName(record?.name ?? '@');
-    setType(record?.type ?? 'A');
+    setType(record?.type ?? types[0]?.code ?? '');
     setTtl(record?.ttl == null ? '' : String(record.ttl));
     setValue(record?.value ?? '');
     setPriority(record?.priority == null ? '' : String(record.priority));
     setWeight(record?.weight == null ? '' : String(record.weight));
     setPort(record?.port == null ? '' : String(record.port));
-  }, [open, record]);
+  }, [open, record, types]);
 
-  const isMx = type === 'MX';
-  const isSrv = type === 'SRV';
-  const canSubmit = value.trim().length > 0 && !pending;
+  const selected = types.find((item) => item.code === type);
+  const usesPriority = selected?.uses_priority ?? false;
+  const usesWeight = selected?.uses_weight ?? false;
+  const usesPort = selected?.uses_port ?? false;
+  const canSubmit = selected !== undefined && value.trim().length > 0 && !pending;
 
   function submit() {
     const payload: RecordUpdate = {
       name: name.trim() === '' ? '@' : name.trim(),
       ttl: numberOrNull(ttl),
       value: value.trim(),
-      priority: isMx || isSrv ? numberOrNull(priority) : null,
-      weight: isSrv ? numberOrNull(weight) : null,
-      port: isSrv ? numberOrNull(port) : null,
+      priority: usesPriority ? numberOrNull(priority) : null,
+      weight: usesWeight ? numberOrNull(weight) : null,
+      port: usesPort ? numberOrNull(port) : null,
     };
     onSubmit(record ? payload : { ...payload, type });
   }
@@ -110,21 +120,27 @@ export function RecordDialog({
           onChange={(event) => setType(event.target.value as RecordType)}
           disabled={record !== null}
         >
-          {TYPES.map((item) => (
-            <option key={item} value={item}>
-              {item}
+          {types.map((item) => (
+            <option key={item.code} value={item.code}>
+              {item.code}
             </option>
           ))}
         </SelectField>
         <TextField
           label={t('common.value')}
-          hint={type === 'CNAME' ? t('records.cname.hint') : t('records.value.hint')}
+          hint={
+            type === 'CNAME'
+              ? t('records.cname.hint')
+              : ['CAA', 'DS', 'SSHFP', 'TLSA'].includes(type)
+                ? t('records.extended.hint')
+                : t('records.value.hint')
+          }
           value={value}
           onChange={(event) => setValue(event.target.value)}
           autoComplete="off"
           required
         />
-        {isMx || isSrv ? (
+        {usesPriority ? (
           <TextField
             label={t('common.priority')}
             type="number"
@@ -135,27 +151,27 @@ export function RecordDialog({
             required
           />
         ) : null}
-        {isSrv ? (
-          <>
-            <TextField
-              label={t('common.weight')}
-              type="number"
-              min={0}
-              max={65535}
-              value={weight}
-              onChange={(event) => setWeight(event.target.value)}
-              required
-            />
-            <TextField
-              label={t('common.port')}
-              type="number"
-              min={0}
-              max={65535}
-              value={port}
-              onChange={(event) => setPort(event.target.value)}
-              required
-            />
-          </>
+        {usesWeight ? (
+          <TextField
+            label={t('common.weight')}
+            type="number"
+            min={0}
+            max={65535}
+            value={weight}
+            onChange={(event) => setWeight(event.target.value)}
+            required
+          />
+        ) : null}
+        {usesPort ? (
+          <TextField
+            label={t('common.port')}
+            type="number"
+            min={0}
+            max={65535}
+            value={port}
+            onChange={(event) => setPort(event.target.value)}
+            required
+          />
         ) : null}
         <TextField
           label={t('common.ttl')}

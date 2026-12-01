@@ -134,6 +134,9 @@ export const en: Record<TranslationKey, string> = {
   'records.ttl.hint': 'Leave empty to inherit the zone TTL.',
   'records.value.hint': 'IP, hostname or text depending on the type.',
   'records.cname.hint': 'A CNAME cannot coexist with other records at the same name.',
+  'records.types.error': 'Could not load the record types',
+  'records.extended.hint':
+    'Enter the full rdata, for example: 0 issue "letsencrypt.org" or 3 1 1 <hex>.',
   'error.load': 'Could not load the data',
   'error.save': 'Could not save',
   'error.delete': 'Could not delete',

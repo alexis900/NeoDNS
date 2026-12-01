@@ -1,6 +1,6 @@
 # NeoDNS
 
-- **Versión:** 0.2.1
+- **Versión:** 0.2.2
 - **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat y configuración del motor
 - **Aplicación NeoID:** `neodns` en la organización `homelab`
 - **Licencia:** Apache-2.0
@@ -28,9 +28,10 @@ La 0.2 publica zonas en BIND 9 mediante un snapshot versionado y un agente que e
 - Login OIDC Authorization Code + PKCE contra NeoID, con `state`, `nonce`, validación del ID token y sesiones opacas en servidor.
 - Tokens de acceso y refresco cifrados con AES-256-GCM en la base de datos; el navegador solo recibe una cookie de sesión HttpOnly.
 - Renovación silenciosa con rotación del refresh token y actualización de permisos desde UserInfo.
-- Aislamiento multi-organización: la organización sale siempre de la sesión, nunca del cuerpo ni de la URL.
+- Aislamiento multi-organización: la organización sale siempre de la sesión, nunca del cuerpo ni de la URL. Las decisiones de aislamiento usan `organization_id`, no el slug.
+- Organización de control independiente de la organización OIDC: restringir el login y administrar la instalación son responsabilidades distintas.
 - Permisos `neodns.zone.*`, `neodns.record.*`, `neodns.settings.*`, `neodns.services.*`, `neodns.publication.*` y `neodns.admin` aplicados en backend.
-- CRUD de zonas y de registros A, AAAA, CNAME, MX, NS, SRV y TXT con validación DNS.
+- CRUD de zonas y de registros A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SRV, SSHFP, TLSA y TXT con validación DNS. El catálogo se define en código y se expone por API; la base de datos solo permite ocultar u ordenar tipos.
 - Auditoría append-only de cambios y de login/logout.
 - OpenAPI generado desde el código.
 - Consola React 19 + TypeScript + `@neoui/react` 0.2.0, con catálogos ES/EN.
@@ -43,6 +44,9 @@ La 0.2 publica zonas en BIND 9 mediante un snapshot versionado y un agente que e
   recursión, DNSSEC, escucha y transferencia).
 - Agente BIND con HTTPS obligatorio, reportes con reintento y timeout en
   `rndc`, `named-checkzone` y `named-checkconf`.
+- Publicación transaccional: releases versionados, validación completa antes de
+  activar, un único symlink `current` como conmutador atómico, bloqueo entre
+  agentes y rollback determinista.
 - Runbook de producción en `docs/production-bind.md`.
 
 ### Publicación DNS
@@ -61,7 +65,9 @@ curl -H "Authorization: Bearer $NEO_DNS_SNAPSHOT_TOKEN" \
 ```
 
 El `version` es un hash del contenido y se envía como `ETag`; con
-`If-None-Match` el servidor responde `304`. El endpoint es de servicio, no de
+`If-None-Match` el servidor responde `304`. Cada zona incluye además un
+`soa_serial` persistente que solo avanza con los cambios, para que los
+secundarios detecten las actualizaciones. El endpoint es de servicio, no de
 usuario: no usa sesión ni cookies. Si no hay token configurado, responde `503`.
 
 `neodns-dns` contiene el puerto `DnsPublisher`, un publicador de ficheros
@@ -75,6 +81,28 @@ El agente BIND de pruebas vive en `deploy/bind-test/`: levanta BIND 9 aislado en
 [dns]
 snapshot_token_file = "deploy/secrets/snapshot_token"
 ```
+
+### Organización OIDC y organización de control
+
+`oidc.organization` (y `oidc.organization_id` en producción) limitan qué
+organización puede iniciar sesión. `control.organization_id` decide qué
+organización puede leer o cambiar los ajustes globales del motor y reintentar
+publicaciones. Son claves independientes:
+
+- Permitir el login de varias organizaciones no concede administración global.
+- Sin `control.organization_id`, las operaciones globales fallan con `403`.
+- Un slug sin UUID en `[control]` es un error de configuración; el slug nunca
+  autoriza por sí solo.
+
+### Publicación transaccional
+
+Cada snapshot se escribe en `releases/<versión>-<uuid>/`, se valida completo con
+`named-checkzone` y `named-checkconf` y solo entonces se conmuta el symlink
+`current` con un `rename(2)` atómico. BIND incluye un único `current.conf`; la
+versión anterior se conserva hasta confirmar la nueva, y un fallo de activación,
+`rndc reconfig`, recarga o verificación restaura la anterior. El agente toma un
+bloqueo exclusivo, recupera punteros tras un reinicio y descarta candidatos
+abandonados.
 
 ## Requisitos
 
@@ -117,8 +145,12 @@ npx pnpm@11.25.0 --dir web dev
 | `NEO_DNS_COOKIE_SECURE` | `true`/`false` |
 | `NEO_DNS_DATABASE_URL` o `_FILE` | Conexión PostgreSQL |
 | `NEO_DNS_OIDC_CLIENT_SECRET` o `_FILE` | Secreto del cliente |
+| `NEO_DNS_OIDC_ORGANIZATION` | Slug enviado a NeoID al iniciar sesión |
+| `NEO_DNS_OIDC_ORGANIZATION_ID` | UUID estable que restringe el login |
+| `NEO_DNS_CONTROL_ORGANIZATION` | Slug legible de la organización de control |
+| `NEO_DNS_CONTROL_ORGANIZATION_ID` | UUID que autoriza operaciones globales |
 | `NEO_DNS_SESSION_KEY` o `_FILE` | Clave de 32 bytes en base64 |
-| `NEO_DNS_ENV=production` | Exige HTTPS, cookies seguras y cliente confidencial |
+| `NEO_DNS_ENV=production` | Exige HTTPS, cookies seguras, cliente confidencial y organización de control con ID |
 | `RUST_LOG` | Filtro de `tracing` |
 
 ## Comandos

@@ -12,7 +12,14 @@ import {
   useToast,
   type TableColumn,
 } from '@neoui/react';
-import type { ApiClient, DnsRecord, RecordInput, RecordUpdate, Zone } from '../api/types.js';
+import type {
+  ApiClient,
+  DnsRecord,
+  RecordInput,
+  RecordTypeInfo,
+  RecordUpdate,
+  Zone,
+} from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { RecordDialog } from './RecordDialog.js';
@@ -35,6 +42,8 @@ export function RecordsView({
   const { t } = useI18n();
   const { notify } = useToast();
   const [records, setRecords] = useState<DnsRecord[] | null>(null);
+  const [recordTypes, setRecordTypes] = useState<RecordTypeInfo[]>([]);
+  const [typesError, setTypesError] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DnsRecord | null>(null);
@@ -77,6 +86,25 @@ export function RecordsView({
     setRecords(null);
     void load();
   }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    setTypesError(false);
+    void client
+      .listRecordTypes()
+      .then((types) => {
+        if (active) setRecordTypes(types);
+      })
+      .catch(() => {
+        if (active) {
+          setRecordTypes([]);
+          setTypesError(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [client]);
 
   function openCreate() {
     setEditing(null);
@@ -192,6 +220,7 @@ export function RecordsView({
       />
 
       {!canWrite ? <Alert tone="info">{t('permissions.readonly')}</Alert> : null}
+      {typesError ? <Alert tone="error" title={t('records.types.error')} /> : null}
 
       {loadError ? (
         <Alert tone="error" title={loadError}>
@@ -220,6 +249,7 @@ export function RecordsView({
           <RecordDialog
             open={dialogOpen}
             record={editing}
+            types={recordTypes}
             pending={pending}
             error={formError}
             onClose={() => setDialogOpen(false)}
