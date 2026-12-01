@@ -6,6 +6,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-02
+
 ### Fixed
 
 - El agente ya no reporta `applied` si falla la confirmación persistente de la
@@ -44,6 +46,13 @@ Todas las versiones notables se documentan aquí. El formato sigue
   comparar timestamps.
 - `next_sequence` detecta desbordamiento y secuencias corruptas, y no reescribe
   el valor anterior.
+- Las solicitudes de refresco se entregan al menos una vez hasta que el agente
+  las confirma con `ack_refresh_seq`; una respuesta HTTP perdida ya no pierde la
+  solicitud.
+- Los manifiestos antiguos sin hashes se actualizan en recuperación calculando
+  los SHA-256 de los ficheros existentes.
+- Una release BIND no se confirma sin el marcador `verified`, y el agente
+  comprueba que `rndc zonestatus` cargó el fichero de la release esperada.
 
 ### Added
 

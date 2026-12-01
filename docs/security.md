@@ -130,9 +130,9 @@
   confirmar sin marcador `verified`; el agente BIND siempre llama a
   `mark_verified` y exige `named.conf` hasheado antes de `confirm`. Un consumidor
   nuevo de la librería debe respetar ese orden.
-- **Refresh at-most-once:** si se pierde la respuesta HTTP después de consumir
-  la secuencia de refresh, la solicitud no se reentrega; hace falta otro `retry`
-  o reiniciar el agente.
+- **Refresh at-least-once:** la solicitud se reentrega hasta que el agente la
+  confirma con `ack_refresh_seq`. Un reinicio o una respuesta perdida provocan
+  una reaplicación idempotente, no una pérdida silenciosa.
 - **Restricción de login no retroactiva:** endurecer `oidc.organization_id` no
   revoca sesiones ya emitidas de otras organizaciones; siguen vigentes hasta que
   caduquen (12 h por defecto) o se revoquen en NeoID. No concede administración

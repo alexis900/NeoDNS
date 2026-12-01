@@ -1064,13 +1064,31 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(response.unwrap()["refresh_requested"], true);
+    let response = response.unwrap();
+    assert_eq!(response["refresh_requested"], true);
+    let sequence = response["refresh_request_seq"].as_i64().unwrap();
 
+    // Without ACK the request is still pending.
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        body,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["refresh_request_seq"], sequence);
+
+    let ack = json!({
+        "engine": "bind",
+        "agent_version": "test",
+        "ack_refresh_seq": sequence,
+    });
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        ack,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1122,18 +1140,24 @@ async fn concurrent_heartbeats_consume_a_refresh_only_once() {
     let ((status_a, response_a), (status_b, response_b)) = tokio::join!(first, second);
     assert_eq!(status_a, StatusCode::OK);
     assert_eq!(status_b, StatusCode::OK);
-    let delivered = [response_a, response_b]
+    let sequences: Vec<i64> = [response_a, response_b]
         .into_iter()
         .flatten()
-        .filter(|response| response["refresh_requested"] == true)
-        .count();
-    assert_eq!(delivered, 1);
+        .filter_map(|response| response["refresh_request_seq"].as_i64())
+        .collect();
+    assert!(!sequences.is_empty());
+    assert!(sequences.iter().all(|sequence| *sequence == sequences[0]));
 
+    let ack = json!({
+        "engine": "bind",
+        "agent_version": "test",
+        "ack_refresh_seq": sequences[0],
+    });
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        body,
+        ack,
     )
     .await;
     assert_eq!(status, StatusCode::OK);

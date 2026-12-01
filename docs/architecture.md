@@ -236,10 +236,11 @@ DnsPublisher
   SHA-256, rutas relativas, ficheros regulares, ausencia de symlinks, ficheros
   no listados y marcadores. Las releases corruptas se excluyen de recuperación,
   rollback y pruning.
-- Las solicitudes de refresco se consumen con una secuencia monotónica
-  (`refresh_request_seq` > `refresh_consumed_seq`) en una sola sentencia SQL.
-  `refresh_requested_at` se conserva solo como compatibilidad/observabilidad y
-  no decide el consumo.
+- Las solicitudes de refresco usan una secuencia monotónica
+  (`refresh_request_seq`/`refresh_consumed_seq`) y un ACK del agente
+  (`ack_refresh_seq`) tras reaplicar. La entrega es at-least-once; la
+  reaplicación es idempotente. `refresh_requested_at` se conserva solo como
+  compatibilidad/observabilidad y no decide el consumo.
 - `next_sequence` usa `checked_add`: un desbordamiento o secuencia corrupta es
   un error explícito y no reescribe el valor anterior.
 - La historia de publicación es idempotente por

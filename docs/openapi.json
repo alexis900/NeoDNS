@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.2"
+    "version": "0.2.3"
   },
   "paths": {
     "/healthz": {
@@ -1370,6 +1370,14 @@
           "engine"
         ],
         "properties": {
+          "ack_refresh_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sequence delivered by a previous heartbeat and already applied."
+          },
           "agent_version": {
             "type": [
               "string",
@@ -1390,6 +1398,14 @@
           "refresh_requested"
         ],
         "properties": {
+          "refresh_request_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sequence to acknowledge after a successful reapplication."
+          },
           "refresh_requested": {
             "type": "boolean",
             "description": "Whether the agent must clear its ETag and fetch the snapshot again."
