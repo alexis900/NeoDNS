@@ -114,7 +114,8 @@ body {
   }
 
   .neodns-header .neo-header__organization,
-  .neodns-header__locale {
+  .neodns-header__locale,
+  .neodns-header__services {
     display: none;
   }
 

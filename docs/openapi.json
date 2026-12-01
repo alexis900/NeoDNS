@@ -408,6 +408,35 @@
         }
       }
     },
+    "/v1/services": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Returns the DNS services status visible to an administrator.",
+        "operationId": "services",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServicesDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/system/info": {
       "get": {
         "tags": [
@@ -886,6 +915,24 @@
           }
         }
       },
+      "BindStatusDto": {
+        "type": "object",
+        "description": "BIND reachability.",
+        "required": [
+          "address",
+          "reachable"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Configured address."
+          },
+          "reachable": {
+            "type": "boolean",
+            "description": "Whether the TCP port accepted a connection within one second."
+          }
+        }
+      },
       "CreateRecordRequest": {
         "type": "object",
         "description": "Record creation body.",
@@ -1134,6 +1181,40 @@
           }
         }
       },
+      "ServicesDto": {
+        "type": "object",
+        "description": "Snapshot and BIND service status.",
+        "required": [
+          "version",
+          "public_url",
+          "snapshot"
+        ],
+        "properties": {
+          "bind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BindStatusDto",
+                "description": "BIND test target, when configured."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "public_url": {
+            "type": "string",
+            "description": "Public console URL."
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/SnapshotStatusDto",
+            "description": "Engine-neutral snapshot status."
+          },
+          "version": {
+            "type": "string",
+            "description": "NeoDNS version."
+          }
+        }
+      },
       "SessionDto": {
         "type": "object",
         "description": "Session representation.",
@@ -1294,6 +1375,41 @@
             ],
             "format": "int32",
             "description": "SRV weight.",
+            "minimum": 0
+          }
+        }
+      },
+      "SnapshotStatusDto": {
+        "type": "object",
+        "description": "Snapshot status.",
+        "required": [
+          "configured",
+          "version",
+          "zones",
+          "records",
+          "endpoint"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "Whether a service token is configured."
+          },
+          "endpoint": {
+            "type": "string",
+            "description": "Service endpoint."
+          },
+          "records": {
+            "type": "integer",
+            "description": "Number of records.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Current content version."
+          },
+          "zones": {
+            "type": "integer",
+            "description": "Number of zones.",
             "minimum": 0
           }
         }

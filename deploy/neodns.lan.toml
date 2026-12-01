@@ -40,6 +40,7 @@ ttl_hours = 12
 
 [dns]
 snapshot_token_file = "/run/secrets/snapshot_token"
+bind_address = "10.0.1.10:5354"
 
 [logging]
 filter = "neodns=info,tower_http=info"

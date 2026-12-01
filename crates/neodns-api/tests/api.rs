@@ -149,6 +149,7 @@ const ALL: &[&str] = &[
     "neodns.record.read",
     "neodns.record.write",
     "neodns.settings.read",
+    "neodns.admin",
 ];
 
 #[tokio::test]
@@ -569,4 +570,23 @@ async fn snapshot_requires_service_token_and_is_engine_neutral() {
     .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn services_status_requires_admin_and_reports_snapshot() {
+    let admin = harness(ALL).await;
+    let (status, body) = admin.call("GET", "/v1/services", false, None).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = body.expect("services body");
+    assert_eq!(body["snapshot"]["configured"], true);
+    assert!(body["snapshot"]["version"].as_str().unwrap().len() >= 32);
+    assert_eq!(
+        body["snapshot"]["endpoint"],
+        "http://localhost:8081/v1/dns/snapshot"
+    );
+
+    let reader = harness(&["neodns.zone.read"]).await;
+    let (status, _) = reader.call("GET", "/v1/services", false, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

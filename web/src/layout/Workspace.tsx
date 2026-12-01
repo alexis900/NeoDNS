@@ -10,6 +10,7 @@ import {
   EmptyState,
   Header,
   LoadingState,
+  MenuItem,
   PageHeader,
   SearchField,
   Sidebar,
@@ -21,6 +22,7 @@ import type { ApiClient, Session, SystemInfo, Zone, ZoneInput } from '../api/typ
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { AccountView } from '../account/AccountView.js';
+import { ServicesView } from '../services/ServicesView.js';
 import { RecordsView } from '../zones/RecordsView.js';
 import { ZoneDialog } from '../zones/ZoneDialog.js';
 
@@ -38,7 +40,7 @@ export function Workspace({
   const [zones, setZones] = useState<Zone[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [view, setView] = useState<'zones' | 'account'>('zones');
+  const [view, setView] = useState<'zones' | 'account' | 'services'>('zones');
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [search, setSearch] = useState('');
   const [zoneDialogOpen, setZoneDialogOpen] = useState(false);
@@ -49,6 +51,7 @@ export function Workspace({
 
   const canWriteZones = session.permissions.includes('neodns.zone.write');
   const canWriteRecords = session.permissions.includes('neodns.record.write');
+  const canAdmin = session.permissions.includes('neodns.admin');
 
   useEffect(() => {
     let active = true;
@@ -209,6 +212,16 @@ export function Workspace({
           {t('account.title')}
         </SidebarItem>
       </SidebarGroup>
+      {canAdmin ? (
+        <SidebarGroup label={t('services.group')}>
+          <SidebarItem
+            active={view === 'services'}
+            onClick={() => setView('services')}
+          >
+            {t('services.title')}
+          </SidebarItem>
+        </SidebarGroup>
+      ) : null}
     </Sidebar>
   );
 
@@ -223,6 +236,16 @@ export function Workspace({
       organization={<Badge tone="neutral">{session.organization}</Badge>}
       actions={
         <div className="neodns-actions">
+          {canAdmin ? (
+            <Button
+              className="neodns-header__services"
+              size="sm"
+              variant="secondary"
+              onClick={() => setView('services')}
+            >
+              {t('services.title')}
+            </Button>
+          ) : null}
           <span className="neodns-locale neodns-header__locale">
             <Button
               size="sm"
@@ -259,7 +282,13 @@ export function Workspace({
           }}
           signOutLabel={t('logout')}
           onSignOut={() => void logout()}
-        />
+        >
+          {canAdmin ? (
+            <MenuItem onSelect={() => setView('services')}>
+              {t('services.title')}
+            </MenuItem>
+          ) : null}
+        </AccountMenu>
       }
     >
       <Brand name={t('app.name')} tagline={t('app.tagline')} />
@@ -275,6 +304,8 @@ export function Workspace({
     >
       {view === 'account' ? (
         <AccountView session={session} info={info} onLogout={() => void logout()} />
+      ) : view === 'services' ? (
+        <ServicesView client={client} onSessionExpired={onSessionExpired} />
       ) : loadError ? (
         <Alert tone="error" title={loadError}>
           <Button

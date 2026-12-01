@@ -17,6 +17,22 @@ export type SystemInfo = {
   issuer: string;
 };
 
+export type ServicesStatus = {
+  version: string;
+  public_url: string;
+  snapshot: {
+    configured: boolean;
+    version: string;
+    zones: number;
+    records: number;
+    endpoint: string;
+  };
+  bind: {
+    address: string;
+    reachable: boolean;
+  } | null;
+};
+
 export type Zone = {
   id: string;
   name: string;
@@ -64,6 +80,7 @@ export type RecordUpdate = Omit<RecordInput, 'type'>;
 export type ApiClient = {
   getSession(): Promise<Session | null>;
   getSystemInfo(): Promise<SystemInfo>;
+  getServices(): Promise<ServicesStatus>;
   logout(): Promise<string | null>;
   listZones(search?: string): Promise<Zone[]>;
   createZone(input: ZoneInput): Promise<Zone>;

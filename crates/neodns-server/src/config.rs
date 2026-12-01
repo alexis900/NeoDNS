@@ -148,6 +148,9 @@ pub struct DnsConfig {
     /// File containing the token.
     #[serde(default)]
     pub snapshot_token_file: Option<String>,
+    /// Optional BIND test address shown in the console, for example `10.0.1.10:5354`.
+    #[serde(default)]
+    pub bind_address: Option<String>,
 }
 
 /// Session configuration.
@@ -231,6 +234,9 @@ impl Config {
         }
         if let Some(value) = secret_from_env("NEO_DNS_SNAPSHOT_TOKEN")? {
             self.dns.snapshot_token = Some(value);
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_BIND_ADDRESS") {
+            self.dns.bind_address = Some(value);
         }
         if let Ok(filter) = std::env::var("RUST_LOG") {
             self.logging.filter = filter;
@@ -344,6 +350,7 @@ impl Config {
             public_url: self.server.public_url.clone(),
             oidc_issuer: self.oidc.issuer.clone(),
             snapshot_token: self.snapshot_token()?,
+            dns_bind_address: self.dns.bind_address.clone(),
             cookie_secure: self.server.cookie_secure,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),

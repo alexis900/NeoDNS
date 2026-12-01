@@ -112,6 +112,25 @@ Purga `login_requests` caducados y sesiones caducadas o revocadas con más de
 
 ## Publicación DNS
 
+### Vista Servicios
+
+La consola muestra `Servicios` para administradores (`neodns.admin`):
+
+- Versión y contenido del snapshot.
+- Endpoint `/v1/dns/snapshot`.
+- Estado del token de servicio.
+- Dirección del BIND de pruebas y si el puerto es accesible.
+- Botón **Actualizar estado**.
+
+No arranca ni para contenedores; eso queda fuera de la API de NeoDNS a propósito.
+
+Configura la dirección del motor:
+
+```toml
+[dns]
+bind_address = "10.0.1.10:5354"
+```
+
 Configura un token de servicio en `neodns.toml`:
 
 ```toml

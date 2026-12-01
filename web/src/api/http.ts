@@ -4,6 +4,7 @@ import type {
   RecordInput,
   RecordUpdate,
   Session,
+  ServicesStatus,
   SystemInfo,
   Zone,
   ZoneInput,
@@ -96,6 +97,10 @@ export const httpClient: ApiClient = {
 
   getSystemInfo(): Promise<SystemInfo> {
     return json<SystemInfo>('/v1/system/info');
+  },
+
+  getServices(): Promise<ServicesStatus> {
+    return json<ServicesStatus>('/v1/services');
   },
 
   async logout(): Promise<string | null> {

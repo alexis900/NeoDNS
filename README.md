@@ -36,6 +36,8 @@ La 0.1 es la base funcional: CRUD de zonas y registros con aislamiento por organ
   `@neoui/tokens/theme-export`.
 - Contrato de snapshot DNS independiente del motor (`GET /v1/dns/snapshot`) y
   publicador de ficheros normalizados; BIND/PowerDNS se conectan como adaptadores.
+- Vista **Servicios** con estado del snapshot, endpoint y BIND de pruebas, más
+  botón de actualización.
 
 ### Publicación DNS
 

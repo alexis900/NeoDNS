@@ -15,6 +15,8 @@ pub struct ApiConfig {
     pub oidc_issuer: String,
     /// Service token for `GET /v1/dns/snapshot`. `None` disables the endpoint.
     pub snapshot_token: Option<String>,
+    /// Optional BIND test address (`host:port`) shown in the services view.
+    pub dns_bind_address: Option<String>,
     /// Add `Secure` to cookies. Mandatory outside local development.
     pub cookie_secure: bool,
     /// Session cookie name.
@@ -37,6 +39,7 @@ impl Default for ApiConfig {
             public_url: "http://localhost:8081".to_owned(),
             oidc_issuer: String::new(),
             snapshot_token: None,
+            dns_bind_address: None,
             cookie_secure: false,
             session_cookie: "neodns_session".to_owned(),
             csrf_cookie: "neodns_csrf".to_owned(),

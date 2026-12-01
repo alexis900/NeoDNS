@@ -45,6 +45,8 @@ ttl_hours = 12
 # Bearer token used by DNS engine adapters to read /v1/dns/snapshot.
 # Leave empty to disable the endpoint in development.
 # snapshot_token_file = "deploy/secrets/snapshot_token"
+# Optional BIND test address shown in Servicios.
+# bind_address = "10.0.1.10:5354"
 
 [logging]
 filter = "neodns=info,tower_http=info"
