@@ -5,7 +5,10 @@ agent. It does not touch `ns1` or port 53.
 
 - DNS: `10.0.1.10:5354` (UDP/TCP). Port 5353 is already used by mDNS on the host.
 - Test zone: `test.home.arpa`.
-- Agent: pulls `/v1/dns/snapshot`, writes `zones/` and calls `rndc reconfig`.
+- Agent: pulls `/v1/dns/snapshot`, writes `zones/`, validates with
+  `named-checkzone`, calls `rndc reconfig`, verifies the loaded serial with
+  `rndc zonestatus` and reports the result.
+- The agent runs as UID `65532`; the zones volume is prepared by `zones-init`.
 
 ## Start
 

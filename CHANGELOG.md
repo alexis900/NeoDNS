@@ -16,6 +16,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
   `FilePublisher` de zonas normalizadas y `FakePublisher` para tests.
 - Agente `neodns-bind-agent` y BIND 9 de pruebas en `10.0.1.10:5354`:
   snapshot -> ficheros de zona -> `rndc reconfig`.
+- Endurecimiento del agente: `named-checkzone` antes de recargar, verificación
+  del serial con `rndc zonestatus` y ejecución como UID `65532`.
 - Vista **Servicios** en la consola con estado del snapshot, endpoint y BIND de
   pruebas, y actualización bajo demanda.
 - Publicación por zona en `dns_publications`, reporte del agente en

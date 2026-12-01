@@ -8,6 +8,9 @@ RUN cargo build --release -p neodns-bind-agent
 FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bind9-utils ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 65532 neodns \
+    && useradd -u 65532 -g neodns -M -s /usr/sbin/nologin neodns
 COPY --from=builder /src/target/release/neodns-bind-agent /usr/local/bin/neodns-bind-agent
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/neodns-bind-agent"]

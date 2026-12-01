@@ -3,7 +3,10 @@ name: neodns-bind-test
 services:
   zones-init:
     image: alpine:latest
-    command: ["touch", "/zones/zones.conf"]
+    command:
+      - sh
+      - -c
+      - "touch /zones/zones.conf && chown -R 65532:65532 /zones"
     volumes:
       - ./zones:/zones
     restart: "no"

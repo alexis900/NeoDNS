@@ -165,6 +165,11 @@ DnsPublisher
   `manifest.json`; `FakePublisher` se usa en tests.
 - `neodns-bind-agent` descarga el snapshot, escribe el catálogo `zones.conf` y
   ejecuta `rndc reconfig` directamente. No usa shell ni una API de BIND.
+- Antes de `rndc`, valida cada zona con `named-checkzone`. Después verifica el
+  serial cargado con `rndc zonestatus`; `applied` implica que BIND cargó esa
+  versión, no solo que `rndc` respondió.
+- El agente se ejecuta como UID `65532` y el volumen de zonas se prepara con ese
+  propietario.
 - El snapshot es de instalación completa: incluye todas las organizaciones. El
   adaptador debe detectar nombres de zona duplicados entre organizaciones antes
   de publicar.

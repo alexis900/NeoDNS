@@ -53,6 +53,8 @@
 - El reporte de publicación usa el mismo token de servicio y solo admite el
   `engine` configurado. Cada `zone_id` debe existir; no se aceptan estados
   arbitrarios.
+- El agente BIND corre sin privilegios, valida cada zona con `named-checkzone` y
+  exige que `rndc zonestatus` confirme el serial antes de reportar `applied`.
 - El adaptador debe rechazar nombres de zona duplicados entre organizaciones.
 - Rota el token como cualquier secreto: nuevo valor, reinicio y retirada del
   anterior.

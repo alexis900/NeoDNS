@@ -173,6 +173,10 @@ dig @10.0.1.10 -p 5354 www.test.home.arpa A +short
 - DNS en `10.0.1.10:5354` (5353 está ocupado por mDNS).
 - Zona de prueba `test.home.arpa`.
 - El agente escribe `zones/` y ejecuta `rndc reconfig` directamente, sin shell.
+- Antes de recargar valida cada zona con `named-checkzone`.
+- Después comprueba el serial cargado con `rndc zonestatus`; solo entonces
+  reporta `applied`. Si falla, reporta `failed` con el detalle.
+- El agente corre como UID `65532`, no como root.
 - Necesita una clave `rndc.key` compartida y el token de snapshot.
 - BIND exige un A/AAAA para el NS de la zona; el registro `ns1` debe existir.
 

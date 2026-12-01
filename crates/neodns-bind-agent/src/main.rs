@@ -35,11 +35,15 @@ struct AgentConfig {
     admin_email: String,
     #[serde(default = "default_rndc")]
     rndc_binary: String,
+    #[serde(default = "default_checkzone")]
+    checkzone_binary: String,
     #[serde(default = "default_rndc_server")]
     rndc_server: String,
     #[serde(default = "default_rndc_port")]
     rndc_port: u16,
     rndc_key_file: String,
+    #[serde(default = "default_status_timeout")]
+    status_timeout_seconds: u64,
     #[serde(default = "default_interval")]
     interval_seconds: u64,
     #[serde(default)]
@@ -50,6 +54,14 @@ struct AgentConfig {
 
 fn default_rndc() -> String {
     "rndc".to_owned()
+}
+
+fn default_checkzone() -> String {
+    "/usr/bin/named-checkzone".to_owned()
+}
+
+fn default_status_timeout() -> u64 {
+    5
 }
 
 fn default_rndc_server() -> String {
@@ -159,111 +171,256 @@ async fn sync(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let snapshot: Snapshot = response.json().await.context("invalid snapshot JSON")?;
-    let outcome = publish(&snapshot, agent, publisher).await;
-    match &outcome {
-        Ok(report) => {
-            report_outcome(
-                client,
-                base,
-                token,
-                &agent.engine,
-                &snapshot,
-                "applied",
-                None,
-            )
-            .await;
-            info!(
-                version = %report.version,
-                zones = report.zones,
-                records = report.records,
-                "snapshot applied"
-            );
-        }
-        Err(error) => {
-            report_outcome(
-                client,
-                base,
-                token,
-                &agent.engine,
-                &snapshot,
-                "failed",
-                Some(&error.to_string()),
-            )
-            .await;
-        }
-    }
-    outcome?;
+    publish(client, base, token, agent, publisher, &snapshot).await?;
     Ok(next_etag)
 }
 
 async fn publish(
-    snapshot: &Snapshot,
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
     agent: &AgentConfig,
     publisher: &FilePublisher,
-) -> Result<neodns_dns::ApplyReport> {
-    let report = publisher
-        .apply(snapshot)
-        .await
-        .context("cannot write zone files")?;
-    write_catalog(
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let report = match publisher.apply(snapshot).await {
+        Ok(report) => report,
+        Err(error) => {
+            report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
+            return Err(error).context("cannot write zone files");
+        }
+    };
+    if let Err(error) = write_catalog(
         Path::new(&agent.zones_dir),
         agent.bind_zones_dir(),
         snapshot,
-    )?;
-    let status = Command::new(&agent.rndc_binary)
-        .args([
-            "-s",
-            &agent.rndc_server,
-            "-p",
-            &agent.rndc_port.to_string(),
-            "-k",
-            &agent.rndc_key_file,
-            "reconfig",
-        ])
-        .status()
-        .await
-        .context("cannot execute rndc")?;
-    if !status.success() {
-        anyhow::bail!("rndc reconfig failed with {status}");
+    ) {
+        report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
+        return Err(error).context("cannot write zone catalog");
     }
-    Ok(report)
+
+    let validation = validate_zones(agent, snapshot).await;
+    if !validation.is_empty() {
+        let detail = validation
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let states = snapshot
+            .zones
+            .iter()
+            .map(|zone| {
+                validation.get(&zone.id).map_or_else(
+                    || ("pending".to_owned(), None),
+                    |error| ("failed".to_owned(), Some(error.clone())),
+                )
+            })
+            .collect::<Vec<_>>();
+        report_zones(client, base, token, agent, snapshot, states).await;
+        anyhow::bail!("zone validation failed: {detail}");
+    }
+
+    let reconfig = rndc(agent, &["reconfig"]).await;
+    match reconfig {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let detail = command_detail(&output);
+            report_all_failed(client, base, token, agent, snapshot, &detail).await;
+            anyhow::bail!("rndc reconfig failed: {detail}");
+        }
+        Err(error) => {
+            report_all_failed(client, base, token, agent, snapshot, &error.to_string()).await;
+            return Err(error).context("cannot execute rndc");
+        }
+    }
+
+    let failures = verify_zones(agent, snapshot).await;
+    let states = snapshot
+        .zones
+        .iter()
+        .map(|zone| {
+            failures.get(&zone.id).map_or_else(
+                || ("applied".to_owned(), None),
+                |error| ("failed".to_owned(), Some(error.clone())),
+            )
+        })
+        .collect::<Vec<_>>();
+    report_zones(client, base, token, agent, snapshot, states).await;
+    if !failures.is_empty() {
+        let detail = failures
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("BIND did not load every zone: {detail}");
+    }
+
+    info!(
+        version = %report.version,
+        zones = report.zones,
+        records = report.records,
+        "snapshot applied and verified"
+    );
+    Ok(())
+}
+
+async fn validate_zones(
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) -> std::collections::HashMap<Uuid, String> {
+    let mut failures = std::collections::HashMap::new();
+    for zone in &snapshot.zones {
+        let file = Path::new(&agent.zones_dir)
+            .join("zones")
+            .join(format!("{}.zone", zone.name));
+        let output = Command::new(&agent.checkzone_binary)
+            .arg("-q")
+            .arg(&zone.name)
+            .arg(&file)
+            .output()
+            .await;
+        match output {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                failures.insert(zone.id, command_detail(&output));
+            }
+            Err(error) => {
+                failures.insert(
+                    zone.id,
+                    format!("cannot execute {}: {error}", agent.checkzone_binary),
+                );
+            }
+        }
+    }
+    failures
+}
+
+async fn verify_zones(
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) -> std::collections::HashMap<Uuid, String> {
+    let mut failures = std::collections::HashMap::new();
+    let timeout = Duration::from_secs(agent.status_timeout_seconds);
+    let expected_serial = neodns_dns::soa_serial(&snapshot.version);
+    for zone in &snapshot.zones {
+        if let Err(error) = verify_zone(agent, &zone.name, expected_serial, timeout).await {
+            failures.insert(zone.id, error);
+        }
+    }
+    failures
+}
+
+async fn verify_zone(
+    agent: &AgentConfig,
+    zone: &str,
+    expected_serial: u32,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last;
+    loop {
+        match rndc(agent, &["zonestatus", zone]).await {
+            Ok(output) if output.status.success() => {
+                let text = command_output(&output);
+                if parse_serial(&text) == Some(expected_serial) {
+                    return Ok(());
+                }
+                last = format!("expected serial {expected_serial}; got: {text}");
+            }
+            Ok(output) => last = command_detail(&output),
+            Err(error) => last = error.to_string(),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn rndc(agent: &AgentConfig, command: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut process = Command::new(&agent.rndc_binary);
+    process.args([
+        "-s",
+        &agent.rndc_server,
+        "-p",
+        &agent.rndc_port.to_string(),
+        "-k",
+        &agent.rndc_key_file,
+    ]);
+    process.args(command).output().await
+}
+
+fn command_detail(output: &std::process::Output) -> String {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .trim()
+    .to_owned();
+    if text.is_empty() {
+        output.status.to_string()
+    } else {
+        text
+    }
+}
+
+fn command_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn parse_serial(output: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("serial:")
+            .and_then(|value| value.trim().parse().ok())
+    })
+}
+
+fn truncate_error(error: &str) -> String {
+    error.chars().take(2000).collect()
 }
 
 #[derive(Serialize)]
 struct PublicationBody<'a> {
     engine: &'a str,
     version: &'a str,
-    zones: Vec<PublicationZoneBody<'a>>,
+    zones: Vec<PublicationZoneBody>,
 }
 
 #[derive(Serialize)]
-struct PublicationZoneBody<'a> {
+struct PublicationZoneBody {
     zone_id: Uuid,
-    state: &'a str,
-    error: Option<&'a str>,
+    state: String,
+    error: Option<String>,
 }
 
-async fn report_outcome(
+async fn report_zones(
     client: &reqwest::Client,
     base: &str,
     token: &str,
-    engine: &str,
+    agent: &AgentConfig,
     snapshot: &Snapshot,
-    state: &str,
-    error: Option<&str>,
+    states: Vec<(String, Option<String>)>,
 ) {
+    let zones = snapshot
+        .zones
+        .iter()
+        .zip(states)
+        .map(|(zone, (state, error))| PublicationZoneBody {
+            zone_id: zone.id,
+            state,
+            error: error.map(|error| truncate_error(&error)),
+        })
+        .collect();
     let body = PublicationBody {
-        engine,
+        engine: &agent.engine,
         version: &snapshot.version,
-        zones: snapshot
-            .zones
-            .iter()
-            .map(|zone| PublicationZoneBody {
-                zone_id: zone.id,
-                state,
-                error,
-            })
-            .collect(),
+        zones,
     };
     match client
         .post(format!("{base}/v1/dns/publications"))
@@ -279,6 +436,22 @@ async fn report_outcome(
         ),
         Err(error) => warn!(error = %error, "cannot send publication report"),
     }
+}
+
+async fn report_all_failed(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+    error: &str,
+) {
+    let states = snapshot
+        .zones
+        .iter()
+        .map(|_| ("failed".to_owned(), Some(error.to_owned())))
+        .collect();
+    report_zones(client, base, token, agent, snapshot, states).await;
 }
 
 fn write_catalog(root: &Path, bind_zones_dir: &str, snapshot: &Snapshot) -> Result<()> {
@@ -325,5 +498,12 @@ mod tests {
             catalog,
             "zone \"test.home.arpa\" { type primary; file \"/zones/test.home.arpa.zone\"; };\n"
         );
+    }
+
+    #[test]
+    fn parses_rndc_zonestatus_serial() {
+        let output = "name: test.home.arpa\nserial: 1652998499\nnodes: 3\n";
+        assert_eq!(parse_serial(output), Some(1_652_998_499));
+        assert_eq!(parse_serial("serial: not-a-number"), None);
     }
 }

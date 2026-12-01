@@ -126,7 +126,7 @@ impl FilePublisher {
             "@ IN SOA {} {} (\n  {} 3600 600 86400 300\n)",
             self.primary_ns,
             self.admin_email,
-            serial(&snapshot.version)
+            soa_serial(&snapshot.version)
         )
         .expect("write to string");
         writeln!(&mut out, "@ IN NS {}", self.primary_ns).expect("write to string");
@@ -293,7 +293,9 @@ fn quote_txt(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn serial(version: &str) -> u32 {
+/// Derives the SOA serial from a snapshot version.
+#[must_use]
+pub fn soa_serial(version: &str) -> u32 {
     u32::from_str_radix(&version[..version.len().min(8)], 16)
         .ok()
         .filter(|serial| *serial != 0)
