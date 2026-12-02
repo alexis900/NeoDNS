@@ -442,6 +442,7 @@ impl FilePublisher {
     /// interleave a stage/activate sequence.
     pub fn lock(&self) -> PublishResult<PublicationLock> {
         self.initialize()?;
+        self.validate_store_permissions()?;
         let path = self.root.join(".publish.lock");
         let file = open_lock_file(&path)?;
         match file.try_lock_exclusive() {
@@ -852,6 +853,39 @@ impl FilePublisher {
         self.confirm(&activation)
     }
 
+    #[cfg(unix)]
+    fn validate_store_permissions(&self) -> PublishResult<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = rustix::process::geteuid().as_raw();
+        for path in [&self.root, &self.root.join(RELEASES)] {
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(PublishError::Engine(format!(
+                    "{} must be a real directory",
+                    path.display()
+                )));
+            }
+            if metadata.uid() != euid {
+                return Err(PublishError::Engine(format!(
+                    "{} must be owned by the agent uid {euid}",
+                    path.display()
+                )));
+            }
+            if metadata.mode() & 0o022 != 0 {
+                return Err(PublishError::Engine(format!(
+                    "{} must not be group or world writable",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_store_permissions(&self) -> PublishResult<()> {
+        Ok(())
+    }
+
     fn write_state_anchor(&self, directory: &Path, version: &str) -> PublishResult<()> {
         let Some(path) = &self.state_anchor else {
             return Ok(());
@@ -967,7 +1001,7 @@ impl FilePublisher {
         if self.marker_matches(directory, name) {
             return Ok(());
         }
-        let Some(key) = &self.manifest_key else {
+        let Some(_key) = &self.manifest_key else {
             if !self.insecure_legacy_markers {
                 return Err(PublishError::Engine(
                     "unsigned markers are disabled; configure a manifest key".to_owned(),
@@ -984,19 +1018,112 @@ impl FilePublisher {
             }
             return sync_directory(directory);
         };
-        let manifest = fs::read(directory.join("manifest.json"))?;
-        let manifest_hash = sha256_hex(&manifest);
-        let marker = build_signed_marker(name, version, &manifest_hash, key)?;
-        write_signed_marker(directory, name, &marker)?;
-        // Never trust a marker that did not survive a reread.
+        let prepared = self.prepare_marker(directory, name, version)?;
+        self.commit_marker(directory, name, version, &prepared)
+    }
+
+    fn prepare_marker(
+        &self,
+        directory: &Path,
+        name: &str,
+        version: &str,
+    ) -> PublishResult<PreparedMarker> {
+        let raw = fs::read(directory.join("manifest.json"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+        if manifest.get("version").and_then(serde_json::Value::as_str) != Some(version) {
+            return Err(PublishError::Engine(
+                "manifest version changed before writing the marker".to_owned(),
+            ));
+        }
         let Some(verifier) = self.verifying_key() else {
             return Err(PublishError::Engine(
-                "manifest verifier disappeared while writing the marker".to_owned(),
+                "manifest verifier disappeared before writing the marker".to_owned(),
             ));
         };
-        if !signed_marker_matches(directory, name, version, &manifest_hash, &verifier) {
+        if !manifest_signature_ok(&manifest, &verifier) || !self.release_integrity_ok(directory) {
             return Err(PublishError::Engine(
-                "signed marker failed verification after writing".to_owned(),
+                "manifest is not trusted before writing the marker".to_owned(),
+            ));
+        }
+        self.commit_marker_guard(directory, name, version, &raw, &verifier)
+    }
+
+    fn commit_marker_guard(
+        &self,
+        directory: &Path,
+        name: &str,
+        version: &str,
+        raw: &[u8],
+        verifier: &VerifyingKey,
+    ) -> PublishResult<PreparedMarker> {
+        let current = fs::read(directory.join("manifest.json"))?;
+        if current != raw {
+            return Err(PublishError::Engine(
+                "manifest changed while preparing the marker".to_owned(),
+            ));
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(raw)?;
+        if manifest.get("version").and_then(serde_json::Value::as_str) != Some(version) {
+            return Err(PublishError::Engine(
+                "manifest version changed while preparing the marker".to_owned(),
+            ));
+        }
+        let manifest_hash = sha256_hex(raw);
+        let marker = build_signed_marker(
+            name,
+            version,
+            &manifest_hash,
+            self.manifest_key.as_ref().expect("key checked"),
+        )?;
+        let _ = verifier;
+        Ok(PreparedMarker {
+            marker,
+            manifest_hash,
+        })
+    }
+
+    fn commit_marker(
+        &self,
+        directory: &Path,
+        name: &str,
+        version: &str,
+        prepared: &PreparedMarker,
+    ) -> PublishResult<()> {
+        let verifier = self.verifying_key().ok_or_else(|| {
+            PublishError::Engine(
+                "manifest verifier disappeared while writing the marker".to_owned(),
+            )
+        })?;
+        let raw = fs::read(directory.join("manifest.json"))?;
+        if sha256_hex(&raw) != prepared.manifest_hash {
+            return Err(PublishError::Engine(
+                "manifest changed before committing the marker".to_owned(),
+            ));
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+        if manifest.get("version").and_then(serde_json::Value::as_str) != Some(version)
+            || !manifest_signature_ok(&manifest, &verifier)
+            || !self.release_integrity_ok(directory)
+        {
+            return Err(PublishError::Engine(
+                "manifest is not trusted before committing the marker".to_owned(),
+            ));
+        }
+        write_signed_marker(directory, name, &prepared.marker)?;
+        let after = fs::read(directory.join("manifest.json"))?;
+        let after_manifest: serde_json::Value = serde_json::from_slice(&after)?;
+        if sha256_hex(&after) != prepared.manifest_hash
+            || after_manifest
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                != Some(version)
+            || !manifest_signature_ok(&after_manifest, &verifier)
+            || !self.release_integrity_ok(directory)
+            || !signed_marker_matches(directory, name, version, &prepared.manifest_hash, &verifier)
+        {
+            let _ = fs::remove_file(directory.join(name));
+            return Err(PublishError::Engine(
+                "manifest changed while committing the marker".to_owned(),
             ));
         }
         Ok(())
@@ -2360,6 +2487,11 @@ fn manifest_has_file(directory: &Path, relative: &str) -> bool {
         .and_then(|manifest| manifest.get("files").cloned())
         .and_then(|files| files.as_object().cloned())
         .is_some_and(|files| files.contains_key(relative))
+}
+
+struct PreparedMarker {
+    marker: SignedMarker,
+    manifest_hash: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -5040,6 +5172,92 @@ mod tests {
         )
         .unwrap();
         assert!(publisher.release_is_valid(pending.directory()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_store_is_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let publisher = publisher(directory.path());
+        assert!(publisher.lock().is_err());
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(publisher.lock().is_ok());
+    }
+
+    #[test]
+    fn concurrent_writer_ignoring_the_lock_cannot_get_a_tampered_marker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[80u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        drop(locked);
+
+        let manifest_path = pending.directory().join("manifest.json");
+        let original = fs::read(&manifest_path).unwrap();
+        let original_hash = sha256_hex(&original);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            let manifest_path = manifest_path.clone();
+            let original = original.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = fs::write(&manifest_path, b"{}");
+                    let _ = fs::write(&manifest_path, &original);
+                }
+            })
+        };
+        let mut succeeded = false;
+        for _ in 0..100 {
+            match publisher.confirm(&activation) {
+                Ok(()) => {
+                    succeeded = true;
+                    break;
+                }
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        if let Ok(raw) = fs::read(pending.directory().join(CONFIRMED)) {
+            let marker: SignedMarker = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                marker.manifest_sha256, original_hash,
+                "a marker must never sign bytes written by the unlocked writer"
+            );
+        }
+        let _ = succeeded;
+    }
+
+    #[test]
+    fn marker_commit_rejects_a_manifest_swapped_after_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[79u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+        let version = read_manifest_version(pending.directory()).unwrap();
+        let prepared = publisher
+            .prepare_marker(pending.directory(), VERIFIED, &version)
+            .unwrap();
+        fs::write(pending.directory().join("manifest.json"), b"{}").unwrap();
+        assert!(
+            publisher
+                .commit_marker(pending.directory(), VERIFIED, &version, &prepared)
+                .is_err()
+        );
+        assert!(!pending.directory().join(VERIFIED).exists());
     }
 
     #[test]
