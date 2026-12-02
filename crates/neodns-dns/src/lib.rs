@@ -36,12 +36,16 @@ const CURRENT: &str = "current";
 const VERIFIED: &str = "verified";
 /// Marker written only after the engine accepted a release.
 const CONFIRMED: &str = "confirmed";
+/// Marker authorizing an explicit rollback to a lower sequence.
+const ROLLBACK: &str = "rollback";
 /// Activation sequence marker inside each release.
 const SEQUENCE: &str = "sequence";
 /// Monotonic activation counter at the release-store root.
 const SEQUENCE_FILE: &str = ".sequence";
 /// Number of confirmed releases kept in addition to the active one.
 const RETAINED: usize = 2;
+/// Signed marker format written by this version.
+const MARKER_FORMAT_VERSION: u32 = 1;
 
 /// How `sequence` participates in release integrity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +458,33 @@ impl FilePublisher {
                 }
             }
         };
+        let mut active = active;
+        if let Some((_, directory)) = &active
+            && let Some(sequence) = Self::release_sequence(directory)?
+            && let Some((_, _, maximum, _)) =
+                self.confirmed_releases()?
+                    .into_iter()
+                    .max_by(|left, right| {
+                        left.2
+                            .cmp(&right.2)
+                            .then_with(|| left.3.cmp(&right.3))
+                            .then_with(|| left.0.cmp(&right.0))
+                    })
+            && maximum > sequence
+            && !self.marker_matches(directory, ROLLBACK)
+        {
+            tracing::warn!(
+                release = %directory.display(),
+                sequence,
+                maximum,
+                "current points to a replayed older release; restoring the newest confirmed release"
+            );
+            if let Some((name, newest)) = self.newest_confirmed()? {
+                self.set_current(&name)?;
+                active = Some((name, newest));
+                restored = true;
+            }
+        }
         let active_name = active.as_ref().map(|(name, _)| name.clone());
         if active_name.is_some()
             && let Err(error) = self.prune(active_name.as_deref(), None)
@@ -472,11 +503,11 @@ impl FilePublisher {
         let active_verified = active_integrity
             && active
                 .as_ref()
-                .is_some_and(|(_, directory)| marker_matches(directory, VERIFIED));
+                .is_some_and(|(_, directory)| self.marker_matches(directory, VERIFIED));
         let active_confirmed = active_integrity
             && active
                 .as_ref()
-                .is_some_and(|(_, directory)| marker_matches(directory, CONFIRMED));
+                .is_some_and(|(_, directory)| self.marker_matches(directory, CONFIRMED));
         Ok(Recovery {
             active_version,
             active_release: active_name,
@@ -576,7 +607,7 @@ impl FilePublisher {
     ) -> PublishResult<()> {
         let reserved = matches!(
             relative,
-            "manifest.json" | CURRENT | SEQUENCE | VERIFIED | CONFIRMED
+            "manifest.json" | CURRENT | SEQUENCE | VERIFIED | CONFIRMED | ROLLBACK
         );
         if !safe_relative_path(relative)
             || relative.starts_with('.')
@@ -651,7 +682,7 @@ impl FilePublisher {
         let previous = match current {
             Some((name, directory))
                 if directory.is_dir()
-                    && marker_matches(&directory, CONFIRMED)
+                    && self.marker_matches(&directory, CONFIRMED)
                     && self.release_is_valid(&directory) =>
             {
                 Some((name, directory))
@@ -687,15 +718,14 @@ impl FilePublisher {
                 "release files do not match the manifest hashes".to_owned(),
             ));
         }
-        if let Some(existing) = marker_version(&activation.directory, VERIFIED)
-            && existing != activation.version
+        if !self.marker_matches(&activation.directory, VERIFIED)
+            && marker_version(&activation.directory, VERIFIED).is_some()
         {
-            return Err(PublishError::Engine(format!(
-                "release {} is marked verified for {existing:?}, expected {:?}",
-                activation.release_name, activation.version
-            )));
+            return Err(PublishError::Engine(
+                "existing verified marker is invalid; refusing to overwrite".to_owned(),
+            ));
         }
-        Self::write_marker(&activation.directory, VERIFIED, &activation.version)
+        self.write_marker(&activation.directory, VERIFIED, &activation.version)
     }
 
     /// Marks the release as accepted and prunes old releases.
@@ -722,22 +752,21 @@ impl FilePublisher {
             ));
         }
         if manifest_has_file(&activation.directory, "named.conf")
-            && !marker_matches(&activation.directory, VERIFIED)
+            && !self.marker_matches(&activation.directory, VERIFIED)
         {
             return Err(PublishError::Engine(
                 "BIND release must be verified before confirmation".to_owned(),
             ));
         }
-        match marker_version(&activation.directory, CONFIRMED) {
-            Some(version) if version == activation.version => {}
-            Some(version) => {
-                return Err(PublishError::Engine(format!(
-                    "release {} is marked confirmed for version {version:?}, expected {:?}",
-                    activation.release_name, activation.version
-                )));
-            }
-            None => Self::write_marker(&activation.directory, CONFIRMED, &activation.version)?,
+        if !self.marker_matches(&activation.directory, CONFIRMED)
+            && marker_version(&activation.directory, CONFIRMED).is_some()
+        {
+            return Err(PublishError::Engine(
+                "existing confirmed marker is invalid; refusing to overwrite".to_owned(),
+            ));
         }
+        self.clear_rollback_markers()?;
+        self.write_marker(&activation.directory, CONFIRMED, &activation.version)?;
         if let Err(error) = self.prune(
             Some(&activation.release_name),
             activation.previous.as_ref().map(|(name, _)| name.as_str()),
@@ -772,7 +801,7 @@ impl FilePublisher {
                 "active release version is {version:?}, expected {expected_version:?}"
             )));
         }
-        if !marker_matches(&directory, VERIFIED) {
+        if !self.marker_matches(&directory, VERIFIED) {
             return Err(PublishError::Engine(
                 "active release has not been verified".to_owned(),
             ));
@@ -789,20 +818,79 @@ impl FilePublisher {
         self.confirm(&activation)
     }
 
-    fn write_marker(directory: &Path, name: &str, version: &str) -> PublishResult<()> {
-        if marker_version(directory, name).as_deref() == Some(version) {
+    fn marker_matches(&self, directory: &Path, name: &str) -> bool {
+        let Some(verifier) = self.verifying_key() else {
+            // Library-only mode without keys keeps the historical behavior.
+            return legacy_marker_matches(directory, name);
+        };
+        let Ok(manifest) = fs::read(directory.join("manifest.json")) else {
+            return false;
+        };
+        let manifest_hash = sha256_hex(&manifest);
+        let Ok(version) = read_manifest_version(directory) else {
+            return false;
+        };
+        signed_marker_matches(directory, name, &version, &manifest_hash, &verifier)
+    }
+
+    fn clear_rollback_markers(&self) -> PublishResult<()> {
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let marker = path.join(ROLLBACK);
+            match fs::remove_file(&marker) {
+                Ok(()) => sync_directory(&path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(PublishError::Io(error)),
+            }
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(".rollback-") {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            sync_directory(&path)?;
+        }
+        sync_directory(&self.root.join(RELEASES))
+    }
+
+    fn write_marker(&self, directory: &Path, name: &str, version: &str) -> PublishResult<()> {
+        if self.marker_matches(directory, name) {
             return Ok(());
         }
-        let temporary = directory.join(format!(".{name}-{}", Uuid::now_v7().simple()));
-        write_new_file(&temporary, version.as_bytes())?;
-        match fs::rename(&temporary, directory.join(name)) {
-            Ok(()) => {}
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(PublishError::Io(error));
+        let Some(key) = &self.manifest_key else {
+            let temporary = directory.join(format!(".{name}-{}", Uuid::now_v7().simple()));
+            write_new_file(&temporary, version.as_bytes())?;
+            match fs::rename(&temporary, directory.join(name)) {
+                Ok(()) => {}
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(PublishError::Io(error));
+                }
             }
+            return sync_directory(directory);
+        };
+        let manifest = fs::read(directory.join("manifest.json"))?;
+        let manifest_hash = sha256_hex(&manifest);
+        let marker = build_signed_marker(name, version, &manifest_hash, key)?;
+        write_signed_marker(directory, name, &marker)?;
+        // Never trust a marker that did not survive a reread.
+        let Some(verifier) = self.verifying_key() else {
+            return Err(PublishError::Engine(
+                "manifest verifier disappeared while writing the marker".to_owned(),
+            ));
+        };
+        if !signed_marker_matches(directory, name, version, &manifest_hash, &verifier) {
+            return Err(PublishError::Engine(
+                "signed marker failed verification after writing".to_owned(),
+            ));
         }
-        sync_directory(directory)
+        Ok(())
     }
 
     /// Restores the release that was active before [`Self::activate`].
@@ -825,12 +913,17 @@ impl FilePublisher {
                 "previous release {name:?} is no longer available"
             )));
         }
-        if !marker_matches(directory, CONFIRMED) || !self.release_is_valid(directory) {
+        if !self.marker_matches(directory, CONFIRMED) || !self.release_is_valid(directory) {
             return Err(PublishError::Engine(format!(
                 "previous release {name:?} is corrupt and cannot be restored"
             )));
         }
-        self.set_current(name)?;
+        let version = read_manifest_version(directory)?;
+        self.write_marker(directory, ROLLBACK, &version)?;
+        if let Err(error) = self.set_current(name) {
+            let _ = fs::remove_file(directory.join(ROLLBACK));
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -1000,7 +1093,7 @@ impl FilePublisher {
             let entry = entry?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_dir() || !marker_matches(&path, CONFIRMED) {
+            if !metadata.is_dir() || !self.marker_matches(&path, CONFIRMED) {
                 continue;
             }
             if !self.release_is_valid(&path) {
@@ -1032,7 +1125,7 @@ impl FilePublisher {
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
             if !metadata.is_dir()
-                || !marker_matches(&path, marker)
+                || !self.marker_matches(&path, marker)
                 || !self.release_integrity_ok(&path)
             {
                 continue;
@@ -1569,6 +1662,61 @@ fn manifest_is_unsigned_legacy(directory: &Path) -> bool {
         && release_integrity_ok(directory, None, SequencePolicy::Optional)
 }
 
+/// Explicitly replaces a legacy marker with a signed one.
+///
+/// This never runs during recovery. The signed manifest and full release
+/// integrity are the trust source; the operator must choose the marker type.
+pub fn migrate_marker(
+    directory: &Path,
+    marker_type: &str,
+    key: &SigningKey,
+) -> PublishResult<bool> {
+    if !matches!(marker_type, VERIFIED | CONFIRMED) {
+        return Err(PublishError::Engine(format!(
+            "unknown marker type {marker_type:?}"
+        )));
+    }
+    let releases = directory
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == RELEASES))
+        .ok_or_else(|| {
+            PublishError::Engine("release must live under a releases directory".to_owned())
+        })?;
+    let root = releases
+        .parent()
+        .ok_or_else(|| PublishError::Engine("release has no publication root".to_owned()))?;
+    let publisher = FilePublisher::new(root, "", "").with_manifest_signing_key(key.clone());
+    let _lock = publisher.lock()?;
+    if !release_integrity_ok(
+        directory,
+        Some(&key.verifying_key()),
+        SequencePolicy::Required,
+    ) {
+        return Err(PublishError::Engine(
+            "release manifest or files are not trusted".to_owned(),
+        ));
+    }
+    if marker_type == CONFIRMED
+        && manifest_has_file(directory, "named.conf")
+        && !publisher.marker_matches(directory, VERIFIED)
+    {
+        return Err(PublishError::Engine(
+            "BIND release must have a signed verified marker before confirmation".to_owned(),
+        ));
+    }
+    if publisher.marker_matches(directory, marker_type) {
+        return Ok(false);
+    }
+    let version = read_manifest_version(directory)?;
+    publisher.write_marker(directory, marker_type, &version)?;
+    if !publisher.marker_matches(directory, marker_type) {
+        return Err(PublishError::Engine(
+            "migrated marker failed verification".to_owned(),
+        ));
+    }
+    Ok(true)
+}
+
 /// Result of rotating the manifest signing key.
 #[derive(Debug, Clone, Serialize)]
 pub struct RotationReport {
@@ -1602,10 +1750,42 @@ pub fn rotate_manifest_key(
     let manifest_path = directory.join("manifest.json");
     let raw = fs::read(&manifest_path)?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    let version = manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PublishError::Engine("manifest has no version".to_owned()))?
+        .to_owned();
+    let old_hash = sha256_hex(&raw);
     let new_verifier = new_key.verifying_key();
-    if manifest_signature_ok(&manifest, &new_verifier)
-        && release_integrity_ok(directory, Some(&new_verifier), SequencePolicy::Required)
-    {
+    let new_signed = manifest_signature_ok(&manifest, &new_verifier);
+
+    let marker_types = marker_types_for_rotation(
+        directory,
+        &version,
+        &old_hash,
+        old_verifier,
+        &manifest,
+        new_signed,
+    );
+
+    if new_signed {
+        if !release_integrity_ok(directory, Some(&new_verifier), SequencePolicy::Required) {
+            return Err(PublishError::Engine(
+                "rotated release no longer matches its manifest".to_owned(),
+            ));
+        }
+        let new_hash = sha256_hex(&raw);
+        for marker in [VERIFIED, CONFIRMED, ROLLBACK] {
+            if directory.join(marker).exists()
+                && !signed_marker_matches(directory, marker, &version, &new_hash, &new_verifier)
+                && !marker_types.iter().any(|item| item == marker)
+            {
+                return Err(PublishError::Engine(format!(
+                    "cannot reissue {marker} marker; use the previous public key"
+                )));
+            }
+        }
+        reissue_markers(directory, &version, &new_hash, new_key, &marker_types)?;
         return Ok(RotationReport { rotated: false });
     }
     if !manifest_signature_ok(&manifest, old_verifier) {
@@ -1632,6 +1812,7 @@ pub fn rotate_manifest_key(
     rotations.push(serde_json::json!({
         "from_public_key": hex::encode(old_verifier.to_bytes()),
         "to_public_key": hex::encode(new_verifier.to_bytes()),
+        "previous_manifest_sha256": old_hash,
         "rotated_at": rotated_at,
     }));
     sign_manifest(&mut manifest, new_key);
@@ -1645,7 +1826,89 @@ pub fn rotate_manifest_key(
             "rotated release failed integrity verification".to_owned(),
         ));
     }
+    let new_raw = fs::read(&manifest_path)?;
+    reissue_markers(
+        directory,
+        &version,
+        &sha256_hex(&new_raw),
+        new_key,
+        &marker_types,
+    )?;
     Ok(RotationReport { rotated: true })
+}
+
+fn marker_types_for_rotation(
+    directory: &Path,
+    version: &str,
+    current_hash: &str,
+    old_verifier: &VerifyingKey,
+    manifest: &serde_json::Value,
+    new_signed: bool,
+) -> Vec<String> {
+    let mut types = Vec::new();
+    for marker in [VERIFIED, CONFIRMED, ROLLBACK] {
+        if signed_marker_matches(directory, marker, version, current_hash, old_verifier) {
+            types.push(marker.to_owned());
+        }
+    }
+    if !new_signed || !types.is_empty() {
+        return types;
+    }
+    // Retry after an interrupted rotation: the old markers still reference the
+    // pre-rotation manifest hash recorded in the signed rotation history.
+    let Some(rotations) = manifest
+        .get("rotations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return types;
+    };
+    let Some(last) = rotations.last() else {
+        return types;
+    };
+    let Some(previous) = last
+        .get("previous_manifest_sha256")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return types;
+    };
+    let Some(from_key) = last
+        .get("from_public_key")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return types;
+    };
+    if from_key != hex::encode(old_verifier.to_bytes()) {
+        return types;
+    }
+    for marker in [VERIFIED, CONFIRMED, ROLLBACK] {
+        if signed_marker_matches(directory, marker, version, previous, old_verifier) {
+            types.push(marker.to_owned());
+        }
+    }
+    types
+}
+
+fn reissue_markers(
+    directory: &Path,
+    version: &str,
+    manifest_hash: &str,
+    key: &SigningKey,
+    marker_types: &[String],
+) -> PublishResult<()> {
+    let verifier = key.verifying_key();
+    for marker_type in marker_types {
+        if signed_marker_matches(directory, marker_type, version, manifest_hash, &verifier) {
+            continue;
+        }
+        let marker = build_signed_marker(marker_type, version, manifest_hash, key)?;
+        write_signed_marker(directory, marker_type, &marker)?;
+        if !signed_marker_matches(directory, marker_type, version, manifest_hash, &verifier) {
+            return Err(PublishError::Engine(format!(
+                "reissued {marker_type} marker failed verification"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn persist_manifest(directory: &Path, manifest: &serde_json::Value) -> bool {
@@ -1885,10 +2148,16 @@ fn release_integrity_ok(
             }
         } else if matches!(
             name.as_str(),
-            "manifest.json" | "sequence" | "confirmed" | "verified"
-        ) || [".confirmed-", ".verified-", ".sequence-", ".manifest-"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+            "manifest.json" | "sequence" | "confirmed" | "verified" | "rollback"
+        ) || [
+            ".confirmed-",
+            ".verified-",
+            ".rollback-",
+            ".sequence-",
+            ".manifest-",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         {
             let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
                 return false;
@@ -1949,16 +2218,173 @@ fn manifest_has_file(directory: &Path, relative: &str) -> bool {
         .is_some_and(|files| files.contains_key(relative))
 }
 
-fn marker_version(directory: &Path, name: &str) -> Option<String> {
-    let value = fs::read_to_string(directory.join(name)).ok()?;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedMarker {
+    format_version: u32,
+    marker_type: String,
+    release_version: String,
+    manifest_sha256: String,
+    key_id: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct MarkerPayload<'a> {
+    domain: &'static str,
+    format_version: u32,
+    marker_type: &'a str,
+    release_version: &'a str,
+    manifest_sha256: &'a str,
+    key_id: &'a str,
+}
+
+fn marker_key_id(verifier: &VerifyingKey) -> String {
+    sha256_hex(&verifier.to_bytes())
+}
+
+fn marker_payload_bytes(
+    marker_type: &str,
+    release_version: &str,
+    manifest_sha256: &str,
+    key_id: &str,
+) -> PublishResult<Vec<u8>> {
+    Ok(serde_json::to_vec(&MarkerPayload {
+        domain: "neodns-marker-v1",
+        format_version: MARKER_FORMAT_VERSION,
+        marker_type,
+        release_version,
+        manifest_sha256,
+        key_id,
+    })?)
+}
+
+fn build_signed_marker(
+    marker_type: &str,
+    release_version: &str,
+    manifest_sha256: &str,
+    key: &SigningKey,
+) -> PublishResult<SignedMarker> {
+    let key_id = marker_key_id(&key.verifying_key());
+    let payload = marker_payload_bytes(marker_type, release_version, manifest_sha256, &key_id)?;
+    Ok(SignedMarker {
+        format_version: MARKER_FORMAT_VERSION,
+        marker_type: marker_type.to_owned(),
+        release_version: release_version.to_owned(),
+        manifest_sha256: manifest_sha256.to_owned(),
+        key_id,
+        signature: hex::encode(key.sign(&payload).to_bytes()),
+    })
+}
+
+fn read_signed_marker(directory: &Path, name: &str) -> Option<SignedMarker> {
+    let path = directory.join(name);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 8192 {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn signed_marker_matches(
+    directory: &Path,
+    name: &str,
+    release_version: &str,
+    manifest_sha256: &str,
+    verifier: &VerifyingKey,
+) -> bool {
+    let Some(marker) = read_signed_marker(directory, name) else {
+        return false;
+    };
+    if marker.format_version != MARKER_FORMAT_VERSION
+        || marker.marker_type != name
+        || marker.release_version != release_version
+        || marker.manifest_sha256 != manifest_sha256
+        || marker.key_id != marker_key_id(verifier)
+    {
+        return false;
+    }
+    let Ok(expected) = marker_payload_bytes(
+        &marker.marker_type,
+        &marker.release_version,
+        &marker.manifest_sha256,
+        &marker.key_id,
+    ) else {
+        return false;
+    };
+    let Ok(bytes) = hex::decode(&marker.signature) else {
+        return false;
+    };
+    let Ok(bytes) = <[u8; 64]>::try_from(bytes) else {
+        return false;
+    };
+    verifier
+        .verify_strict(&expected, &Signature::from_bytes(&bytes))
+        .is_ok()
+}
+
+fn write_signed_marker(directory: &Path, name: &str, marker: &SignedMarker) -> PublishResult<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let temporary = directory.join(format!(".{name}-{}", Uuid::now_v7().simple()));
+    let bytes = serde_json::to_vec(marker)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(PublishError::Io(error));
+    }
+    if let Err(error) = fs::rename(&temporary, directory.join(name)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(PublishError::Io(error));
+    }
+    sync_directory(directory)
+}
+
+fn legacy_marker_matches(directory: &Path, name: &str) -> bool {
+    let path = directory.join(name);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read(&path) else {
+        return false;
+    };
+    if serde_json::from_slice::<SignedMarker>(&raw).is_ok() {
+        // A signed marker without a configured verifier is not legacy trust.
+        return false;
+    }
+    let Ok(value) = std::str::from_utf8(&raw) else {
+        return false;
+    };
     let value = value.trim();
+    !value.is_empty() && read_manifest_version(directory).is_ok_and(|manifest| manifest == value)
+}
+
+fn marker_version(directory: &Path, name: &str) -> Option<String> {
+    let path = directory.join(name);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 8192 {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    if let Ok(marker) = serde_json::from_slice::<SignedMarker>(&raw) {
+        if marker.format_version == MARKER_FORMAT_VERSION && !marker.release_version.is_empty() {
+            return Some(marker.release_version);
+        }
+        return None;
+    }
+    let value = std::str::from_utf8(&raw).ok()?.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn marker_matches(directory: &Path, name: &str) -> bool {
-    marker_version(directory, name).is_some_and(|version| {
-        read_manifest_version(directory).is_ok_and(|manifest| manifest == version)
-    })
+    legacy_marker_matches(directory, name)
 }
 
 fn read_manifest_version(directory: &Path) -> PublishResult<String> {
@@ -3442,14 +3868,210 @@ mod tests {
     }
 
     #[test]
+    fn signed_markers_are_bound_to_manifest_and_purpose() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[51u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+
+        let verified_path = pending.directory().join(VERIFIED);
+        let confirmed_path = pending.directory().join(CONFIRMED);
+        assert!(publisher.marker_matches(pending.directory(), VERIFIED));
+        assert!(publisher.marker_matches(pending.directory(), CONFIRMED));
+        assert_eq!(
+            fs::metadata(&verified_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let original = fs::read(&confirmed_path).unwrap();
+        let parsed: SignedMarker = serde_json::from_slice(&original).unwrap();
+        assert_eq!(parsed.marker_type, CONFIRMED);
+        assert_eq!(parsed.format_version, MARKER_FORMAT_VERSION);
+        assert_eq!(
+            parsed.manifest_sha256,
+            sha256_hex(&fs::read(pending.directory().join("manifest.json")).unwrap())
+        );
+
+        let marker: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        for (field, value) in [
+            ("release_version", serde_json::json!("other")),
+            ("manifest_sha256", serde_json::json!("00".repeat(32))),
+            ("marker_type", serde_json::json!(VERIFIED)),
+            ("signature", serde_json::json!("00".repeat(64))),
+            ("format_version", serde_json::json!(999)),
+        ] {
+            let mut tampered = marker.clone();
+            tampered[field] = value;
+            fs::write(&confirmed_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            assert!(
+                !publisher.marker_matches(pending.directory(), CONFIRMED),
+                "tampered {field} must not verify"
+            );
+        }
+        fs::write(
+            &confirmed_path,
+            br#"{"format_version":1,"format_version":1}"#,
+        )
+        .unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+        fs::write(&confirmed_path, b"").unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+        fs::write(&confirmed_path, &original).unwrap();
+
+        // A verified marker cannot be used as a confirmed one.
+        fs::copy(&verified_path, &confirmed_path).unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+        fs::write(&confirmed_path, &original).unwrap();
+
+        // Copying a marker to another release fails on the manifest hash.
+        let other = locked.stage(&snapshot_with_version("other")).unwrap();
+        fs::copy(&verified_path, other.directory().join(VERIFIED)).unwrap();
+        assert!(!publisher.marker_matches(other.directory(), VERIFIED));
+
+        // Removing a marker means the state is not trusted.
+        fs::remove_file(&verified_path).unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), VERIFIED));
+        locked.mark_verified(&activation).unwrap();
+        assert!(publisher.marker_matches(pending.directory(), VERIFIED));
+
+        // A symlink is never accepted as a marker.
+        fs::remove_file(&verified_path).unwrap();
+        std::os::unix::fs::symlink(&confirmed_path, &verified_path).unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), VERIFIED));
+    }
+
+    #[test]
+    fn legacy_markers_migrate_only_explicitly() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[61u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+        let version = read_manifest_version(pending.directory()).unwrap();
+        fs::write(pending.directory().join(CONFIRMED), &version).unwrap();
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+
+        assert!(
+            migrate_marker(pending.directory(), "unknown", &key).is_err(),
+            "unknown marker types must be rejected"
+        );
+        assert!(
+            migrate_marker(
+                pending.directory(),
+                CONFIRMED,
+                &SigningKey::from_bytes(&[62u8; 32])
+            )
+            .is_err(),
+            "an untrusted key must not migrate"
+        );
+        assert!(
+            migrate_marker(pending.directory(), CONFIRMED, &key).unwrap(),
+            "explicit migration must replace the legacy marker"
+        );
+        assert!(publisher.marker_matches(pending.directory(), CONFIRMED));
+        assert!(
+            !migrate_marker(pending.directory(), CONFIRMED, &key).unwrap(),
+            "migration must be idempotent"
+        );
+        let marker: SignedMarker =
+            serde_json::from_slice(&fs::read(pending.directory().join(CONFIRMED)).unwrap())
+                .unwrap();
+        assert_eq!(marker.marker_type, CONFIRMED);
+    }
+
+    #[test]
+    fn a_forged_marker_with_the_right_version_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[74u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        let version = read_manifest_version(pending.directory()).unwrap();
+        fs::write(pending.directory().join(CONFIRMED), &version).unwrap();
+        assert!(locked.confirm(&activation).is_err());
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+    }
+
+    #[test]
+    fn recovery_does_not_trust_a_tampered_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[71u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+        drop(locked);
+        fs::write(pending.directory().join(CONFIRMED), "forged").unwrap();
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.active_release.is_some());
+        assert!(!recovery.active_confirmed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_write_failure_does_not_confirm_the_release() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[72u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        let mode = fs::metadata(pending.directory())
+            .unwrap()
+            .permissions()
+            .mode();
+        fs::set_permissions(pending.directory(), fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = fs::write(pending.directory().join(".probe"), b"x").is_ok();
+        let result = locked.confirm(&activation);
+        fs::set_permissions(pending.directory(), fs::Permissions::from_mode(mode)).unwrap();
+        let _ = fs::remove_file(pending.directory().join(".probe"));
+        if writable {
+            return; // running as root: permissions cannot reproduce the fault
+        }
+        assert!(result.is_err());
+        assert!(!publisher.marker_matches(pending.directory(), CONFIRMED));
+    }
+
+    #[test]
     fn manifest_key_rotation_requires_the_old_signature() {
         let directory = tempfile::tempdir().unwrap();
         let old = SigningKey::from_bytes(&[41u8; 32]);
         let new = SigningKey::from_bytes(&[42u8; 32]);
         let unrelated = SigningKey::from_bytes(&[43u8; 32]);
         let publisher = publisher(directory.path()).with_manifest_signing_key(old.clone());
-        let pending = publisher.stage(&snapshot()).unwrap();
-        publisher.activate(&pending).unwrap();
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+        let old_verified = fs::read(pending.directory().join(VERIFIED)).unwrap();
+        let old_confirmed = fs::read(pending.directory().join(CONFIRMED)).unwrap();
+        drop(locked);
 
         assert!(
             rotate_manifest_key(
@@ -3471,6 +4093,14 @@ mod tests {
             .unwrap()
             .rotated
         );
+        let rotated_publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        )
+        .with_manifest_signing_key(new.clone());
+        assert!(rotated_publisher.marker_matches(pending.directory(), VERIFIED));
+        assert!(rotated_publisher.marker_matches(pending.directory(), CONFIRMED));
         assert!(release_is_valid(
             pending.directory(),
             Some(&new.verifying_key()),
@@ -3481,6 +4111,10 @@ mod tests {
             Some(&old.verifying_key()),
             SequencePolicy::Required
         ));
+        // Simulate an interruption after the manifest was re-signed but before
+        // the markers were reissued.
+        fs::write(pending.directory().join(VERIFIED), &old_verified).unwrap();
+        fs::write(pending.directory().join(CONFIRMED), &old_confirmed).unwrap();
         assert!(
             !rotate_manifest_key(
                 pending.directory(),
@@ -3492,10 +4126,13 @@ mod tests {
             .rotated,
             "rotation must be idempotent with the new key"
         );
+        assert!(rotated_publisher.marker_matches(pending.directory(), VERIFIED));
+        assert!(rotated_publisher.marker_matches(pending.directory(), CONFIRMED));
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(pending.directory().join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["rotations"].as_array().unwrap().len(), 1);
+        assert!(manifest["rotations"][0]["previous_manifest_sha256"].is_string());
 
         let zone = pending.zone_path("test.home.arpa");
         fs::write(&zone, "tampered").unwrap();
@@ -4165,6 +4802,99 @@ mod tests {
             Some("0123456789abcdef")
         );
         publisher.discard(&second).unwrap();
+    }
+
+    #[test]
+    fn replaying_current_requires_a_signed_rollback_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[75u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let snapshot_a = snapshot_with_version("aaaa");
+        let first = locked.stage(&snapshot_a).unwrap();
+        locked
+            .write_release_file(&first, "named.conf", b"options {};")
+            .unwrap();
+        let first_activation = locked.activate(&first).unwrap();
+        locked.mark_verified(&first_activation).unwrap();
+        locked.confirm(&first_activation).unwrap();
+
+        let snapshot_b = snapshot_with_version("bbbb");
+        let second = locked.stage(&snapshot_b).unwrap();
+        locked
+            .write_release_file(&second, "named.conf", b"options {};")
+            .unwrap();
+        let second_activation = locked.activate(&second).unwrap();
+        locked.mark_verified(&second_activation).unwrap();
+        locked.confirm(&second_activation).unwrap();
+        drop(locked);
+
+        publisher
+            .set_current(&first_activation.release_name)
+            .unwrap();
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(
+            recovery.active_release.as_deref(),
+            Some(second_activation.release_name.as_str())
+        );
+        assert!(recovery.restored);
+
+        assert!(publisher.rollback(&second_activation).unwrap());
+        assert!(publisher.marker_matches(first.directory(), ROLLBACK));
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(
+            recovery.active_release.as_deref(),
+            Some(first_activation.release_name.as_str())
+        );
+        assert!(!recovery.restored);
+
+        // A later confirmation consumes rollback authorizations: replaying the
+        // old release now needs a fresh signed rollback marker.
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        )
+        .with_manifest_signing_key(SigningKey::from_bytes(&[75u8; 32]));
+        let locked = publisher.locked().unwrap();
+        let third = locked.stage(&snapshot_with_version("cccc")).unwrap();
+        locked
+            .write_release_file(&third, "named.conf", b"options {};")
+            .unwrap();
+        let third_activation = locked.activate(&third).unwrap();
+        locked.mark_verified(&third_activation).unwrap();
+        locked.confirm(&third_activation).unwrap();
+        drop(locked);
+        assert!(!first.directory().join(ROLLBACK).exists());
+        publisher
+            .set_current(&first_activation.release_name)
+            .unwrap();
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(
+            recovery.active_release.as_deref(),
+            Some(third_activation.release_name.as_str())
+        );
+    }
+
+    #[test]
+    fn rollback_marker_temporaries_do_not_invalidate_a_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[76u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+        fs::write(
+            pending.directory().join(".rollback-0123456789abcdef"),
+            "partial",
+        )
+        .unwrap();
+        assert!(publisher.release_is_valid(pending.directory()));
     }
 
     #[test]

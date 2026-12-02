@@ -142,6 +142,32 @@
   retención) durante la poda hasta que se migren o se retiren manualmente. Rotar la clave invalida las releases antiguas: no
   hay re-firma automática: usa `rotate-manifest` con la clave pública anterior
   o republica con la clave nueva.
+- **Marcadores firmados:** `verified` y `confirmed` son JSON versionado con
+  `format_version`, `marker_type`, `release_version`, `manifest_sha256`,
+  `key_id` y firma Ed25519. La firma cubre todos los campos salvo `signature`;
+  se rechazan formatos desconocidos, campos duplicados o extra, propósitos
+  cruzados, claves ajenas y hashes de manifiesto distintos. Se escriben con
+  permisos `0600`, temporal, `fsync`, rename atómico y verificación posterior.
+  Los marcadores legacy en texto plano no se aceptan en producción: se migran
+  solo con `migrate-marker` usando el manifiesto firmado como ancla.
+- **Replay:** la secuencia de activación es monotónica y está dentro del
+  manifiesto firmado. Un `current` que apunta a una release con secuencia menor
+  que la máxima confirmada se rechaza en la recuperación salvo que exista un
+  marcador `rollback` firmado, emitido solo por `rollback()` y consumido por la
+  siguiente confirmación. Así un rollback autorizado se distingue de reapuntar
+  `current` a una release histórica y no queda una autorización permanente.
+  No hay comando de rollback manual: para volver a una versión anterior se
+  publica de nuevo o se usa el rollback automático ante un fallo. Los
+  marcadores quedan ligados al hash exacto del manifiesto y no se pueden
+  trasplantar entre releases ni reutilizar cambiando el propósito. Una
+  restauración completa del almacén (manifiestos, secuencia, marcadores y
+  `current`) a un estado anterior no puede detectarse sin un estado externo
+  independiente. Si el atacante borra las releases o marcadores confirmados más
+  nuevos, el máximo local baja y la detección de replay deja de tener evidencia;
+  por eso la garantía se limita a un almacén con su historial intacto. La
+  restauración completa o parcial del almacén queda fuera del modelo y se
+  documenta como límite. `FilePublisher` sin claves es un modo de librería no
+  autenticado; el agente de producción siempre exige clave y ancla pública.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre

@@ -170,10 +170,13 @@ sudo -u '#65532' /usr/local/bin/neodns-bind-agent rotate-manifest \
   --at 2026-12-02T00:00:00Z
 ```
 
-Repite por release antes de cambiar la configuración del agente. Sin la clave
-pública anterior no se puede autenticar el historial; en ese caso republica con
-la clave nueva. Una clave pública distinta a la privada impide arrancar el
-agente.
+Migra los marcadores legacy de cada release antes de rotar; la rotación solo
+reemite marcadores firmados válidos. Repite por release antes de cambiar la
+configuración del agente. El agente lee
+la clave de confianza al arrancar: tras rotar hay que reiniciarlo para que deje
+de aceptar la clave anterior. Sin la clave pública anterior no se puede
+autenticar el historial; en ese caso republica con la clave nueva. Una clave
+pública distinta a la privada impide arrancar el agente.
 
 Con `content_verification = "axfr"` el agente ejecuta un AXFR de cada zona y
 compara los registros servidos con el snapshot. Requiere que `allow-transfer`
@@ -320,6 +323,22 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
   `migration.from_sha256` en el manifiesto y es idempotente. Si no hay un digest
   confiable, descarta el almacén y republica: la firma no puede autenticar
   retroactivamente datos sin ancla.
+- Los marcadores de versiones anteriores a 0.2.9 son texto plano y no se
+  aceptan. Detén el agente y migra cada marcador explícitamente; sin esto la
+  release no se considera verificada ni confirmada:
+
+  ```bash
+  sudo -u '#65532' /usr/local/bin/neodns-bind-agent migrate-marker \
+    --release /srv/neodns/zones/releases/<release> \
+    --marker confirmed \
+    --key /etc/neodns/manifest.key
+  ```
+
+  Repite para `verified` si existía y para todas las releases retenidas que
+  quieras conservar como objetivo de rollback. Hazlo antes de arrancar el
+  agente: sin marcadores firmados, la primera publicación tras la actualización
+  no tendrá release anterior y perderá el rollback de esa release. La operación
+  es idempotente y exige el manifiesto firmado y todos los hashes válidos.
 - Una release activada sin `sequence` o con una secuencia fuera del manifiesto
   firmado es inválida. No edites `sequence` a mano; la siguiente operación de
   publicación debe crear una release nueva.
