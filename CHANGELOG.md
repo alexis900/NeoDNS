@@ -6,6 +6,16 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-12-02
+
+### Security
+
+- `write_marker` liga la firma a los bytes exactos del manifiesto y reverifica
+  firma, versión e integridad antes y después de escribir el marcador.
+- El almacén exige propietario correcto y directorios sin escritura de
+  grupo/mundo.
+- Tests de TOCTOU determinista y de escritor concurrente que ignora el lock.
+
 ## [0.2.11] - 2026-12-02
 
 ### Security

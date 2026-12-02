@@ -1136,6 +1136,13 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn heartbeat_detects_a_restored_store() {
     let admin = control_harness(ALL).await;
+    let floor: i64 =
+        sqlx::query_scalar("SELECT max_confirmed_sequence FROM dns_agents WHERE engine = 'bind'")
+            .fetch_optional(&admin.pool)
+            .await
+            .unwrap()
+            .unwrap_or(0);
+    let base = u64::try_from(floor).unwrap() + 1000;
     let heartbeat = |sequence: u64, release: &'static str| {
         json!({
             "engine": "bind",
@@ -1148,31 +1155,31 @@ async fn heartbeat_detects_a_restored_store() {
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        heartbeat(5, "release-5"),
+        heartbeat(base, "release-5"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let response = response.unwrap();
     assert_eq!(response["restore_detected"], false);
-    assert_eq!(response["required_sequence"], 5);
+    assert_eq!(response["required_sequence"], base);
 
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        heartbeat(4, "release-4"),
+        heartbeat(base - 1, "release-4"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let response = response.unwrap();
     assert_eq!(response["restore_detected"], true);
-    assert_eq!(response["required_sequence"], 5);
+    assert_eq!(response["required_sequence"], base);
 
     let (status, response) = service_post_json(
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        heartbeat(5, "other-release"),
+        heartbeat(base, "other-release"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1182,13 +1189,13 @@ async fn heartbeat_detects_a_restored_store() {
         admin.app.clone(),
         "/v1/dns/heartbeat",
         "test-snapshot-token",
-        heartbeat(6, "release-6"),
+        heartbeat(base + 1, "release-6"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let response = response.unwrap();
     assert_eq!(response["restore_detected"], false);
-    assert_eq!(response["required_sequence"], 6);
+    assert_eq!(response["required_sequence"], base + 1);
 }
 
 #[tokio::test]

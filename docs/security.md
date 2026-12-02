@@ -179,6 +179,11 @@
 - **Rollback manual:** `rollback-to` exige la clave, comprueba que el objetivo
   esté firmado y confirmado, emite el marcador `rollback` y conmuta `current`.
   No existe una ruta sin clave para reapuntar `current`.
+- **Permisos del almacén:** el agente exige que la raíz y `releases/` sean
+  directorios reales, propiedad de su UID y sin escritura de grupo/mundo. Un
+  escritor con la misma UID que ignore `.publish.lock` no se puede bloquear por
+  completo, pero cualquier estado incoherente falla en la verificación de
+  hashes, marcadores, AXFR, ancla local o suelo del servidor.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre
