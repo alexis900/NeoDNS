@@ -414,6 +414,14 @@ impl FilePublisher {
         release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
     }
 
+    /// Confirmed release name and sequence currently selected by `current`.
+    pub fn active_release_state(&self) -> PublishResult<Option<(String, u64)>> {
+        let Some((name, directory)) = self.current_release()? else {
+            return Ok(None);
+        };
+        Ok(Self::release_sequence(&directory)?.map(|sequence| (name, sequence)))
+    }
+
     /// Root directory.
     #[must_use]
     pub fn root(&self) -> &Path {

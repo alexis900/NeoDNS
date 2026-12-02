@@ -227,7 +227,9 @@ impl PublicationService {
         engine: &str,
         agent_version: Option<&str>,
         acknowledge: Option<i64>,
-    ) -> Result<Option<i64>> {
+        confirmed_sequence: Option<u64>,
+        confirmed_release: Option<&str>,
+    ) -> Result<(Option<i64>, bool, u64)> {
         sqlx::query(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
@@ -243,6 +245,42 @@ impl PublicationService {
         .bind(agent_version)
         .execute(&self.pool)
         .await?;
+        let existing: (i64, Option<String>) = sqlx::query_as(
+            "SELECT max_confirmed_sequence, max_confirmed_release
+               FROM dns_agents WHERE engine = $1",
+        )
+        .bind(engine)
+        .fetch_one(&self.pool)
+        .await?;
+        let mut restored = false;
+        if let Some(sequence) = confirmed_sequence {
+            let sequence = i64::try_from(sequence).unwrap_or(i64::MAX);
+            if sequence < existing.0
+                || (sequence == existing.0
+                    && confirmed_release.is_some()
+                    && existing.1.as_deref() != confirmed_release)
+            {
+                restored = true;
+            } else if sequence > existing.0 || existing.1.as_deref() != confirmed_release {
+                sqlx::query(
+                    "UPDATE dns_agents
+                        SET max_confirmed_sequence = GREATEST(max_confirmed_sequence, $2),
+                            max_confirmed_release = COALESCE($3, max_confirmed_release),
+                            updated_at = now()
+                      WHERE engine = $1",
+                )
+                .bind(engine)
+                .bind(sequence)
+                .bind(confirmed_release)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        let floor: i64 =
+            sqlx::query_scalar("SELECT max_confirmed_sequence FROM dns_agents WHERE engine = $1")
+                .bind(engine)
+                .fetch_one(&self.pool)
+                .await?;
         if let Some(acknowledge) = acknowledge {
             sqlx::query(
                 "UPDATE dns_agents
@@ -267,7 +305,7 @@ impl PublicationService {
         .bind(engine)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(pending)
+        Ok((pending, restored, u64::try_from(floor).unwrap_or(u64::MAX)))
     }
 
     /// Requests a full refresh on the next heartbeat.

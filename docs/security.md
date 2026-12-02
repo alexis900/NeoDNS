@@ -170,10 +170,12 @@
   defecto: requiere `with_insecure_legacy_markers()` explícito, que el agente
   nunca activa.
 - **Ancla externa:** `state_anchor_file` registra fuera del almacén la última
-  release confirmada y su secuencia. Si el almacén se restaura a un estado
-  anterior y el ancla se conserva, la recuperación falla de forma cerrada. Si se
-  restaura también el ancla, hace falta una fuente externa al host; se
-  documenta como límite del modelo.
+  release confirmada y su secuencia. Además, el heartbeat envía esa release y
+  secuencia a NeoDNS, que mantiene un suelo monotónico por motor. Si el agente
+  presenta una secuencia anterior o una release distinta con la misma secuencia,
+  el servidor responde `restore_detected` y el agente falla cerrado. Esto cubre
+  la restauración conjunta del almacén y del ancla local; solo quedaría fuera un
+  compromiso del propio servidor o de la base de datos.
 - **Rollback manual:** `rollback-to` exige la clave, comprueba que el objetivo
   esté firmado y confirmado, emite el marcador `rollback` y conmuta `current`.
   No existe una ruta sin clave para reapuntar `current`.
