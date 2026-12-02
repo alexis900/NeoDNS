@@ -6,20 +6,28 @@ profile neodns-bind-agent /usr/local/bin/neodns-bind-agent flags=(attach_disconn
   #include <abstractions/base>
   #include <abstractions/nameservice>
 
+  # Configuration and credentials: read-only.
   /etc/neodns/** r,
   /run/secrets/** r,
+  /etc/ssl/certs/** r,
+  /etc/resolv.conf r,
+  /etc/nsswitch.conf r,
+  /etc/hosts r,
+
+  # Publication store and state anchor: the only writable paths.
+  /srv/neodns/zones/ rw,
   /srv/neodns/zones/** rwkl,
+  /var/lib/neodns/ rw,
   /var/lib/neodns/** rwkl,
+
+  # Engine helpers used through direct execution, never a shell.
   /usr/bin/rndc ix,
   /usr/sbin/rndc ix,
   /usr/bin/named-checkzone ix,
   /usr/bin/named-checkconf ix,
   /usr/bin/dig ix,
-  /usr/bin/cat ix,
 
   network inet stream,
   network inet6 stream,
   network unix stream,
-
-  deny /** w,
 }

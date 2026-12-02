@@ -347,7 +347,9 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
   no tendrá release anterior y perderá el rollback de esa release. La operación
   es idempotente y exige el manifiesto firmado y todos los hashes válidos.
 - El rollback manual se autoriza con `rollback-to`; exige la clave y un objetivo
-  firmado y confirmado, deja un marcador `rollback` firmado y conmuta `current`:
+  firmado y confirmado, crea una release nueva con secuencia nueva y contenido
+  de la release origen, la marca `verified`/`confirmed` y conmuta `current`. La
+  release histórica no se modifica:
 
   ```bash
   sudo -u '#65532' /usr/local/bin/neodns-bind-agent rollback-to \
