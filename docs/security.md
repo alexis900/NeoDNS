@@ -150,6 +150,12 @@
   permisos `0600`, temporal, `fsync`, rename atómico y verificación posterior.
   Los marcadores legacy en texto plano no se aceptan en producción: se migran
   solo con `migrate-marker` usando el manifiesto firmado como ancla.
+- **Estado activo:** el heartbeat solo comunica una release si `current` apunta
+  a un directorio real, su manifiesto y hashes son válidos, tiene secuencia y
+  marcadores `verified`/`confirmed` firmados, y el ancla no apunta a una
+  secuencia superior. Un `current` ausente con estado previo, una release
+  pendiente de confirmación o un ancla corrupta son errores; el agente no
+  arranca el ciclo de heartbeat.
 - **Replay:** la secuencia de activación es monotónica y está dentro del
   manifiesto firmado. Un `current` que apunta a una release con secuencia menor
   que la máxima confirmada se rechaza en la recuperación salvo que exista un
@@ -176,9 +182,10 @@
   el servidor responde `restore_detected` y el agente falla cerrado. Esto cubre
   la restauración conjunta del almacén y del ancla local; solo quedaría fuera un
   compromiso del propio servidor o de la base de datos.
-- **Rollback manual:** `rollback-to` exige la clave, comprueba que el objetivo
-  esté firmado y confirmado, emite el marcador `rollback` y conmuta `current`.
-  No existe una ruta sin clave para reapuntar `current`.
+- **Rollback manual:** `rollback-to` lee `snapshot.json` de una release
+  confirmada, crea una candidata nueva con secuencia nueva y la publica por el
+  flujo normal: checkzone, checkconf, activación, reconfig, reload, verificación,
+  marcadores y ancla. No modifica la release histórica ni reutiliza secuencia.
 - **Permisos del almacén:** el agente exige que la raíz y `releases/` sean
   directorios reales, propiedad de su UID y sin escritura de grupo/mundo. Un
   escritor con la misma UID que ignore `.publish.lock` no se puede bloquear por

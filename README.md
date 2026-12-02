@@ -1,6 +1,6 @@
 # NeoDNS
 
-- **Versión:** 0.2.13
+- **Versión:** 0.2.14
 - **Novedades:** [CHANGELOG de la 0.2.3](CHANGELOG.md#023---2026-12-02) · [historial completo](CHANGELOG.md)
 - **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat y configuración del motor
 - **Aplicación NeoID:** `neodns` en la organización `homelab`

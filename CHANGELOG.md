@@ -6,6 +6,19 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.14] - 2026-12-02
+
+### Security
+
+- El estado confirmado se deriva del `current` real y exige manifiesto, firma,
+  hashes, secuencia, marcadores `verified`/`confirmed` y coherencia con el ancla.
+- El agente aborta el arranque si no puede garantizar la integridad del estado;
+  una instalación vacía sigue siendo bootstrap.
+- `rollback-to` publica una snapshot guardada mediante el flujo normal:
+  checkzone, checkconf, activación, reconfig, reload, verificación y confirmación.
+- Las releases nuevas guardan `snapshot.json` para permitir rollback verificado.
+- La recuperación repara un ancla retrasada tras una confirmación interrumpida.
+
 ## [0.2.13] - 2026-12-02
 
 ### Security
