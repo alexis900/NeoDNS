@@ -346,15 +346,15 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
   agente: sin marcadores firmados, la primera publicación tras la actualización
   no tendrá release anterior y perderá el rollback de esa release. La operación
   es idempotente y exige el manifiesto firmado y todos los hashes válidos.
-- El rollback manual se autoriza con `rollback-to`; exige la clave y un objetivo
-  firmado y confirmado, crea una release nueva con secuencia nueva y contenido
-  de la release origen, la marca `verified`/`confirmed` y conmuta `current`. La
-  release histórica no se modifica:
+- El rollback manual se ejecuta con `rollback-to`; requiere detener el agente,
+  lee la snapshot guardada de la release origen y la publica por el flujo normal
+  (validación BIND, activación, recarga, verificación y confirmación). Crea una
+  release nueva con secuencia nueva y no modifica la histórica. Solo funciona
+  con releases creadas desde 0.2.14, que incluyen `snapshot.json`.
 
   ```bash
   sudo -u '#65532' /usr/local/bin/neodns-bind-agent rollback-to \
-    --release /srv/neodns/zones/releases/<release> \
-    --key /etc/neodns/manifest.key
+    --release /srv/neodns/zones/releases/<release>
   ```
 
 - Una release activada sin `sequence` o con una secuencia fuera del manifiesto

@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{
-    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey, manual_rollback,
+    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
     migrate_legacy_manifest, migrate_marker, rotate_manifest_key,
 };
 use rand::RngCore as _;
@@ -308,30 +308,66 @@ fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
         .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))
 }
 
-fn rollback_to_command() -> Result<()> {
+async fn rollback_to_command() -> Result<()> {
     let mut release = None;
-    let mut key_path = None;
-    let mut at = None;
     let mut arguments = std::env::args().skip(2);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--release" => release = arguments.next(),
-            "--key" => key_path = arguments.next(),
-            "--at" => at = arguments.next(),
             other => anyhow::bail!("unknown rollback-to argument {other:?}"),
         }
     }
-    let (Some(release), Some(key_path)) = (release, key_path) else {
-        anyhow::bail!(
-            "usage: neodns-bind-agent rollback-to --release <dir> --key <path> [--at <rfc3339>]"
-        );
+    let Some(release) = release else {
+        anyhow::bail!("usage: neodns-bind-agent rollback-to --release <dir>");
     };
-    let key = read_signing_key(&key_path)?;
-    let at = at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    match manual_rollback(Path::new(&release), &key, &at)? {
-        Some(name) => println!("rollback release created: {name}"),
-        None => println!("rollback already active"),
+    let path = std::env::var("NEO_DNS_AGENT_CONFIG")
+        .unwrap_or_else(|_| "neodns-bind-agent.toml".to_owned());
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read agent configuration at {path}"))?;
+    let config: Config = toml::from_str(&raw).context("invalid agent TOML")?;
+    let agent = config.agent;
+    let token = std::fs::read_to_string(&agent.snapshot_token_file)
+        .with_context(|| {
+            format!(
+                "cannot read snapshot token at {}",
+                agent.snapshot_token_file
+            )
+        })?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        anyhow::bail!("snapshot token is empty");
     }
+    let (key, verifier) = load_manifest_keys(&agent)?;
+    let publisher = FilePublisher::new(
+        agent.zones_dir.as_str(),
+        agent.primary_ns.as_str(),
+        agent.admin_email.as_str(),
+    )
+    .with_manifest_keys(key, verifier)
+    .with_state_anchor(&agent.state_anchor_file);
+    let snapshot = publisher.read_snapshot(Path::new(&release))?;
+    let client = reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let base = validate_base_url(&agent.url, agent.allow_insecure_http)?;
+    let source_name = Path::new(&release)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("rollback source has no valid name"))?;
+    let at = chrono::Utc::now().to_rfc3339();
+    publish(
+        &client,
+        &base,
+        &token,
+        &agent,
+        &publisher,
+        &snapshot,
+        Some((source_name, &snapshot.version, &at)),
+    )
+    .await?;
+    println!("rollback published through the normal flow");
     Ok(())
 }
 
@@ -446,7 +482,7 @@ async fn main() -> Result<()> {
         Some("migrate-manifest") => return migrate_manifest(),
         Some("rotate-manifest") => return rotate_manifest(),
         Some("migrate-marker") => return migrate_marker_command(),
-        Some("rollback-to") => return rollback_to_command(),
+        Some("rollback-to") => return rollback_to_command().await,
         _ => {}
     }
     tracing_subscriber::fmt()
@@ -495,9 +531,7 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(15))
         .build()?;
     let base = validate_base_url(&agent.url, agent.allow_insecure_http)?;
-    if let Err(error) = recover_at_startup(&publisher, &agent).await {
-        warn!(error = %error, "cannot recover the previous publication at startup");
-    }
+    recover_at_startup(&publisher, &agent).await?;
     if let Err(error) = flush_pending_reports(&client, &base, &token, &agent).await {
         warn!(error = %error, "cannot flush pending publication reports");
     }
@@ -658,7 +692,7 @@ async fn sync(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let snapshot: Snapshot = response.json().await.context("invalid snapshot JSON")?;
-    publish(client, base, token, agent, publisher, &snapshot).await?;
+    publish(client, base, token, agent, publisher, &snapshot, None).await?;
     Ok(SyncOutcome::Updated(next_etag))
 }
 
@@ -670,6 +704,7 @@ async fn publish(
     agent: &AgentConfig,
     publisher: &FilePublisher,
     snapshot: &Snapshot,
+    rollback: Option<(&str, &str, &str)>,
 ) -> Result<()> {
     let locked = publisher
         .locked()
@@ -706,6 +741,13 @@ async fn publish(
         }
     };
 
+    if let Some((source, source_version, at)) = rollback
+        && let Err(error) = locked.annotate_rollback(&pending, source, source_version, at)
+    {
+        let _ = locked.discard(&pending);
+        report_generic_failure(client, base, token, agent, snapshot).await;
+        return Err(error).context("cannot annotate the rollback release");
+    }
     if let Err(error) = write_named_conf(&locked, &pending, agent, snapshot) {
         let _ = locked.discard(&pending);
         report_generic_failure(client, base, token, agent, snapshot).await;
@@ -2196,6 +2238,7 @@ mod tests {
             &agent,
             &publisher,
             &snapshot,
+            None,
         )
         .await
         .expect_err("duplicate zones must fail");
