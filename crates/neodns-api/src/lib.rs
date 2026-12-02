@@ -5,6 +5,7 @@ pub mod dto;
 pub mod error;
 pub mod openapi;
 pub mod publications;
+pub mod rate_limit;
 pub mod records;
 pub mod routes;
 pub mod service_auth;
@@ -17,4 +18,4 @@ pub mod zones;
 
 pub use error::ApiError;
 pub use routes::router;
-pub use state::{ApiConfig, AppState, ControlOrganization};
+pub use state::{ApiConfig, AppState, ControlOrganization, RateLimitConfig};

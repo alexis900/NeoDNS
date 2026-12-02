@@ -13,7 +13,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
-use crate::{auth, publications, records, services, settings, snapshot, system, zones};
+use crate::{auth, publications, rate_limit, records, services, settings, snapshot, system, zones};
 
 /// Builds the complete router.
 pub fn router(state: AppState) -> Router {
@@ -69,6 +69,10 @@ pub fn router(state: AppState) -> Router {
                     path = %request.uri().path()
                 )
             },
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::enforce,
         ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)

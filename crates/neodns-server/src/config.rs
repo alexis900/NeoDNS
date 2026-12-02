@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use neodns_api::{ApiConfig, ControlOrganization};
+use neodns_api::{ApiConfig, ControlOrganization, RateLimitConfig};
 use serde::Deserialize;
 use url::Url;
 use uuid::Uuid;
@@ -28,6 +28,9 @@ pub struct Config {
     /// Local sessions.
     #[serde(default)]
     pub sessions: SessionConfig,
+    /// Login and API rate limits.
+    #[serde(default)]
+    pub rate_limit: RateLimitSettings,
     /// DNS publishing service credentials.
     #[serde(default)]
     pub dns: DnsConfig,
@@ -202,6 +205,9 @@ pub struct SessionConfig {
     pub key_file: Option<String>,
     /// Absolute lifetime in hours.
     pub ttl_hours: i64,
+    /// Seconds between UserInfo revalidations. `0` disables them.
+    #[serde(default = "default_revalidate_seconds")]
+    pub revalidate_seconds: i64,
 }
 
 impl Default for SessionConfig {
@@ -210,8 +216,53 @@ impl Default for SessionConfig {
             key: None,
             key_file: None,
             ttl_hours: 12,
+            revalidate_seconds: default_revalidate_seconds(),
         }
     }
+}
+
+fn default_revalidate_seconds() -> i64 {
+    30
+}
+
+/// Login and API rate limits.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RateLimitSettings {
+    /// Whether the limiter is active.
+    #[serde(default = "default_rate_limit_enabled")]
+    pub enabled: bool,
+    /// Login and callback requests allowed per client and minute.
+    #[serde(default = "default_login_rate_limit")]
+    pub login_per_minute: u32,
+    /// Remaining `/v1/` requests allowed per client and minute.
+    #[serde(default = "default_api_rate_limit")]
+    pub api_per_minute: u32,
+    /// Trust the last `X-Forwarded-For` entry. Required behind a TLS proxy.
+    #[serde(default)]
+    pub trust_forwarded_for: bool,
+}
+
+impl Default for RateLimitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_rate_limit_enabled(),
+            login_per_minute: default_login_rate_limit(),
+            api_per_minute: default_api_rate_limit(),
+            trust_forwarded_for: false,
+        }
+    }
+}
+
+fn default_rate_limit_enabled() -> bool {
+    true
+}
+
+fn default_login_rate_limit() -> u32 {
+    20
+}
+
+fn default_api_rate_limit() -> u32 {
+    600
 }
 
 /// Logging configuration.
@@ -243,6 +294,7 @@ impl Config {
                 oidc: OidcConfig::default(),
                 control: ControlConfig::default(),
                 sessions: SessionConfig::default(),
+                rate_limit: RateLimitSettings::default(),
                 dns: DnsConfig::default(),
                 logging: LoggingConfig::default(),
             }
@@ -283,6 +335,27 @@ impl Config {
         if let Some(value) = secret_from_env("NEO_DNS_SESSION_KEY")? {
             self.sessions.key = Some(value);
         }
+        if let Ok(value) = std::env::var("NEO_DNS_SESSION_REVALIDATE_SECONDS")
+            && let Ok(seconds) = value.trim().parse::<i64>()
+        {
+            self.sessions.revalidate_seconds = seconds;
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_RATE_LIMIT_ENABLED") {
+            self.rate_limit.enabled = matches!(value.as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_LOGIN_RATE_LIMIT")
+            && let Ok(limit) = value.trim().parse::<u32>()
+        {
+            self.rate_limit.login_per_minute = limit;
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_API_RATE_LIMIT")
+            && let Ok(limit) = value.trim().parse::<u32>()
+        {
+            self.rate_limit.api_per_minute = limit;
+        }
+        if let Ok(value) = std::env::var("NEO_DNS_TRUST_FORWARDED_FOR") {
+            self.rate_limit.trust_forwarded_for = matches!(value.as_str(), "1" | "true" | "yes");
+        }
         if let Some(value) = secret_from_env("NEO_DNS_SNAPSHOT_TOKEN")? {
             self.dns.snapshot_token = Some(value);
         }
@@ -322,46 +395,71 @@ impl Config {
         if !(1..=720).contains(&self.sessions.ttl_hours) {
             anyhow::bail!("sessions.ttl_hours must be between 1 and 720");
         }
+        if !(0..=3600).contains(&self.sessions.revalidate_seconds) {
+            anyhow::bail!("sessions.revalidate_seconds must be between 0 and 3600");
+        }
+        if self.rate_limit.enabled
+            && (self.rate_limit.login_per_minute == 0 || self.rate_limit.api_per_minute == 0)
+        {
+            anyhow::bail!("rate_limit budgets must be positive when the limiter is enabled");
+        }
         let production = std::env::var("NEO_DNS_ENV")
             .map(|value| value.eq_ignore_ascii_case("production"))
             .unwrap_or(false);
         if production {
-            if issuer.scheme() != "https" || redirect.scheme() != "https" {
-                anyhow::bail!("production requires HTTPS issuer and redirect URI");
-            }
-            if !self.server.cookie_secure {
-                anyhow::bail!("production requires server.cookie_secure = true");
-            }
-            if Url::parse(&self.server.public_url)
-                .map(|url| url.scheme() != "https")
-                .unwrap_or(true)
-            {
-                anyhow::bail!("production requires an HTTPS public_url");
-            }
-            if self.oidc.organization.as_deref().unwrap_or("").is_empty() {
-                anyhow::bail!("production requires oidc.organization");
-            }
-            if self.oidc_organization_id()?.is_none() {
-                anyhow::bail!(
-                    "production requires oidc.organization_id so login restrictions use a stable id"
-                );
-            }
-            if self.control_organization()?.is_none() {
-                anyhow::bail!(
-                    "production requires control.organization_id; global operations fail closed without it"
-                );
-            }
-            if self.client_secret()?.is_none() {
-                anyhow::bail!(
-                    "production requires a confidential client (oidc.client_secret or client_secret_file)"
-                );
-            }
-            if self.snapshot_token()?.is_none() {
-                anyhow::bail!("production requires dns.snapshot_token or dns.snapshot_token_file");
-            }
+            self.validate_production(&issuer, &redirect)?;
         }
         let _ = self.session_key()?;
         let _ = self.snapshot_token()?;
+        self.validate_organization_consistency()
+    }
+
+    fn validate_production(&self, issuer: &Url, redirect: &Url) -> Result<()> {
+        if issuer.scheme() != "https" || redirect.scheme() != "https" {
+            anyhow::bail!("production requires HTTPS issuer and redirect URI");
+        }
+        if !self.server.cookie_secure {
+            anyhow::bail!("production requires server.cookie_secure = true");
+        }
+        if Url::parse(&self.server.public_url)
+            .map(|url| url.scheme() != "https")
+            .unwrap_or(true)
+        {
+            anyhow::bail!("production requires an HTTPS public_url");
+        }
+        if self.oidc.organization.as_deref().unwrap_or("").is_empty() {
+            anyhow::bail!("production requires oidc.organization");
+        }
+        if self.oidc_organization_id()?.is_none() {
+            anyhow::bail!(
+                "production requires oidc.organization_id so login restrictions use a stable id"
+            );
+        }
+        if self.control_organization()?.is_none() {
+            anyhow::bail!(
+                "production requires control.organization_id; global operations fail closed without it"
+            );
+        }
+        if self.client_secret()?.is_none() {
+            anyhow::bail!(
+                "production requires a confidential client (oidc.client_secret or client_secret_file)"
+            );
+        }
+        if self.snapshot_token()?.is_none() {
+            anyhow::bail!("production requires dns.snapshot_token or dns.snapshot_token_file");
+        }
+        if !self.rate_limit.enabled {
+            anyhow::bail!("production requires rate_limit.enabled = true");
+        }
+        if self.sessions.revalidate_seconds == 0 {
+            anyhow::bail!(
+                "production requires sessions.revalidate_seconds > 0 so revocation is not deferred"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_organization_consistency(&self) -> Result<()> {
         let control = self.control_organization()?;
         let oidc_id = self.oidc_organization_id()?;
         if let (Some(control), Some(oidc_id)) = (&control, oidc_id)
@@ -485,6 +583,12 @@ impl Config {
             post_login_redirect: self.server.post_login_redirect.clone(),
             session_ttl_seconds: self.sessions.ttl_hours * 3600,
             body_limit: self.server.body_limit,
+            rate_limit: RateLimitConfig {
+                enabled: self.rate_limit.enabled,
+                login_per_minute: self.rate_limit.login_per_minute,
+                api_per_minute: self.rate_limit.api_per_minute,
+                trust_forwarded_for: self.rate_limit.trust_forwarded_for,
+            },
         })
     }
 
@@ -545,7 +649,9 @@ mod tests {
                 key: Some(STANDARD.encode([7_u8; 32])),
                 key_file: None,
                 ttl_hours: 12,
+                revalidate_seconds: 30,
             },
+            rate_limit: RateLimitSettings::default(),
             dns: DnsConfig::default(),
             logging: LoggingConfig::default(),
         }

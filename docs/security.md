@@ -11,7 +11,7 @@
 - **La red** debe servir la consola por HTTPS. En producción la configuración
   falla si el issuer, la redirect URI o `public_url` no son HTTPS.
 
-## Controles de la 0.2
+## Controles
 
 | Control | Implementación |
 |---|---|
@@ -24,6 +24,8 @@
 | CSRF | Doble envío `neodns_csrf` + `X-CSRF-Token` en métodos mutantes |
 | Tokens en reposo | AES-256-GCM con AAD = id de sesión |
 | Renovación | Refresh token rotado por NeoID; se revalida UserInfo |
+| Revalidación | UserInfo cada `sessions.revalidate_seconds`; un `401` revoca la sesión |
+| Rate limiting | Ventana fija por IP en login y API; `429` con `Retry-After` |
 | Logout | Revoca sesión local y refresh token; `end_session` con `id_token_hint` |
 | Aislamiento | Toda consulta filtra por `organization_id` de la sesión |
 | Auditoría | Append-only por trigger; escritura en la misma transacción |
@@ -102,12 +104,21 @@
 - Rota el token como cualquier secreto: nuevo valor, reinicio y retirada del
   anterior.
 
-## Límites conocidos de la 0.2
+## Límites conocidos
 
-- **Revocación diferida:** la sesión local no consulta NeoID en cada petición.
-  Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
-  local hasta que caduque el access token (10 minutos por defecto) y falle la
-  renovación. La 0.2 puede añadir revalidación por UserInfo o introspección.
+- **Revocación acotada por la revalidación:** la sesión local consulta UserInfo
+  cada `sessions.revalidate_seconds` (30 s por defecto) y no en cada petición.
+  Una revocación en NeoID deja de ser efectiva en ese intervalo. Si el proveedor
+  no responde, la revalidación es fail-open durante un intervalo (se registra el
+  intento para no saturar NeoID) y la sesión sigue limitada por su caducidad
+  absoluta y por el logout local. `sessions.revalidate_seconds = 0` desactiva la
+  revalidación, pero producción lo rechaza.
+- **Rate limiting en proceso:** el límite de login (`rate_limit.login_per_minute`)
+  y el del resto de la API (`rate_limit.api_per_minute`) es una ventana fija de
+  60 s en memoria, por IP de cliente. Protege una instancia; un despliegue con
+  varias réplicas necesita un almacén compartido. Detrás del proxy hay que
+  activar `rate_limit.trust_forwarded_for` para usar la IP real (la última
+  entrada de `X-Forwarded-For`).
 - **Verificación de contenido:** con `content_verification = "rndc"` (por
   defecto) el agente comprueba el serial SOA cargado, la ausencia de zonas
   eliminadas y los hashes del manifiesto (zonas y `named.conf`). Con
@@ -206,11 +217,11 @@
   confirma con `ack_refresh_seq`. Un reinicio o una respuesta perdida provocan
   una reaplicación idempotente, no una pérdida silenciosa.
 - **Restricción de login no retroactiva:** endurecer `oidc.organization_id` no
-  revoca sesiones ya emitidas de otras organizaciones; siguen vigentes hasta que
-  caduquen (12 h por defecto) o se revoquen en NeoID. No concede administración
-  global, que depende de `control.organization_id`.
-- **Sin rate limiting:** el login y la API no tienen throttling propio; debe
-  aplicarse en el proxy o en NeoID. La 0.2 añadirá límites por IP y sesión.
+  revoca de inmediato las sesiones ya emitidas de otras organizaciones. Si su
+  UserInfo sigue devolviendo el `org_id` anterior, la revalidación las revoca en
+  el siguiente intervalo; mientras tanto siguen vigentes hasta su caducidad
+  (12 h por defecto). No concede administración global, que depende de
+  `control.organization_id`.
 - **Sin cadena de hashes:** `audit_events` es append-only por trigger, pero no
   tiene todavía cadena SHA-256 verificable.
 - **Sin rotación de la clave de sesión:** cambiar `sessions.key` invalida todas

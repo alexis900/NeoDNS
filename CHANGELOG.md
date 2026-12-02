@@ -6,6 +6,22 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Security
+
+- Rate limiting por IP en login, callback y resto de `/v1/`: ventana fija de
+  60 s, `429` con `Retry-After`, `/healthz` excluido y soporte opcional de
+  `X-Forwarded-For` detrás de un proxy.
+- Revalidación de sesión con UserInfo cada `sessions.revalidate_seconds` (30 s
+  por defecto): actualiza permisos, `aal`, `amr`, nombre y correo, y revoca la
+  sesión local si NeoID responde `401`/`403`. Un fallo transitorio del proveedor
+  se reintenta en el siguiente intervalo sin revocar la sesión.
+- Producción exige `rate_limit.enabled = true` y
+  `sessions.revalidate_seconds > 0`.
+
+### Added
+
+- Migración `0010_session_revalidation.sql` con `auth_sessions.revalidated_at`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Changed
