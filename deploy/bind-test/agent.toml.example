@@ -5,6 +5,8 @@ snapshot_token_file = "/run/secrets/snapshot_token"
 # Ed25519 keys for signed release manifests; never inside zones_dir.
 manifest_key_file = "/run/secrets/manifest.key"
 manifest_public_key_file = "/run/secrets/manifest.pub"
+# Monotonic anchor outside /zones.
+state_anchor_file = "/var/lib/neodns/state.anchor"
 engine = "bind"
 zones_dir = "/zones"
 # Path where BIND sees the same volume. It defaults to zones_dir.

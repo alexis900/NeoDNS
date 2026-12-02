@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{
-    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
+    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey, manual_rollback,
     migrate_legacy_manifest, migrate_marker, rotate_manifest_key,
 };
 use rand::RngCore as _;
@@ -70,6 +70,9 @@ struct AgentConfig {
     /// Public key used as the signature trust anchor. It must match the
     /// private key and lives outside `zones_dir`.
     manifest_public_key_file: String,
+    /// Monotonic anchor outside the publication store.
+    #[serde(default = "default_state_anchor")]
+    state_anchor_file: String,
     #[serde(default = "default_content_verification")]
     content_verification: String,
     #[serde(default = "default_dig")]
@@ -111,6 +114,10 @@ fn default_checkzone() -> String {
 
 fn default_checkconf() -> String {
     "/usr/bin/named-checkconf".to_owned()
+}
+
+fn default_state_anchor() -> String {
+    "/var/lib/neodns/state.anchor".to_owned()
 }
 
 fn default_content_verification() -> String {
@@ -301,6 +308,26 @@ fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
         .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))
 }
 
+fn rollback_to_command() -> Result<()> {
+    let mut release = None;
+    let mut key_path = None;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--release" => release = arguments.next(),
+            "--key" => key_path = arguments.next(),
+            other => anyhow::bail!("unknown rollback-to argument {other:?}"),
+        }
+    }
+    let (Some(release), Some(key_path)) = (release, key_path) else {
+        anyhow::bail!("usage: neodns-bind-agent rollback-to --release <dir> --key <path>");
+    };
+    let key = read_signing_key(&key_path)?;
+    manual_rollback(Path::new(&release), &key)?;
+    println!("rollback authorized");
+    Ok(())
+}
+
 fn migrate_marker_command() -> Result<()> {
     let mut release = None;
     let mut marker = None;
@@ -405,12 +432,14 @@ fn write_key_file(path: &str, contents: &str, mode: u32) -> Result<()> {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("keygen") => return keygen(),
         Some("migrate-manifest") => return migrate_manifest(),
         Some("rotate-manifest") => return rotate_manifest(),
         Some("migrate-marker") => return migrate_marker_command(),
+        Some("rollback-to") => return rollback_to_command(),
         _ => {}
     }
     tracing_subscriber::fmt()
@@ -452,7 +481,8 @@ async fn main() -> Result<()> {
         agent.primary_ns.as_str(),
         agent.admin_email.as_str(),
     )
-    .with_manifest_keys(key, verifier);
+    .with_manifest_keys(key, verifier)
+    .with_state_anchor(&agent.state_anchor_file);
     let client = reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -468,8 +498,27 @@ async fn main() -> Result<()> {
     let mut refresh_pending: Option<i64> = None;
     let mut refresh_ack: Option<i64> = None;
     let mut sync_failed;
+    #[cfg(unix)]
+    let reload_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::Ordering;
+        use tokio::signal::unix::{SignalKind, signal};
+        let reload_requested = reload_requested.clone();
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::spawn(async move {
+            if hangup.recv().await.is_some() {
+                reload_requested.store(true, Ordering::SeqCst);
+            }
+        });
+    }
 
     loop {
+        #[cfg(unix)]
+        if reload_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            info!("SIGHUP received; exiting so the supervisor reloads keys");
+            break;
+        }
         sync_failed = false;
         match heartbeat(&client, &base, &token, &agent, refresh_ack).await {
             Ok(response) => {
@@ -1831,7 +1880,8 @@ mod tests {
     #[test]
     fn named_conf_is_engine_neutral_and_release_specific() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let snapshot = single_zone_snapshot();
         let locked = publisher.locked().unwrap();
         let pending = locked.stage(&snapshot).unwrap();
@@ -1854,7 +1904,8 @@ mod tests {
     #[test]
     fn renders_forwarders_and_defaults() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let mut snapshot = single_zone_snapshot();
         let locked = publisher.locked().unwrap();
         let pending = locked.stage(&snapshot).unwrap();
@@ -1950,6 +2001,7 @@ mod tests {
             rndc_key_file: "/tmp/rndc.key".to_owned(),
             manifest_key_file: "/tmp/manifest.key".to_owned(),
             manifest_public_key_file: "/tmp/manifest.pub".to_owned(),
+            state_anchor_file: "/tmp/state.anchor".to_owned(),
             content_verification: "rndc".to_owned(),
             dig_binary: "/usr/bin/dig".to_owned(),
             dns_server: "127.0.0.1".to_owned(),
@@ -2017,7 +2069,8 @@ mod tests {
 
     fn candidate() -> (tempfile::TempDir, Snapshot, PendingRelease, AgentConfig) {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let snapshot = single_zone_snapshot();
         let locked = publisher.locked().unwrap();
         let pending = locked.stage(&snapshot).unwrap();
@@ -2090,7 +2143,8 @@ mod tests {
     async fn cross_tenant_identifiers_are_not_sent_in_publication_errors() {
         let (base, captured) = capture_server().await;
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let mut snapshot = single_zone_snapshot();
         let mut duplicate = snapshot.zones[0].clone();
         duplicate.id = uuid::Uuid::now_v7();
@@ -2123,7 +2177,8 @@ mod tests {
     #[tokio::test]
     async fn fast_path_reconfigures_bind_when_the_serial_no_longer_matches() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let locked = publisher.locked().unwrap();
         let snapshot = single_zone_snapshot();
         let pending = locked.stage(&snapshot).unwrap();
@@ -2288,7 +2343,8 @@ exit 0"#,
     #[tokio::test]
     async fn persistent_fast_path_mismatch_is_reported_as_failure() {
         let directory = tempfile::tempdir().unwrap();
-        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
+        let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example")
+            .with_insecure_legacy_markers();
         let locked = publisher.locked().unwrap();
         let snapshot = single_zone_snapshot();
         let pending = locked.stage(&snapshot).unwrap();

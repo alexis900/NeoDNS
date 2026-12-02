@@ -15,6 +15,7 @@
 *.pem
 .DS_Store
 /deploy/bind-test/zones/options.conf
+/deploy/bind-test/state/
 /deploy/bind-test/zones/releases/
 /deploy/bind-test/zones/current
 /deploy/bind-test/zones/current.conf
