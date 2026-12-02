@@ -34,4 +34,6 @@ command_timeout_seconds = 30
 # Only for local development; HTTPS is required by default.
 allow_insecure_http = false
 interval_seconds = 15
+# rndc status + zonestatus reporting interval (seconds).
+status_interval_seconds = 300
 once = false

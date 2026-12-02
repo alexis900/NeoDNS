@@ -2,10 +2,13 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::audit::{self, AuditEvent};
 use crate::error::{DomainError, Result};
+use crate::model::Actor;
 
 /// Registered engine agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +21,93 @@ pub struct AgentStatus {
     pub last_seen_at: DateTime<Utc>,
     /// Whether a refresh was requested.
     pub refresh_requested: bool,
+}
+
+/// Status reported by the DNS engine agent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineStatusReport {
+    /// When the agent collected the status.
+    pub collected_at: DateTime<Utc>,
+    /// Engine version, when it can be parsed.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Raw `rndc status` output, truncated by the agent.
+    #[serde(default)]
+    pub raw: Option<String>,
+    /// Uptime parsed from `rndc status`, in seconds.
+    #[serde(default)]
+    pub uptime_seconds: Option<u64>,
+    /// Last reconfiguration reported by BIND.
+    #[serde(default)]
+    pub last_reload_at: Option<DateTime<Utc>>,
+    /// Serial currently served per zone.
+    #[serde(default)]
+    pub zones: Vec<EngineZoneStatus>,
+}
+
+/// Serial served by the engine for one zone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineZoneStatus {
+    /// Absolute zone name.
+    pub name: String,
+    /// Serial reported by the engine.
+    #[serde(default)]
+    pub serial: Option<u32>,
+}
+
+/// Engine state kept by the server: agent, reported status and freeze flag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineState {
+    /// Engine key.
+    pub engine: String,
+    /// Agent version.
+    pub agent_version: Option<String>,
+    /// Last heartbeat.
+    pub last_seen_at: DateTime<Utc>,
+    /// Last reported status.
+    pub status: Option<EngineStatusReport>,
+    /// When the status was received.
+    pub status_updated_at: Option<DateTime<Utc>>,
+    /// Freeze marker.
+    pub frozen_at: Option<DateTime<Utc>>,
+    /// Freeze reason.
+    pub freeze_reason: Option<String>,
+}
+
+/// Command delivered to an engine agent through the heartbeat channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCommand {
+    /// Command id.
+    pub id: Uuid,
+    /// `rollback`, `reload` or `notify`.
+    pub kind: String,
+    /// Command-specific payload.
+    pub payload: serde_json::Value,
+}
+
+/// Command as stored in the server, including its lifecycle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCommandRecord {
+    /// Command id.
+    pub id: Uuid,
+    /// Command kind.
+    pub kind: String,
+    /// Command payload.
+    pub payload: serde_json::Value,
+    /// `pending`, `running`, `done` or `failed`.
+    pub state: String,
+    /// Requesting subject.
+    pub requested_by: Option<Uuid>,
+    /// Requesting email.
+    pub requested_email: Option<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// Claim time.
+    pub claimed_at: Option<DateTime<Utc>>,
+    /// Completion time.
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Result detail.
+    pub result: Option<String>,
 }
 
 /// Current per-zone publication row.
@@ -222,6 +312,7 @@ impl PublicationService {
     ///
     /// The read and the clear happen in one statement so a concurrent
     /// `request_refresh` cannot be lost between them.
+    #[allow(clippy::too_many_lines)]
     pub async fn heartbeat(
         &self,
         engine: &str,
@@ -229,6 +320,7 @@ impl PublicationService {
         acknowledge: Option<i64>,
         confirmed_sequence: Option<u64>,
         confirmed_release: Option<&str>,
+        status: Option<&EngineStatusReport>,
     ) -> Result<(Option<i64>, bool, u64)> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -246,6 +338,20 @@ impl PublicationService {
         .bind(agent_version)
         .execute(&mut *tx)
         .await?;
+        if let Some(status) = status {
+            let payload = serde_json::to_value(status).map_err(|error| {
+                DomainError::validation(format!("invalid engine status: {error}"))
+            })?;
+            sqlx::query(
+                "UPDATE dns_agents
+                    SET status = $2, status_updated_at = now(), updated_at = now()
+                  WHERE engine = $1",
+            )
+            .bind(engine)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await?;
+        }
         let (floor, stored_release): (i64, Option<String>) = sqlx::query_as(
             "SELECT max_confirmed_sequence, max_confirmed_release
                FROM dns_agents WHERE engine = $1 FOR UPDATE",
@@ -357,6 +463,298 @@ impl PublicationService {
             })
         })
         .transpose()
+    }
+
+    /// Returns the agent status and freeze state for an engine.
+    pub async fn engine_state(&self, engine: &str) -> Result<Option<EngineState>> {
+        let row = sqlx::query(
+            "SELECT engine, agent_version, last_seen_at, status, status_updated_at,
+                    frozen_at, freeze_reason
+               FROM dns_agents
+              WHERE engine = $1",
+        )
+        .bind(engine)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let status: Option<serde_json::Value> = row.try_get("status")?;
+            Ok(EngineState {
+                engine: row.try_get("engine")?,
+                agent_version: row.try_get("agent_version")?,
+                last_seen_at: row.try_get("last_seen_at")?,
+                status: status.and_then(|value| serde_json::from_value(value).ok()),
+                status_updated_at: row.try_get("status_updated_at")?,
+                frozen_at: row.try_get("frozen_at")?,
+                freeze_reason: row.try_get("freeze_reason")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Whether the engine is frozen and must not receive new snapshots.
+    pub async fn is_frozen(&self, engine: &str) -> Result<bool> {
+        let frozen: Option<bool> =
+            sqlx::query_scalar("SELECT frozen_at IS NOT NULL FROM dns_agents WHERE engine = $1")
+                .bind(engine)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(frozen.unwrap_or(false))
+    }
+
+    /// Freezes publication for an engine.
+    pub async fn freeze(
+        &self,
+        engine: &str,
+        reason: &str,
+        organization_id: Uuid,
+        organization_slug: &str,
+        actor: &Actor,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO dns_agents (
+                engine, agent_version, last_seen_at, refresh_requested_at,
+                refresh_request_seq, refresh_consumed_seq, created_at, updated_at,
+                frozen_at, frozen_by, freeze_reason
+             )
+             VALUES ($1, NULL, now(), NULL, 0, 0, now(), now(), now(), $2, $3)
+             ON CONFLICT (engine) DO UPDATE
+                SET frozen_at = now(),
+                    frozen_by = EXCLUDED.frozen_by,
+                    freeze_reason = EXCLUDED.freeze_reason,
+                    updated_at = now()",
+        )
+        .bind(engine)
+        .bind(actor.id)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+        audit::insert(
+            &mut tx,
+            &AuditEvent::now(
+                organization_id,
+                organization_slug,
+                "dns.engine.frozen",
+                "dns_agent",
+                Some(engine.to_owned()),
+            )
+            .with_actor(actor.id, actor.email.clone())
+            .with_details(json!({ "reason": reason })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Resumes publication for an engine.
+    pub async fn resume(
+        &self,
+        engine: &str,
+        organization_id: Uuid,
+        organization_slug: &str,
+        actor: &Actor,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE dns_agents
+                SET frozen_at = NULL, frozen_by = NULL, freeze_reason = NULL,
+                    updated_at = now()
+              WHERE engine = $1",
+        )
+        .bind(engine)
+        .execute(&mut *tx)
+        .await?;
+        audit::insert(
+            &mut tx,
+            &AuditEvent::now(
+                organization_id,
+                organization_slug,
+                "dns.engine.resumed",
+                "dns_agent",
+                Some(engine.to_owned()),
+            )
+            .with_actor(actor.id, actor.email.clone()),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enqueues a one-shot command for the engine agent.
+    pub async fn enqueue_command(
+        &self,
+        engine: &str,
+        kind: &str,
+        payload: serde_json::Value,
+        organization_id: Uuid,
+        organization_slug: &str,
+        actor: &Actor,
+    ) -> Result<Uuid> {
+        if !matches!(kind, "rollback" | "reload" | "notify" | "validate") {
+            return Err(DomainError::validation(format!(
+                "unsupported agent command {kind:?}"
+            )));
+        }
+        let id = Uuid::now_v7();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO dns_agent_commands (
+                id, engine, kind, payload, state, requested_by, requested_email
+             ) VALUES ($1, $2, $3, $4, 'pending', $5, $6)",
+        )
+        .bind(id)
+        .bind(engine)
+        .bind(kind)
+        .bind(&payload)
+        .bind(actor.id)
+        .bind(&actor.email)
+        .execute(&mut *tx)
+        .await?;
+        audit::insert(
+            &mut tx,
+            &AuditEvent::now(
+                organization_id,
+                organization_slug,
+                "dns.agent.command",
+                "dns_agent_command",
+                Some(id.to_string()),
+            )
+            .with_actor(actor.id, actor.email.clone())
+            .with_details(json!({ "engine": engine, "kind": kind, "payload": payload })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Claims the oldest pending command for an agent.
+    ///
+    /// A command left `running` by a dead agent is retried after ten minutes;
+    /// every supported command is idempotent on the agent side.
+    pub async fn claim_command(&self, engine: &str) -> Result<Option<AgentCommand>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE dns_agent_commands
+                SET state = 'pending', claimed_at = NULL
+              WHERE engine = $1 AND state = 'running'
+                AND claimed_at < now() - interval '10 minutes'",
+        )
+        .bind(engine)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "UPDATE dns_agent_commands
+                SET state = 'running', claimed_at = now()
+              WHERE id = (
+                    SELECT id FROM dns_agent_commands
+                     WHERE engine = $1 AND state = 'pending'
+                     ORDER BY created_at
+                     LIMIT 1
+                     FOR UPDATE SKIP LOCKED
+              )
+          RETURNING id, kind, payload",
+        )
+        .bind(engine)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.map(|row| {
+            Ok(AgentCommand {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                payload: row.try_get("payload")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Records the result of a command executed by the agent.
+    pub async fn finish_command(
+        &self,
+        engine: &str,
+        id: Uuid,
+        success: bool,
+        result: &str,
+    ) -> Result<()> {
+        let state = if success { "done" } else { "failed" };
+        let result: String = result.chars().take(4000).collect();
+        let updated = sqlx::query(
+            "UPDATE dns_agent_commands
+                SET state = $3, result = $4, completed_at = now()
+              WHERE engine = $1 AND id = $2 AND state = 'running'",
+        )
+        .bind(engine)
+        .bind(id)
+        .bind(state)
+        .bind(result)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Err(DomainError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Returns one command of one engine.
+    pub async fn command(&self, engine: &str, id: Uuid) -> Result<Option<AgentCommandRecord>> {
+        let row = sqlx::query(
+            "SELECT id, kind, payload, state, requested_by, requested_email,
+                    created_at, claimed_at, completed_at, result
+               FROM dns_agent_commands
+              WHERE engine = $1 AND id = $2",
+        )
+        .bind(engine)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(AgentCommandRecord {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                payload: row.try_get("payload")?,
+                state: row.try_get("state")?,
+                requested_by: row.try_get("requested_by")?,
+                requested_email: row.try_get("requested_email")?,
+                created_at: row.try_get("created_at")?,
+                claimed_at: row.try_get("claimed_at")?,
+                completed_at: row.try_get("completed_at")?,
+                result: row.try_get("result")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Lists recent commands for an engine.
+    pub async fn commands(&self, engine: &str, limit: i64) -> Result<Vec<AgentCommandRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, payload, state, requested_by, requested_email,
+                    created_at, claimed_at, completed_at, result
+               FROM dns_agent_commands
+              WHERE engine = $1
+              ORDER BY created_at DESC
+              LIMIT $2",
+        )
+        .bind(engine)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(AgentCommandRecord {
+                    id: row.try_get("id")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    state: row.try_get("state")?,
+                    requested_by: row.try_get("requested_by")?,
+                    requested_email: row.try_get("requested_email")?,
+                    created_at: row.try_get("created_at")?,
+                    claimed_at: row.try_get("claimed_at")?,
+                    completed_at: row.try_get("completed_at")?,
+                    result: row.try_get("result")?,
+                })
+            })
+            .collect()
     }
 
     /// Lists the current publication status per zone for one engine.

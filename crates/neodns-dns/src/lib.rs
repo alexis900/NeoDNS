@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod axfr;
+mod bind_conf;
 mod manifest;
 mod markers;
 mod migration;
@@ -35,6 +36,7 @@ mod recovery;
 mod release;
 mod render;
 pub use axfr::{ZoneRdata, ZoneRecord, canonical_zone_records};
+pub use bind_conf::{BindConf, render_named_conf, safe_acl, safe_path, safe_value};
 #[cfg(test)]
 use manifest::release_is_valid;
 use manifest::{
@@ -480,6 +482,17 @@ impl FilePublisher {
         release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
     }
 
+    /// Returns the snapshot of the confirmed active release.
+    ///
+    /// The agent uses it to report the serial BIND should be serving without
+    /// keeping the last snapshot in memory across restarts.
+    pub fn active_snapshot(&self) -> PublishResult<Option<Snapshot>> {
+        let Some((_name, directory)) = self.current_release()? else {
+            return Ok(None);
+        };
+        self.read_snapshot(&directory).map(Some)
+    }
+
     /// Reads a verified and confirmed release snapshot for rollback.
     pub fn read_snapshot(&self, directory: &Path) -> PublishResult<Snapshot> {
         if directory.parent() != Some(self.root.join(RELEASES).as_path()) {
@@ -913,6 +926,15 @@ impl FilePublisher {
             ));
         }
         Ok(())
+    }
+
+    /// Renders one zone file exactly as `stage` would write it.
+    ///
+    /// Used by the control plane to preview a publication without touching the
+    /// store; the output includes the synthetic SOA and apex NS records.
+    #[must_use]
+    pub fn render_zone(&self, zone: &SnapshotZone) -> String {
+        self.render(zone)
     }
 
     fn render(&self, zone: &SnapshotZone) -> String {
@@ -2693,6 +2715,27 @@ mod tests {
             Some("0123456789abcdef")
         );
         publisher.discard(&second).unwrap();
+    }
+
+    #[test]
+    fn previous_confirmed_release_skips_the_active_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        assert!(publisher.previous_confirmed_release().unwrap().is_none());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let first_activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&first_activation).unwrap();
+        assert!(publisher.previous_confirmed_release().unwrap().is_none());
+
+        let second = publisher
+            .stage(&snapshot_with_version("aaaaaaaaaaaaaaaa"))
+            .unwrap();
+        let second_activation = publisher.activate(&second).unwrap();
+        publisher.confirm(&second_activation).unwrap();
+        assert_eq!(
+            publisher.previous_confirmed_release().unwrap().as_deref(),
+            Some(first_activation.release_name.as_str())
+        );
     }
 
     #[test]

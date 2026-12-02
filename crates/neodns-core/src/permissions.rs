@@ -27,13 +27,15 @@ pub enum Permission {
     PublicationRead,
     /// Ask the engine agent to reapply the snapshot.
     PublicationRetry,
+    /// Freeze, resume and control the engine agent.
+    PublicationControl,
     /// Advanced application administration.
     Admin,
 }
 
 impl Permission {
-    /// Every permission understood by NeoDNS 0.2.
-    pub const ALL: [Self; 10] = [
+    /// Every permission understood by NeoDNS.
+    pub const ALL: [Self; 11] = [
         Self::ZoneRead,
         Self::ZoneWrite,
         Self::RecordRead,
@@ -43,6 +45,7 @@ impl Permission {
         Self::ServicesRead,
         Self::PublicationRead,
         Self::PublicationRetry,
+        Self::PublicationControl,
         Self::Admin,
     ];
 
@@ -59,6 +62,7 @@ impl Permission {
             Self::ServicesRead => "neodns.services.read",
             Self::PublicationRead => "neodns.publication.read",
             Self::PublicationRetry => "neodns.publication.retry",
+            Self::PublicationControl => "neodns.publication.control",
             Self::Admin => "neodns.admin",
         }
     }
@@ -111,6 +115,7 @@ pub fn role_permissions(role: &str) -> Option<&'static [Permission]> {
         Permission::ServicesRead,
         Permission::PublicationRead,
         Permission::PublicationRetry,
+        Permission::PublicationControl,
         Permission::Admin,
     ];
     match role {

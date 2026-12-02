@@ -117,6 +117,33 @@ impl SettingsService {
         )
     }
 
+    /// Validates settings without storing them.
+    ///
+    /// Returns the normalized values that a publication would use. Preview
+    /// relies on this so it can show the effective configuration without
+    /// writing to the database or emitting an audit event.
+    pub fn validate(engine: &str, input: &SettingsUpdate) -> Result<EngineSettings> {
+        Ok(EngineSettings {
+            engine: engine.to_owned(),
+            forwarders: normalize_list(&input.forwarders, MAX_FORWARDERS, "forwarder", true)?,
+            recursion: input.recursion,
+            dnssec_validation: input.dnssec_validation,
+            listen_addresses: normalize_list(
+                &input.listen_addresses,
+                MAX_LISTEN,
+                "listen address",
+                false,
+            )?,
+            allow_transfer: normalize_list(
+                &input.allow_transfer,
+                MAX_TRANSFER,
+                "transfer ACL",
+                false,
+            )?,
+            updated_at: None,
+        })
+    }
+
     /// Validates and stores settings, writing one audit event.
     pub async fn update(
         &self,
@@ -126,10 +153,7 @@ impl SettingsService {
         organization_slug: &str,
         actor: &Actor,
     ) -> Result<EngineSettings> {
-        let forwarders = normalize_list(&input.forwarders, MAX_FORWARDERS, "forwarder", true)?;
-        let listen = normalize_list(&input.listen_addresses, MAX_LISTEN, "listen address", false)?;
-        let transfer = normalize_list(&input.allow_transfer, MAX_TRANSFER, "transfer ACL", false)?;
-
+        let validated = Self::validate(engine, input)?;
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "INSERT INTO dns_settings (
@@ -147,11 +171,11 @@ impl SettingsService {
                        listen_addresses, allow_transfer, updated_at",
         )
         .bind(engine)
-        .bind(&forwarders)
-        .bind(input.recursion)
-        .bind(input.dnssec_validation)
-        .bind(&listen)
-        .bind(&transfer)
+        .bind(&validated.forwarders)
+        .bind(validated.recursion)
+        .bind(validated.dnssec_validation)
+        .bind(&validated.listen_addresses)
+        .bind(&validated.allow_transfer)
         .fetch_one(&mut *tx)
         .await?;
         let settings = EngineSettings {

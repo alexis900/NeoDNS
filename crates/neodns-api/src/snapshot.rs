@@ -24,6 +24,7 @@ use crate::state::AppState;
         (status = 200, body = SnapshotDto),
         (status = 304, description = "Snapshot unchanged"),
         (status = 401, body = Problem),
+        (status = 423, body = Problem),
         (status = 503, body = Problem)
     )
 )]
@@ -33,10 +34,20 @@ pub async fn snapshot(
 ) -> Result<Response, ApiError> {
     service_auth::authorize(&state, &headers)?;
 
-    let snapshot = state
-        .snapshots
-        .load_for_engine(&state.config.dns_engine)
-        .await?;
+    let engine = state.config.dns_engine.as_str();
+    if state.publications.is_frozen(engine).await? {
+        let problem = Problem {
+            kind: "https://neodns.local/problems/423".to_owned(),
+            title: StatusCode::LOCKED
+                .canonical_reason()
+                .unwrap_or("locked")
+                .to_owned(),
+            status: 423,
+            detail: "publication is frozen by an operator".to_owned(),
+        };
+        return Ok((StatusCode::LOCKED, Json(problem)).into_response());
+    }
+    let snapshot = state.snapshots.load_for_engine(engine).await?;
     let etag = format!("\"{}\"", snapshot.version);
     let unchanged = headers
         .get(IF_NONE_MATCH)

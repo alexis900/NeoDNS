@@ -35,6 +35,9 @@ scopes = [
   "neodns.services.read",
   "neodns.publication.read",
   "neodns.publication.retry",
+  "neodns.publication.control",
+  "neodns.publication.read",
+  "neodns.publication.retry",
   "neodns.admin",
 ]
 

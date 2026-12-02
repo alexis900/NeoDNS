@@ -32,6 +32,8 @@ use utoipa::OpenApi;
         crate::records::create_record,
         crate::records::update_record,
         crate::records::delete_record,
+        crate::records::history,
+        crate::records::restore,
         crate::system::health,
         crate::system::info,
         crate::system::changelog,
@@ -41,8 +43,16 @@ use utoipa::OpenApi;
         crate::publications::report,
         crate::publications::heartbeat,
         crate::publications::retry,
+        crate::publications::engine_status,
+        crate::publications::freeze,
+        crate::publications::resume,
+        crate::publications::enqueue_command,
+        crate::publications::list_commands,
+        crate::publications::get_command,
+        crate::publications::command_result,
         crate::settings::get_settings,
-        crate::settings::update_settings
+        crate::settings::update_settings,
+        crate::preview::preview
     ),
     components(schemas(
         crate::dto::ZoneDto,
@@ -53,6 +63,8 @@ use utoipa::OpenApi;
         crate::dto::UpdateRecordTypeRequest,
         crate::dto::CreateRecordRequest,
         crate::dto::UpdateRecordRequest,
+        crate::dto::RecordRevisionDto,
+        crate::dto::RecordChangeDto,
         crate::dto::SessionDto,
         crate::dto::LogoutDto,
         crate::dto::AuditDto,
@@ -65,6 +77,13 @@ use utoipa::OpenApi;
         crate::dto::SnapshotRecordDto,
         crate::dto::SettingsDto,
         crate::dto::SettingsUpdateRequest,
+        crate::dto::PreviewRequest,
+        crate::dto::PreviewBind,
+        crate::dto::PreviewDto,
+        crate::dto::PreviewZoneDto,
+        crate::dto::PreviewZoneFileDto,
+        crate::dto::DiffLineDto,
+        crate::dto::PreviewCheckDto,
         crate::services::ServicesDto,
         crate::services::SnapshotStatusDto,
         crate::services::BindStatusDto,
@@ -74,7 +93,17 @@ use utoipa::OpenApi;
         crate::publications::PublicationZoneRequest,
         crate::publications::PublicationStatusDto,
         crate::publications::HeartbeatRequest,
-        crate::publications::HeartbeatResponse
+        crate::publications::HeartbeatResponse,
+        crate::publications::EngineStatusRequest,
+        crate::publications::EngineZoneStatusRequest,
+        crate::publications::EngineStatusDto,
+        crate::publications::EngineZoneStatusDto,
+        crate::publications::FreezeRequest,
+        crate::publications::AgentCommandDto,
+        crate::publications::CommandRequest,
+        crate::publications::CommandAcceptedDto,
+        crate::publications::CommandRecordDto,
+        crate::publications::CommandResultRequest
     ))
 )]
 pub struct ApiDoc;

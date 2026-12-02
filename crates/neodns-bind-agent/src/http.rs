@@ -1,7 +1,7 @@
 //! Heartbeat and snapshot download from the NeoDNS API.
 
 use anyhow::{Context, Result};
-use neodns_core::Snapshot;
+use neodns_core::{AgentCommand, EngineStatusReport, Snapshot};
 use neodns_dns::FilePublisher;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,7 @@ pub(crate) async fn heartbeat(
     agent: &AgentConfig,
     acknowledge: Option<i64>,
     confirmed: Option<&(String, u64)>,
+    status: Option<&EngineStatusReport>,
 ) -> Result<HeartbeatResponse> {
     let response = client
         .post(format!("{base}/v1/dns/heartbeat"))
@@ -81,6 +82,7 @@ pub(crate) async fn heartbeat(
             ack_refresh_seq: acknowledge,
             confirmed_sequence: confirmed.map(|(_, sequence)| *sequence),
             confirmed_release: confirmed.map(|(name, _)| name.as_str()),
+            status,
         })
         .send()
         .await?;
@@ -128,6 +130,7 @@ struct HeartbeatBody<'a> {
     ack_refresh_seq: Option<i64>,
     confirmed_sequence: Option<u64>,
     confirmed_release: Option<&'a str>,
+    status: Option<&'a EngineStatusReport>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,4 +141,32 @@ pub(crate) struct HeartbeatResponse {
     pub(crate) restore_detected: bool,
     #[serde(default)]
     pub(crate) required_sequence: u64,
+    #[serde(default)]
+    pub(crate) command: Option<AgentCommand>,
+}
+
+/// Reports the result of one command claimed through the heartbeat.
+pub(crate) async fn post_command_result(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    engine: &str,
+    id: uuid::Uuid,
+    success: bool,
+    result: &str,
+) -> Result<()> {
+    let response = client
+        .post(format!("{base}/v1/dns/commands/{id}/result"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "engine": engine,
+            "success": success,
+            "result": result,
+        }))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        anyhow::bail!("command result endpoint returned {}", response.status());
+    }
+    Ok(())
 }

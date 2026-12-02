@@ -127,17 +127,23 @@ impl AuditLog {
     }
 
     /// Lists the most recent events of one tenant.
-    pub async fn recent(&self, organization_id: Uuid, limit: i64) -> Result<Vec<AuditEvent>> {
+    pub async fn recent(
+        &self,
+        organization_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuditEvent>> {
         let rows = sqlx::query(
             "SELECT occurred_at, organization_id, organization_slug, actor_id, actor_email,
                     action, resource_type, resource_id, details
                FROM audit_events
               WHERE organization_id = $1
               ORDER BY occurred_at DESC, id DESC
-              LIMIT $2",
+              LIMIT $2 OFFSET $3",
         )
         .bind(organization_id)
         .bind(limit.clamp(1, 200))
+        .bind(offset.clamp(0, 1_000_000))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()

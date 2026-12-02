@@ -12,6 +12,9 @@ pub struct AuditQuery {
     /// Maximum number of events (1-200).
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Offset for pagination.
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 /// Audit event representation.

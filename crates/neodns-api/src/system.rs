@@ -141,7 +141,11 @@ pub async fn audit(
     session.principal.require(Permission::SettingsRead)?;
     let events = state
         .audit
-        .recent(session.principal.organization_id, query.limit.unwrap_or(50))
+        .recent(
+            session.principal.organization_id,
+            query.limit.unwrap_or(50),
+            query.offset.unwrap_or(0),
+        )
         .await?;
     Ok(Json(events.into_iter().map(AuditDto::from).collect()))
 }

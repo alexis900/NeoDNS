@@ -596,3 +596,392 @@ async fn services_publication_is_scoped_to_the_session_organization() {
         .collect();
     assert_eq!(names, vec!["alpha.arpa"]);
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn freeze_stops_snapshot_delivery_until_resumed() {
+    let admin = control_harness(ALL).await;
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/engine/freeze",
+            true,
+            Some(json!({ "reason": "maintenance window" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) = snapshot_call(admin.app.clone(), Some("test-snapshot-token"), None).await;
+    assert_eq!(status, StatusCode::LOCKED);
+
+    let (status, body) = admin
+        .call("GET", "/v1/dns/engine/status", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = body.expect("status");
+    assert_eq!(body["frozen"], true);
+    assert_eq!(body["freeze_reason"], "maintenance window");
+
+    let (status, _) = admin
+        .call("POST", "/v1/dns/engine/resume", true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = snapshot_call(admin.app.clone(), Some("test-snapshot-token"), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn engine_controls_require_the_control_organization() {
+    let tenant = harness(ALL).await;
+    let (status, _) = tenant
+        .call(
+            "POST",
+            "/v1/dns/engine/freeze",
+            true,
+            Some(json!({ "reason": "no" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = tenant
+        .call("POST", "/v1/dns/engine/resume", true, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = tenant
+        .call("GET", "/v1/dns/engine/status", false, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let reader = control_harness(&["neodns.publication.read"]).await;
+    let (status, _) = reader
+        .call(
+            "POST",
+            "/v1/dns/engine/freeze",
+            true,
+            Some(json!({ "reason": "no" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = reader
+        .call("GET", "/v1/dns/engine/status", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn engine_status_compares_served_and_desired_serials() {
+    let admin = control_harness(ALL).await;
+    let name = format!("status-{}.arpa", Uuid::now_v7().simple());
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": name.clone() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{name}");
+    let desired: i64 = sqlx::query_scalar("SELECT soa_serial FROM zones WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&admin.pool)
+        .await
+        .unwrap();
+    let (status, _) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        json!({
+            "engine": "bind",
+            "agent_version": "test",
+            "status": {
+                "collected_at": "2026-12-02T00:00:00Z",
+                "version": "BIND 9.20.0",
+                "raw": "server is up and running",
+                "uptime_seconds": 93784,
+                "last_reload_at": "2026-12-02T12:34:56Z",
+                "zones": [{ "name": name, "serial": desired }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = admin
+        .call("GET", "/v1/dns/engine/status", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = body.expect("status");
+    assert_eq!(body["version"], "BIND 9.20.0");
+    assert_eq!(body["uptime_seconds"], 93784);
+    assert_eq!(body["last_reload_at"], "2026-12-02T12:34:56Z");
+    let zone = body["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|zone| zone["name"] == name)
+        .expect("zone status");
+    assert_eq!(zone["desired_serial"], desired);
+    assert_eq!(zone["served_serial"], desired);
+    assert_eq!(zone["in_sync"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn disabled_zones_are_removed_from_the_snapshot() {
+    let tenant = harness(ALL).await;
+    // A previous test may have frozen the shared engine after a rollback.
+    sqlx::query("UPDATE dns_agents SET frozen_at = NULL, freeze_reason = NULL")
+        .execute(&tenant.pool)
+        .await
+        .unwrap();
+    let name = format!("disabled-{}.arpa", Uuid::now_v7().simple());
+    let (status, _) = tenant
+        .call(
+            "POST",
+            "/v1/zones",
+            true,
+            Some(json!({ "name": name.clone() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) = tenant
+        .call(
+            "PUT",
+            &format!("/v1/zones/{}", tenant_zone_id(&tenant, &name).await),
+            true,
+            Some(json!({ "name": name.clone(), "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, snapshot, _) =
+        snapshot_call(tenant.app.clone(), Some("test-snapshot-token"), None).await;
+    let snapshot = snapshot.expect("snapshot");
+    assert!(
+        snapshot["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|zone| zone["name"] != name)
+    );
+
+    let (status, _) = tenant
+        .call(
+            "PUT",
+            &format!("/v1/zones/{}", tenant_zone_id(&tenant, &name).await),
+            true,
+            Some(json!({ "name": name.clone(), "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, snapshot, _) =
+        snapshot_call(tenant.app.clone(), Some("test-snapshot-token"), None).await;
+    assert!(
+        snapshot.expect("snapshot")["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|zone| zone["name"] == name)
+    );
+}
+
+async fn tenant_zone_id(harness: &common::Harness, name: &str) -> Uuid {
+    let (status, zones) = harness.call("GET", "/v1/zones", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    zones
+        .expect("zones")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|zone| zone["name"] == name)
+        .and_then(|zone| zone["id"].as_str())
+        .and_then(|id| id.parse().ok())
+        .expect("zone id")
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn commands_are_delivered_and_reported() {
+    let admin = control_harness(ALL).await;
+    sqlx::query("DELETE FROM dns_agent_commands")
+        .execute(&admin.pool)
+        .await
+        .unwrap();
+    let (status, body) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "rollback" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    let id = body.expect("command id")["id"].as_str().unwrap().to_owned();
+    Uuid::parse_str(&id).expect("uuid");
+
+    // A rollback freezes publication first so the next sync cannot overwrite it.
+    let (status, body) = admin
+        .call("GET", "/v1/dns/engine/status", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["frozen"], true);
+
+    let (status, heartbeat) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        json!({ "engine": "bind", "agent_version": "test" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat:?}");
+    let command = heartbeat.expect("heartbeat")["command"].clone();
+    assert_eq!(command["id"], id);
+    assert_eq!(command["kind"], "rollback");
+
+    let (status, _) = service_post_json(
+        admin.app.clone(),
+        &format!("/v1/dns/commands/{id}/result"),
+        "test-snapshot-token",
+        json!({ "engine": "bind", "success": true, "result": "rollback published" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = admin
+        .call("GET", "/v1/dns/commands?limit=10", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let record = body
+        .expect("commands")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .expect("command record")
+        .clone();
+    assert_eq!(record["state"], "done");
+    assert_eq!(record["result"], "rollback published");
+
+    let (status, heartbeat) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        json!({ "engine": "bind" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(heartbeat.expect("heartbeat")["command"].is_null());
+
+    // Leave the shared test engine usable for the next test.
+    let (status, _) = admin
+        .call("POST", "/v1/dns/engine/resume", true, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn command_validation_and_permissions() {
+    let admin = control_harness(ALL).await;
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "notify", "payload": { "zone": "-bad" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "evil" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "rollback", "payload": { "release": "../x" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "reload", "payload": { "zone": "Example.ARPA." } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "reload", "payload": { "zone": "../x" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let reader = control_harness(&["neodns.publication.read"]).await;
+    let (status, _) = reader
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            true,
+            Some(json!({ "kind": "reload" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = reader.call("GET", "/v1/dns/commands", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn engine_controls_require_csrf() {
+    let admin = control_harness(ALL).await;
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/engine/freeze",
+            false,
+            Some(json!({ "reason": "no csrf" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = admin
+        .call(
+            "POST",
+            "/v1/dns/commands",
+            false,
+            Some(json!({ "kind": "reload" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = admin
+        .call("POST", "/v1/dns/engine/resume", false, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn command_results_require_the_service_token() {
+    let admin = control_harness(ALL).await;
+    let (status, _) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/commands/00000000-0000-0000-0000-000000000000/result",
+        "wrong-token",
+        json!({ "engine": "bind", "success": true, "result": "x" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

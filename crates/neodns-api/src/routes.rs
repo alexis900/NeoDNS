@@ -13,7 +13,9 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
-use crate::{auth, publications, rate_limit, records, services, settings, snapshot, system, zones};
+use crate::{
+    auth, preview, publications, rate_limit, records, services, settings, snapshot, system, zones,
+};
 
 /// Builds the complete router.
 pub fn router(state: AppState) -> Router {
@@ -36,6 +38,11 @@ pub fn router(state: AppState) -> Router {
             "/v1/zones/{zone_id}/records",
             get(records::list_records).post(records::create_record),
         )
+        .route("/v1/zones/{zone_id}/history", get(records::history))
+        .route(
+            "/v1/zones/{zone_id}/history/{revision_id}/restore",
+            post(records::restore),
+        )
         .route(
             "/v1/records/{record_id}",
             get(records::get_record)
@@ -46,6 +53,18 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/system/changelog", get(system::changelog))
         .route("/v1/audit", get(system::audit))
         .route("/v1/dns/snapshot", get(snapshot::snapshot))
+        .route("/v1/dns/engine/status", get(publications::engine_status))
+        .route("/v1/dns/engine/freeze", post(publications::freeze))
+        .route("/v1/dns/engine/resume", post(publications::resume))
+        .route(
+            "/v1/dns/commands",
+            get(publications::list_commands).post(publications::enqueue_command),
+        )
+        .route("/v1/dns/commands/{id}", get(publications::get_command))
+        .route(
+            "/v1/dns/commands/{id}/result",
+            post(publications::command_result),
+        )
         .route("/v1/dns/publications", post(publications::report))
         .route("/v1/dns/publications/retry", post(publications::retry))
         .route("/v1/dns/heartbeat", post(publications::heartbeat))
@@ -54,6 +73,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/settings/dns",
             get(settings::get_settings).put(settings::update_settings),
         )
+        .route("/v1/dns/preview", post(preview::preview))
         .route("/healthz", get(system::health))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TimeoutLayer::with_status_code(

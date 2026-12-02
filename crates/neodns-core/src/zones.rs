@@ -26,18 +26,30 @@ impl ZoneService {
     }
 
     /// Lists zones of one organization.
-    pub async fn list(&self, organization_id: Uuid, search: Option<&str>) -> Result<Vec<Zone>> {
-        let term = search.map(str::trim).filter(|value| !value.is_empty());
+    pub async fn list(
+        &self,
+        organization_id: Uuid,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Zone>> {
+        let term: Option<String> = search
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(200).collect());
         let zones = sqlx::query_as::<_, Zone>(
             "SELECT id, organization_id, organization_slug, name, description,
-                    default_ttl, created_by, created_at, updated_at
+                    default_ttl, enabled, created_by, created_at, updated_at
                FROM zones
               WHERE organization_id = $1
                 AND ($2::text IS NULL OR name ILIKE '%' || $2 || '%')
-              ORDER BY lower(name)",
+              ORDER BY lower(name)
+              LIMIT $3 OFFSET $4",
         )
         .bind(organization_id)
-        .bind(term)
+        .bind(term.as_deref())
+        .bind(limit.clamp(1, 200))
+        .bind(offset.clamp(0, 1_000_000))
         .fetch_all(&self.pool)
         .await?;
         Ok(zones)
@@ -47,7 +59,7 @@ impl ZoneService {
     pub async fn get(&self, organization_id: Uuid, zone_id: Uuid) -> Result<Zone> {
         sqlx::query_as::<_, Zone>(
             "SELECT id, organization_id, organization_slug, name, description,
-                    default_ttl, created_by, created_at, updated_at
+                    default_ttl, enabled, created_by, created_at, updated_at
                FROM zones
               WHERE id = $1 AND organization_id = $2",
         )
@@ -80,7 +92,7 @@ impl ZoneService {
                 $7, now(), now()
              )
              RETURNING id, organization_id, organization_slug, name, description,
-                       default_ttl, created_by, created_at, updated_at",
+                       default_ttl, enabled, created_by, created_at, updated_at",
         )
         .bind(Uuid::now_v7())
         .bind(organization_id)
@@ -145,17 +157,19 @@ impl ZoneService {
                 SET name = $3,
                     description = $4,
                     default_ttl = $5,
+                    enabled = $6,
                     soa_serial = (soa_serial + 1) % 4294967296,
                     updated_at = now()
               WHERE id = $1 AND organization_id = $2
           RETURNING id, organization_id, organization_slug, name, description,
-                    default_ttl, created_by, created_at, updated_at",
+                    default_ttl, enabled, created_by, created_at, updated_at",
         )
         .bind(zone_id)
         .bind(organization_id)
         .bind(&name)
         .bind(&description)
         .bind(i32::try_from(input.default_ttl).unwrap_or(i32::MAX))
+        .bind(input.enabled)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| duplicate(error, format!("zone {name} already exists")))?
@@ -173,6 +187,7 @@ impl ZoneService {
             .with_details(json!({
                 "name": zone.name,
                 "default_ttl": zone.default_ttl,
+                "enabled": zone.enabled,
             })),
         )
         .await?;
@@ -193,7 +208,7 @@ impl ZoneService {
             "DELETE FROM zones
               WHERE id = $1 AND organization_id = $2
           RETURNING id, organization_id, organization_slug, name, description,
-                    default_ttl, created_by, created_at, updated_at",
+                    default_ttl, enabled, created_by, created_at, updated_at",
         )
         .bind(zone_id)
         .bind(organization_id)

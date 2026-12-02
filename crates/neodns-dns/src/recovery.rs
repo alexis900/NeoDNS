@@ -164,6 +164,25 @@ impl FilePublisher {
             .map(|(name, directory, _, _)| (name, directory)))
     }
 
+    /// Returns the highest confirmed release below the active one.
+    ///
+    /// Used by the agent to execute a rollback requested from the console.
+    pub fn previous_confirmed_release(&self) -> PublishResult<Option<String>> {
+        if !self.root.join(RELEASES).is_dir() {
+            return Ok(None);
+        }
+        let current = self.current_release()?.map(|(name, _)| name);
+        let mut releases = self.confirmed_releases()?;
+        releases.retain(|(name, _, _, _)| Some(name) != current.as_ref());
+        releases.sort_by(|left, right| {
+            left.2
+                .cmp(&right.2)
+                .then_with(|| left.3.cmp(&right.3))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        Ok(releases.pop().map(|(name, _, _, _)| name))
+    }
+
     pub(crate) fn confirmed_releases(
         &self,
     ) -> PublishResult<Vec<(String, PathBuf, u64, std::time::SystemTime)>> {
