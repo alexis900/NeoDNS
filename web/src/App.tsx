@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Button, Card, LoadingState, Stack, ToastProvider } from '@neoui/react';
 import type { ApiClient, Session } from './api/types.js';
 import { I18nProvider, useI18n, storedLocale } from './i18n.js';
+import { ThemeProvider, storedTheme } from './theme.js';
 import { Workspace } from './layout/Workspace.js';
 
 export function LoginScreen() {
@@ -97,9 +98,11 @@ function Notifications({ children }: { children: ReactNode }) {
 export function App({ client }: { client: ApiClient }) {
   return (
     <I18nProvider initialLocale={storedLocale()}>
-      <Notifications>
-        <SessionGate client={client} />
-      </Notifications>
+      <ThemeProvider initialTheme={storedTheme()}>
+        <Notifications>
+          <SessionGate client={client} />
+        </Notifications>
+      </ThemeProvider>
     </I18nProvider>
   );
 }

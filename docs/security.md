@@ -108,11 +108,13 @@
   Si se revoca la sesión en NeoID, NeoDNS puede seguir aceptando la sesión
   local hasta que caduque el access token (10 minutos por defecto) y falle la
   renovación. La 0.2 puede añadir revalidación por UserInfo o introspección.
-- **Verificación de contenido:** el agente comprueba el serial SOA cargado, la
-  ausencia de zonas eliminadas y los hashes del manifiesto (zonas y
-  `named.conf`). Los hashes prueban el contenido en disco, no lo que named tiene
-  en memoria; un cambio fuera de banda con el mismo serial sigue siendo
-  detectable solo si altera los ficheros.
+- **Verificación de contenido:** con `content_verification = "rndc"` (por
+  defecto) el agente comprueba el serial SOA cargado, la ausencia de zonas
+  eliminadas y los hashes del manifiesto (zonas y `named.conf`). Con
+  `content_verification = "axfr"` además transfiere cada zona desde BIND y
+  compara el conjunto de registros con el snapshot; requiere `allow-transfer`
+  limitado al agente y `dig` en la imagen. Una diferencia de contenido fuerza
+  rollback y reporte de fallo.
 - **Fallo transitorio de `rndc`:** hay tres intentos con backoff para `reconfig`
   y `reload`. Un fallo que dure más puede provocar rollback.
 - **Orden de recuperación:** las releases confirmadas se ordenan por una
@@ -123,9 +125,13 @@
 - **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero; una
   release truncada, modificada, con rutas inseguras, symlinks o ficheros no
   listados se detecta antes de usarla para recuperación, rollback o pruning.
-- **Bloqueo advisory:** `flock` protege al agente y las operaciones que mutan el
-  almacén exigen un `LockedPublisher`. Sigue sin proteger frente a escrituras
-  manuales ni frente a NFS/overlay que ignoren `flock`.
+- **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
+  exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
+  rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre
+  hosts; el almacén debe estar en un filesystem local. Una escritura manual
+  fuera del agente no toma el lock: los hashes del manifiesto la detectan en la
+  siguiente recuperación y, con `content_verification = "axfr"`, también se
+  detecta lo que BIND esté sirviendo.
 - **Invariantes del publicador:** `FilePublisher` es genérico y `apply` puede
   confirmar sin marcador `verified`; el agente BIND siempre llama a
   `mark_verified` y exige `named.conf` hasheado antes de `confirm`. Un consumidor

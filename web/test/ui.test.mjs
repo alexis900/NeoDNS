@@ -14,6 +14,8 @@ let LoginScreen;
 let ZoneDialog;
 let RecordDialog;
 let I18nProvider;
+let ThemeProvider;
+let AccountView;
 let ToastProvider;
 let es;
 let en;
@@ -29,6 +31,8 @@ before(async () => {
   ({ ZoneDialog } = await server.ssrLoadModule('./src/zones/ZoneDialog.tsx'));
   ({ RecordDialog } = await server.ssrLoadModule('./src/zones/RecordDialog.tsx'));
   ({ I18nProvider } = await server.ssrLoadModule('./src/i18n.tsx'));
+  ({ ThemeProvider } = await server.ssrLoadModule('./src/theme.tsx'));
+  ({ AccountView } = await server.ssrLoadModule('./src/account/AccountView.tsx'));
   ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
   ({ es } = await server.ssrLoadModule('./src/locales/es.ts'));
   ({ en } = await server.ssrLoadModule('./src/locales/en.ts'));
@@ -42,7 +46,15 @@ function wrap(children) {
   return React.createElement(
     I18nProvider,
     null,
-    React.createElement(ToastProvider, { regionLabel: 'Notificaciones', closeLabel: 'Cerrar' }, children),
+    React.createElement(
+      ThemeProvider,
+      { initialTheme: 'system' },
+      React.createElement(
+        ToastProvider,
+        { regionLabel: 'Notificaciones', closeLabel: 'Cerrar' },
+        children,
+      ),
+    ),
   );
 }
 
@@ -167,5 +179,32 @@ describe('dialogs', () => {
     );
     assert.match(srv, /Peso/);
     assert.match(srv, /Puerto/);
+  });
+});
+
+describe('account theme', () => {
+  it('offers light, dark and system themes', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(AccountView, {
+          session: {
+            subject_id: 'sub',
+            display_name: 'Tester',
+            email: 'tester@example',
+            organization: 'homelab',
+            permissions: [],
+            aal: 1,
+            amr: [],
+            expires_at: '2026-12-02T00:00:00Z',
+          },
+          info: null,
+          changelog: null,
+          onLogout: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /Tema/);
+    assert.match(html, /value="dark"[^>]*>Oscuro</);
+    assert.match(html, /value="system"[^>]*>Sistema</);
   });
 });

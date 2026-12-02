@@ -274,7 +274,7 @@ dig @192.0.2.53 -p 5354 www.test.example A +short
 curl -fsS https://neodns.example/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.2.4"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.2.5"}` cuando PostgreSQL responde.
 
 ## Logs
 

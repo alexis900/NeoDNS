@@ -129,10 +129,24 @@ rndc_key_file = "/run/secrets/rndc.key"
 status_timeout_seconds = 10
 interval_seconds = 15
 once = false
+# rndc = serial + loaded file + manifest hashes.
+# axfr = additionally compares the records BIND serves.
+content_verification = "rndc"
+dig_binary = "/usr/bin/dig"
+dns_server = "127.0.0.1"
+dns_port = 53
 ```
 
 `engine` debe coincidir con `dns.engine` de NeoDNS. `interval_seconds` controla
 el heartbeat y la comprobación de snapshot.
+
+Con `content_verification = "axfr"` el agente ejecuta un AXFR de cada zona y
+compara los registros servidos con el snapshot. Requiere que `allow-transfer`
+incluya la dirección del agente; en **Servicios → Configuración del motor DNS**
+pon solo esa red o IP, nunca `any`, y mantén `allow-query` según tu política. Si
+la comparación falla, la release no se confirma y se revierte. Este modo consume
+un AXFR por publicación y por zona; es el que detecta cambios hechos directamente
+en los ficheros de BIND sin pasar por el agente.
 
 ## 4. Primer arranque
 
@@ -245,3 +259,10 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
 - No hay HA del propio agente: el `flock` evita publicaciones simultáneas en el
   mismo volumen, pero dos agentes en hosts distintos con volúmenes separados no
   coordinan entre sí. Para HA, usa un agente activo/pasivo o un motor por nodo.
+- El almacén de publicación debe estar en un filesystem local: el agente rechaza
+  NFS, CIFS/SMB, AFS, 9P y FUSE porque `flock` no es coherente entre hosts. No
+  hay un escape hatch: compartir el volumen por red exige un lock distribuido,
+  que no forma parte de esta versión.
+- Una escritura manual en `releases/` o `current` no toma `.publish.lock`. Los
+  hashes del manifiesto la detectan al recuperar; con `content_verification =
+  "axfr"` también se detecta el contenido que BIND sirve.
