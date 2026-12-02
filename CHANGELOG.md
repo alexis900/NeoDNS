@@ -6,6 +6,15 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-02
+
+### Fixed
+
+- El lock de publicación se abre con `O_NOFOLLOW`, sin seguir un symlink
+  plantado y sin cambiar permisos de otro fichero.
+- Los manifiestos antiguos sin `zone_serials` derivan los seriales SOA de los
+  ficheros de zona al recuperar.
+
 ## [0.2.3] - 2026-12-02
 
 ### Fixed
