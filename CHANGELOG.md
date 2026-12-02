@@ -6,6 +6,17 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Changed
+
+- Refactorización interna sin cambios funcionales: `neodns-dns` dividido en
+  módulos de manifiesto, marcadores, releases, recuperación, migración, AXFR y
+  renderizado; el agente en config/keys/CLI/HTTP/BIND/validación/verificación/
+  reporte/publicación/recuperación; la API en DTOs y tests por dominio; core/auth
+  en submódulos de DNS, snapshot y OIDC; y el frontend con hooks y componentes
+  extraídos de `Workspace`.
+
 ## [0.2.15] - 2026-12-02
 
 ### Security

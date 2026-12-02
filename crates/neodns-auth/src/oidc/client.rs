@@ -1,13 +1,8 @@
-//! OpenID Connect client for NeoID.
-//!
-//! Only the authorization code flow with PKCE S256 is implemented. The ID
-//! token is validated by `openidconnect` (signature, issuer, audience, nonce);
-//! application permissions and organization claims come from UserInfo, which
-//! NeoID validates against its own revocation and session state on each call.
+//! Discovery, authorization and token endpoint client.
 
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreProviderMetadata, CoreUserInfoClaims,
 };
@@ -16,10 +11,11 @@ use openidconnect::{
     EndpointSet, IssuerUrl, Nonce, OAuth2TokenResponse as _, PkceCodeChallenge, PkceCodeVerifier,
     RedirectUrl, RefreshToken, Scope, TokenResponse as _, UserInfoUrl,
 };
-use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{AuthError, Result};
+
+use super::token::{TokenBundle, UserInfo};
 
 type ProviderClient = CoreClient<
     EndpointSet,
@@ -73,51 +69,6 @@ impl std::fmt::Debug for OidcSettings {
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
-}
-
-/// Tokens obtained from NeoID plus their access-token expiry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenBundle {
-    /// Bearer access token.
-    pub access_token: String,
-    /// Refresh token, when `offline_access` was granted.
-    pub refresh_token: Option<String>,
-    /// ID token, used as the RP-initiated logout hint.
-    pub id_token: Option<String>,
-    /// Access-token expiry.
-    pub access_expires_at: DateTime<Utc>,
-    /// Assurance level derived from the validated ID token `acr`.
-    #[serde(default)]
-    pub aal: Option<i16>,
-    /// Authentication methods from the validated ID token `amr`.
-    #[serde(default)]
-    pub amr: Vec<String>,
-}
-
-/// UserInfo subset consumed by NeoDNS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserInfo {
-    /// Global identity id.
-    pub sub: String,
-    /// Display name.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Email.
-    #[serde(default)]
-    pub email: Option<String>,
-    /// Active organization slug.
-    pub org: String,
-    /// Active organization id.
-    pub org_id: String,
-    /// Effective application permissions.
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    /// Assurance level.
-    #[serde(default)]
-    pub aal: Option<i16>,
-    /// Authentication methods.
-    #[serde(default)]
-    pub amr: Vec<String>,
 }
 
 /// Result of starting an authorization request.
@@ -368,104 +319,9 @@ impl OidcClient {
     }
 }
 
-/// Parses a UserInfo payload into a principal, rejecting a different tenant.
-pub fn principal_from_userinfo(
-    info: UserInfo,
-    expected_organization: Option<&str>,
-    expected_organization_id: Option<uuid::Uuid>,
-) -> Result<crate::session::Principal> {
-    let organization_id: uuid::Uuid = info
-        .org_id
-        .parse()
-        .map_err(|_| AuthError::Oidc("UserInfo organization id is not a UUID".to_owned()))?;
-    if let Some(expected) = expected_organization_id
-        && organization_id != expected
-    {
-        return Err(AuthError::Oidc(
-            "the token belongs to a different organization".to_owned(),
-        ));
-    }
-    if expected_organization_id.is_none()
-        && expected_organization.is_some_and(|expected| info.org != expected)
-    {
-        return Err(AuthError::Oidc(
-            "the token belongs to a different organization".to_owned(),
-        ));
-    }
-    let subject_id = info
-        .sub
-        .parse()
-        .map_err(|_| AuthError::Oidc("UserInfo subject is not a UUID".to_owned()))?;
-    Ok(crate::session::Principal {
-        subject_id,
-        organization_id,
-        organization_slug: info.org,
-        display_name: info.name,
-        email: info.email,
-        permissions: info.permissions,
-        aal: info.aal.unwrap_or(1),
-        amr: info.amr,
-    })
-}
-
 // Keep the import used across openidconnect versions where UserInfoUrl is
 // needed for the type alias; this also documents the endpoint we consume.
 #[allow(dead_code)]
 const _USERINFO: Option<UserInfoUrl> = None;
 #[allow(dead_code)]
 const _CLAIMS: Option<CoreUserInfoClaims> = None;
-
-#[cfg(test)]
-mod tests {
-    use uuid::Uuid;
-
-    use super::*;
-
-    fn userinfo(org: &str, org_id: Uuid) -> UserInfo {
-        UserInfo {
-            sub: Uuid::now_v7().to_string(),
-            name: None,
-            email: None,
-            org: org.to_owned(),
-            org_id: org_id.to_string(),
-            permissions: Vec::new(),
-            aal: Some(2),
-            amr: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn organization_id_is_authoritative_over_the_slug() {
-        let organization_id = Uuid::now_v7();
-        let principal = principal_from_userinfo(
-            userinfo("renamed", organization_id),
-            Some("old-slug"),
-            Some(organization_id),
-        )
-        .expect("the stable id matches");
-        assert_eq!(principal.organization_id, organization_id);
-    }
-
-    #[test]
-    fn a_different_organization_id_is_rejected() {
-        let expected = Uuid::now_v7();
-        let error = principal_from_userinfo(
-            userinfo("homelab", Uuid::now_v7()),
-            Some("homelab"),
-            Some(expected),
-        )
-        .expect_err("a different id must be rejected");
-        assert!(error.to_string().contains("different organization"));
-    }
-
-    #[test]
-    fn slug_is_only_used_as_a_legacy_fallback() {
-        let organization_id = Uuid::now_v7();
-        principal_from_userinfo(userinfo("homelab", organization_id), Some("homelab"), None)
-            .expect("legacy slug match");
-        assert!(
-            principal_from_userinfo(userinfo("other", organization_id), Some("homelab"), None)
-                .is_err()
-        );
-    }
-}
