@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { after, before, describe, it } from 'node:test';
-import React from 'react';
+import React, { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { createServer } from 'vite';
 
@@ -16,6 +17,7 @@ let RecordDialog;
 let I18nProvider;
 let ThemeProvider;
 let AccountView;
+let Workspace;
 let ToastProvider;
 let es;
 let en;
@@ -33,6 +35,7 @@ before(async () => {
   ({ I18nProvider } = await server.ssrLoadModule('./src/i18n.tsx'));
   ({ ThemeProvider } = await server.ssrLoadModule('./src/theme.tsx'));
   ({ AccountView } = await server.ssrLoadModule('./src/account/AccountView.tsx'));
+  ({ Workspace } = await server.ssrLoadModule('./src/layout/Workspace.tsx'));
   ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
   ({ es } = await server.ssrLoadModule('./src/locales/es.ts'));
   ({ en } = await server.ssrLoadModule('./src/locales/en.ts'));
@@ -206,5 +209,122 @@ describe('account theme', () => {
     assert.match(html, /Tema/);
     assert.match(html, /value="dark"[^>]*>Oscuro</);
     assert.match(html, /value="system"[^>]*>Sistema</);
+  });
+});
+
+function fakeClient({
+  zones = [],
+  systemInfo = { name: 'NeoDNS', version: '0.2.15', issuer: 'https://neoid.example' },
+  changelog = { version: '0.2.15', markdown: '# Novedades' },
+} = {}) {
+  return {
+    listZones: async () => zones,
+    getSystemInfo: async () => systemInfo,
+    getChangelog: async () => changelog,
+    listRecordTypes: async () => [],
+    listRecords: async () => [],
+    logout: async () => null,
+    createZone: async () => {
+      throw new Error('not implemented');
+    },
+    updateZone: async () => {
+      throw new Error('not implemented');
+    },
+    deleteZone: async () => {
+      throw new Error('not implemented');
+    },
+  };
+}
+
+const session = {
+  authenticated: true,
+  subject_id: 'sub-1',
+  organization_id: 'org-1',
+  organization: 'homelab',
+  display_name: 'Tester',
+  email: 'tester@example',
+  permissions: ['neodns.zone.write', 'neodns.record.write', 'neodns.services.read'],
+  aal: 1,
+  amr: ['pwd'],
+  expires_at: '2026-12-02T00:00:00Z',
+};
+
+const zone = {
+  id: 'zone-1',
+  name: 'homelab.arpa',
+  description: 'Zona del homelab',
+  default_ttl: 3600,
+  organization: 'homelab',
+  created_at: '',
+  updated_at: '',
+};
+
+describe('workspace', () => {
+  it('renders the shell and loading state server-side', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(Workspace, {
+          client: fakeClient({ zones: [zone] }),
+          session,
+          onSessionExpired: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /NeoDNS/);
+    assert.match(html, /homelab/);
+    assert.match(html, /Mi cuenta/);
+    assert.match(html, /Cargando/);
+  });
+
+  it('loads zones from the API client after mounting', async () => {
+    const dom = new JSDOM('<!doctype html><html lang="es"><body><div id="root"></div></body></html>', {
+      url: 'https://neodns.example/',
+    });
+    const previous = {
+      window: globalThis.window,
+      document: globalThis.document,
+      navigator: globalThis.navigator,
+    };
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: dom.window.navigator,
+      configurable: true,
+      writable: true,
+    });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+    const container = dom.window.document.getElementById('root');
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          wrap(
+            React.createElement(Workspace, {
+              client: fakeClient({ zones: [zone] }),
+              session,
+              onSessionExpired: () => {},
+            }),
+          ),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const html = container.innerHTML;
+      assert.match(html, /homelab\.arpa/);
+      assert.match(html, /Buscar/);
+      assert.match(html, /Zona del homelab|Registros/);
+    } finally {
+      await act(async () => root.unmount());
+      dom.window.close();
+      globalThis.window = previous.window;
+      globalThis.document = previous.document;
+      Object.defineProperty(globalThis, 'navigator', {
+        value: previous.navigator,
+        configurable: true,
+        writable: true,
+      });
+      globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 });
