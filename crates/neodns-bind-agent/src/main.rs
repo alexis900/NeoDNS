@@ -12,17 +12,20 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{
-    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
-    migrate_legacy_manifest, migrate_marker, rotate_manifest_key,
+    Activation, FilePublisher, PendingRelease, Recovery, migrate_legacy_manifest, migrate_marker,
+    rotate_manifest_key,
 };
-use rand::RngCore as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-const DEFAULT_INTERVAL: u64 = 30;
+mod config;
+mod keys;
+
+use config::{AgentConfig, Config};
+use keys::{keygen, load_manifest_keys, read_signing_key, read_verifying_key};
 
 /// Tenant-facing text for failures that can involve other organizations.
 ///
@@ -30,135 +33,6 @@ const DEFAULT_INTERVAL: u64 = 30;
 /// written to the agent log only. `/v1/services` returns reports per
 /// organization, so forwarding the detail would leak cross-tenant metadata.
 const GENERIC_PUBLICATION_ERROR: &str = "publication rejected; see the agent logs for details";
-
-#[derive(Debug, Clone, Deserialize)]
-struct Config {
-    agent: AgentConfig,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct AgentConfig {
-    url: String,
-    snapshot_token_file: String,
-    zones_dir: String,
-    /// Path where BIND sees `zones_dir`. Defaults to `zones_dir`; it is only
-    /// different when the agent and BIND mount the same volume at other paths.
-    #[serde(default)]
-    bind_zones_dir: Option<String>,
-    primary_ns: String,
-    admin_email: String,
-    #[serde(default = "default_bind_directory")]
-    bind_directory: String,
-    #[serde(default)]
-    listen_on_v6: bool,
-    #[serde(default = "default_allow_query")]
-    allow_query: Vec<String>,
-    #[serde(default = "default_rndc")]
-    rndc_binary: String,
-    #[serde(default = "default_checkzone")]
-    checkzone_binary: String,
-    #[serde(default = "default_checkconf")]
-    checkconf_binary: String,
-    #[serde(default = "default_rndc_server")]
-    rndc_server: String,
-    #[serde(default = "default_rndc_port")]
-    rndc_port: u16,
-    rndc_key_file: String,
-    /// Ed25519 private key for release manifests. It must live outside
-    /// `zones_dir`; release recovery rejects unsigned or tampered manifests.
-    manifest_key_file: String,
-    /// Public key used as the signature trust anchor. It must match the
-    /// private key and lives outside `zones_dir`.
-    manifest_public_key_file: String,
-    /// Monotonic anchor outside the publication store.
-    #[serde(default = "default_state_anchor")]
-    state_anchor_file: String,
-    #[serde(default = "default_content_verification")]
-    content_verification: String,
-    #[serde(default = "default_dig")]
-    dig_binary: String,
-    #[serde(default = "default_dns_server")]
-    dns_server: String,
-    #[serde(default = "default_dns_port")]
-    dns_port: u16,
-    #[serde(default = "default_status_timeout")]
-    status_timeout_seconds: u64,
-    #[serde(default = "default_command_timeout")]
-    command_timeout_seconds: u64,
-    /// Accept plain HTTP. Only for local development.
-    #[serde(default)]
-    allow_insecure_http: bool,
-    #[serde(default = "default_interval")]
-    interval_seconds: u64,
-    #[serde(default)]
-    once: bool,
-    #[serde(default = "default_engine")]
-    engine: String,
-}
-
-fn default_bind_directory() -> String {
-    "/var/cache/bind".to_owned()
-}
-
-fn default_allow_query() -> Vec<String> {
-    vec!["any".to_owned()]
-}
-
-fn default_rndc() -> String {
-    "rndc".to_owned()
-}
-
-fn default_checkzone() -> String {
-    "/usr/bin/named-checkzone".to_owned()
-}
-
-fn default_checkconf() -> String {
-    "/usr/bin/named-checkconf".to_owned()
-}
-
-fn default_state_anchor() -> String {
-    "/var/lib/neodns/state.anchor".to_owned()
-}
-
-fn default_content_verification() -> String {
-    "rndc".to_owned()
-}
-
-fn default_dig() -> String {
-    "/usr/bin/dig".to_owned()
-}
-
-fn default_dns_server() -> String {
-    "127.0.0.1".to_owned()
-}
-
-fn default_dns_port() -> u16 {
-    53
-}
-
-fn default_status_timeout() -> u64 {
-    5
-}
-
-fn default_command_timeout() -> u64 {
-    30
-}
-
-fn default_rndc_server() -> String {
-    "127.0.0.1".to_owned()
-}
-
-fn default_rndc_port() -> u16 {
-    953
-}
-
-fn default_interval() -> u64 {
-    DEFAULT_INTERVAL
-}
-
-fn default_engine() -> String {
-    "bind".to_owned()
-}
 
 /// Result of one snapshot synchronization.
 #[derive(Debug)]
@@ -212,100 +86,6 @@ fn validate_base_url(raw: &str, allow_insecure_http: bool) -> Result<String> {
         scheme => anyhow::bail!("unsupported agent url scheme {scheme:?}"),
     }
     Ok(url.to_string().trim_end_matches('/').to_owned())
-}
-
-impl AgentConfig {
-    fn bind_zones_dir(&self) -> &str {
-        self.bind_zones_dir.as_deref().unwrap_or(&self.zones_dir)
-    }
-}
-
-fn read_signing_key(path: &str) -> Result<SigningKey> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("cannot stat manifest key at {path}"))?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        anyhow::bail!("manifest key {path} must be a regular file, not a symlink");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            anyhow::bail!("manifest key {path} must not be group or world accessible");
-        }
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read manifest key at {path}"))?;
-    let mut bytes = hex::decode(raw.trim()).context("manifest key must be hex encoded")?;
-    let secret: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("manifest key must be exactly 32 bytes"))?;
-    bytes.fill(0);
-    Ok(SigningKey::from_bytes(&secret))
-}
-
-fn load_manifest_keys(agent: &AgentConfig) -> Result<(SigningKey, VerifyingKey)> {
-    let key = read_signing_key(&agent.manifest_key_file)?;
-    let raw = std::fs::read_to_string(&agent.manifest_public_key_file).with_context(|| {
-        format!(
-            "cannot read manifest public key at {}",
-            agent.manifest_public_key_file
-        )
-    })?;
-    let bytes = hex::decode(raw.trim()).context("manifest public key must be hex encoded")?;
-    let public: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("manifest public key must be exactly 32 bytes"))?;
-    let verifier = VerifyingKey::from_bytes(&public)
-        .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))?;
-    if key.verifying_key() != verifier {
-        anyhow::bail!(
-            "manifest public key at {} does not match the private key",
-            agent.manifest_public_key_file
-        );
-    }
-    Ok((key, verifier))
-}
-
-fn keygen() -> Result<()> {
-    let mut private = None;
-    let mut public = None;
-    let mut arguments = std::env::args().skip(2);
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--private" => private = arguments.next(),
-            "--public" => public = arguments.next(),
-            other => anyhow::bail!("unknown keygen argument {other:?}"),
-        }
-    }
-    let (Some(private), Some(public)) = (private, public) else {
-        anyhow::bail!("usage: neodns-bind-agent keygen --private <path> --public <path>");
-    };
-    let mut secret = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut secret);
-    let key = SigningKey::from_bytes(&secret);
-    secret.fill(0);
-    write_key_file(&private, &hex::encode(key.to_bytes()), 0o600)?;
-    if let Err(error) = write_key_file(&public, &hex::encode(key.verifying_key().to_bytes()), 0o644)
-    {
-        let _ = std::fs::remove_file(&private);
-        return Err(error);
-    }
-    println!("{}", hex::encode(key.verifying_key().to_bytes()));
-    Ok(())
-}
-
-fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read manifest public key at {path}"))?;
-    let bytes = hex::decode(raw.trim()).context("manifest public key must be hex encoded")?;
-    let public: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("manifest public key must be exactly 32 bytes"))?;
-    VerifyingKey::from_bytes(&public)
-        .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))
 }
 
 async fn rollback_to_command() -> Result<()> {
@@ -458,19 +238,6 @@ fn migrate_manifest() -> Result<()> {
     let report =
         migrate_legacy_manifest(Path::new(&release), &key, &expected, sequence, &migrated_at)?;
     println!("migrated={} sequence={}", report.migrated, report.sequence);
-    Ok(())
-}
-
-fn write_key_file(path: &str, contents: &str, mode: u32) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(mode)
-        .open(path)
-        .with_context(|| format!("cannot create key file at {path}"))?;
-    writeln!(file, "{contents}")?;
-    file.sync_all()?;
     Ok(())
 }
 
