@@ -105,17 +105,21 @@ pub async fn heartbeat(
             body.engine, state.config.dns_engine
         )));
     }
-    let refresh_request_seq = state
+    let (refresh_request_seq, restore_detected, required_sequence) = state
         .publications
         .heartbeat(
             &body.engine,
             body.agent_version.as_deref(),
             body.ack_refresh_seq,
+            body.confirmed_sequence,
+            body.confirmed_release.as_deref(),
         )
         .await?;
     Ok(Json(HeartbeatResponse {
         refresh_requested: refresh_request_seq.is_some(),
         refresh_request_seq,
+        restore_detected,
+        required_sequence,
     }))
 }
 
@@ -153,6 +157,12 @@ pub struct HeartbeatRequest {
     /// Sequence delivered by a previous heartbeat and already applied.
     #[serde(default)]
     pub ack_refresh_seq: Option<i64>,
+    /// Confirmed release sequence currently stored on the agent.
+    #[serde(default)]
+    pub confirmed_sequence: Option<u64>,
+    /// Confirmed release name currently stored on the agent.
+    #[serde(default)]
+    pub confirmed_release: Option<String>,
 }
 
 /// Heartbeat response.
@@ -162,6 +172,10 @@ pub struct HeartbeatResponse {
     pub refresh_requested: bool,
     /// Sequence to acknowledge after a successful reapplication.
     pub refresh_request_seq: Option<i64>,
+    /// The server floor is ahead of the agent: the store was restored.
+    pub restore_detected: bool,
+    /// Minimum confirmed sequence the server has observed.
+    pub required_sequence: u64,
 }
 
 /// Records the result of applying a snapshot.

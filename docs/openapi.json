@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.10"
+    "version": "0.2.11"
   },
   "paths": {
     "/healthz": {
@@ -1423,6 +1423,22 @@
             ],
             "description": "Agent version."
           },
+          "confirmed_release": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Confirmed release name currently stored on the agent."
+          },
+          "confirmed_sequence": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Confirmed release sequence currently stored on the agent.",
+            "minimum": 0
+          },
           "engine": {
             "type": "string",
             "description": "Engine key."
@@ -1433,7 +1449,9 @@
         "type": "object",
         "description": "Heartbeat response.",
         "required": [
-          "refresh_requested"
+          "refresh_requested",
+          "restore_detected",
+          "required_sequence"
         ],
         "properties": {
           "refresh_request_seq": {
@@ -1447,6 +1465,16 @@
           "refresh_requested": {
             "type": "boolean",
             "description": "Whether the agent must clear its ETag and fetch the snapshot again."
+          },
+          "required_sequence": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum confirmed sequence the server has observed.",
+            "minimum": 0
+          },
+          "restore_detected": {
+            "type": "boolean",
+            "description": "The server floor is ahead of the agent: the store was restored."
           }
         }
       },

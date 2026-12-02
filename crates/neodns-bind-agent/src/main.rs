@@ -520,8 +520,24 @@ async fn main() -> Result<()> {
             break;
         }
         sync_failed = false;
-        match heartbeat(&client, &base, &token, &agent, refresh_ack).await {
+        let confirmed = publisher.active_release_state().ok().flatten();
+        match heartbeat(
+            &client,
+            &base,
+            &token,
+            &agent,
+            refresh_ack,
+            confirmed.as_ref(),
+        )
+        .await
+        {
             Ok(response) => {
+                if response.restore_detected {
+                    anyhow::bail!(
+                        "server detected a restored publication store; required sequence {}",
+                        response.required_sequence
+                    );
+                }
                 refresh_ack = None;
                 if let Some(sequence) = response.refresh_request_seq {
                     info!(sequence, "refresh requested by NeoDNS");
@@ -588,6 +604,7 @@ async fn heartbeat(
     token: &str,
     agent: &AgentConfig,
     acknowledge: Option<i64>,
+    confirmed: Option<&(String, u64)>,
 ) -> Result<HeartbeatResponse> {
     let response = client
         .post(format!("{base}/v1/dns/heartbeat"))
@@ -596,6 +613,8 @@ async fn heartbeat(
             engine: &agent.engine,
             agent_version: env!("CARGO_PKG_VERSION"),
             ack_refresh_seq: acknowledge,
+            confirmed_sequence: confirmed.map(|(_, sequence)| *sequence),
+            confirmed_release: confirmed.map(|(name, _)| name.as_str()),
         })
         .send()
         .await?;
@@ -1397,12 +1416,18 @@ struct HeartbeatBody<'a> {
     engine: &'a str,
     agent_version: &'a str,
     ack_refresh_seq: Option<i64>,
+    confirmed_sequence: Option<u64>,
+    confirmed_release: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
 struct HeartbeatResponse {
     #[serde(default)]
     refresh_request_seq: Option<i64>,
+    #[serde(default)]
+    restore_detected: bool,
+    #[serde(default)]
+    required_sequence: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

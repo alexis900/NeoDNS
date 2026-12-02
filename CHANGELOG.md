@@ -6,6 +6,16 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-02
+
+### Security
+
+- El heartbeat envía la release y secuencia confirmadas. NeoDNS mantiene un
+  suelo monotónico por motor y responde `restore_detected` si el agente presenta
+  un estado anterior o una release distinta con la misma secuencia. El agente
+  falla cerrado y no publica.
+- `SIGHUP` permite al supervisor recargar las claves tras una rotación.
+
 ## [0.2.10] - 2026-12-02
 
 ### Security

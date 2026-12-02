@@ -1134,6 +1134,65 @@ async fn heartbeat_and_retry_drive_agent_refresh() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn heartbeat_detects_a_restored_store() {
+    let admin = control_harness(ALL).await;
+    let heartbeat = |sequence: u64, release: &'static str| {
+        json!({
+            "engine": "bind",
+            "agent_version": "test",
+            "confirmed_sequence": sequence,
+            "confirmed_release": release,
+        })
+    };
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        heartbeat(5, "release-5"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response = response.unwrap();
+    assert_eq!(response["restore_detected"], false);
+    assert_eq!(response["required_sequence"], 5);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        heartbeat(4, "release-4"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response = response.unwrap();
+    assert_eq!(response["restore_detected"], true);
+    assert_eq!(response["required_sequence"], 5);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        heartbeat(5, "other-release"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap()["restore_detected"], true);
+
+    let (status, response) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        heartbeat(6, "release-6"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response = response.unwrap();
+    assert_eq!(response["restore_detected"], false);
+    assert_eq!(response["required_sequence"], 6);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn concurrent_heartbeats_consume_a_refresh_only_once() {
     let admin = control_harness(ALL).await;
     let (status, _) = admin
