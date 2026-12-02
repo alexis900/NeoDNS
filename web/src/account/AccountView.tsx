@@ -1,6 +1,13 @@
-import { Button, PageHeader, ProfileSummary, ReleaseNotes } from '@neoui/react';
+import {
+  Button,
+  PageHeader,
+  ProfileSummary,
+  ReleaseNotes,
+  SelectField,
+} from '@neoui/react';
 import type { Changelog, Session, SystemInfo } from '../api/types.js';
 import { useI18n } from '../i18n.js';
+import { useTheme, type Theme } from '../theme.js';
 
 export function AccountView({
   session,
@@ -14,6 +21,7 @@ export function AccountView({
   onLogout: () => void;
 }) {
   const { t, locale } = useI18n();
+  const { theme, setTheme } = useTheme();
   const issuer = info?.issuer?.replace(/\/+$/, '');
   const neoIdUrl = issuer ? `${issuer}/app/` : null;
   const displayName = session.display_name ?? session.email ?? session.subject_id;
@@ -67,6 +75,18 @@ export function AccountView({
         permissionsEmptyLabel={t('account.none')}
         notice={t('account.manage')}
       />
+
+      <div className="neodns-theme">
+        <SelectField
+          label={t('theme.label')}
+          value={theme}
+          onChange={(event) => setTheme(event.currentTarget.value as Theme)}
+        >
+          <option value="system">{t('theme.system')}</option>
+          <option value="light">{t('theme.light')}</option>
+          <option value="dark">{t('theme.dark')}</option>
+        </SelectField>
+      </div>
 
       <ReleaseNotes
         title={t('account.changelog', {

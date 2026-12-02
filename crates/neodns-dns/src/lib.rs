@@ -1541,15 +1541,56 @@ fn ensure_directory(path: &Path) -> PublishResult<()> {
 
 fn open_lock_file(path: &Path) -> PublishResult<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
+    let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or_default();
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(nofollow)
         .open(path)?;
+    reject_network_filesystem(&file, path)?;
     Ok(file)
+}
+
+/// Rejects filesystems where `flock` is advisory only across hosts.
+///
+/// Two agents on different machines sharing the same NFS export would both
+/// take their local lock and interleave a stage/activate sequence. Failing
+/// closed is the only safe option without a distributed lock.
+#[cfg(target_os = "linux")]
+fn reject_network_filesystem(file: &File, path: &Path) -> PublishResult<()> {
+    let stat =
+        rustix::fs::fstatfs(file).map_err(|error| PublishError::Io(std::io::Error::from(error)))?;
+    let magic = u64::try_from(stat.f_type).unwrap_or_default();
+    if is_network_filesystem(magic) {
+        return Err(PublishError::Engine(format!(
+            "{} is on a network filesystem where flock is not coherent across hosts; \
+             keep the publication store on local storage or use a distributed lock",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reject_network_filesystem(_file: &File, _path: &Path) -> PublishResult<()> {
+    Ok(())
+}
+
+fn is_network_filesystem(magic: u64) -> bool {
+    // Linux `statfs` magic numbers, stable ABI.
+    matches!(
+        magic,
+        0x6969 // NFS
+            | 0xFF53_4D42 // CIFS
+            | 0xFE53_4D42 // SMB2/SMB3
+            | 0x5346_414F // AFS
+            | 0x7375_7245 // CODA
+            | 0x0102_1997 // 9P
+            | 0x6573_5546 // FUSE (sshfs, s3fs, ...)
+    )
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> PublishResult<()> {
@@ -1588,7 +1629,15 @@ fn render_record(record: &neodns_core::SnapshotRecord) -> String {
         &record.name
     };
     let ttl = record.ttl.map_or_else(String::new, |ttl| format!("{ttl} "));
-    let value = match record.record_type {
+    format!(
+        "{name} {ttl}IN {} {}\n",
+        record.record_type.as_str(),
+        record_rdata(record)
+    )
+}
+
+fn record_rdata(record: &neodns_core::SnapshotRecord) -> String {
+    match record.record_type {
         RecordType::Txt => quote_txt(&record.value),
         RecordType::Mx => format!(
             "{} {}",
@@ -1609,8 +1658,39 @@ fn render_record(record: &neodns_core::SnapshotRecord) -> String {
         | RecordType::Ds
         | RecordType::Sshfp
         | RecordType::Tlsa => record.value.clone(),
-    };
-    format!("{name} {ttl}IN {} {value}\n", record.record_type.as_str())
+    }
+}
+
+/// Canonical records as they should appear in an AXFR, for content verification.
+#[must_use]
+pub fn canonical_zone_records(
+    zone: &SnapshotZone,
+    primary_ns: &str,
+    admin_email: &str,
+) -> Vec<String> {
+    let primary_ns = finish_name(primary_ns.to_owned());
+    let admin_email = finish_name(admin_email.to_owned());
+    let mut records = vec![
+        format!(
+            "{}. {} IN SOA {} {} {} 3600 600 86400 300",
+            zone.name, zone.default_ttl, primary_ns, admin_email, zone.soa_serial
+        ),
+        format!("{}. {} IN NS {}", zone.name, zone.default_ttl, primary_ns),
+    ];
+    for record in &zone.records {
+        let owner = if record.name == "@" {
+            format!("{}.", zone.name)
+        } else {
+            format!("{}.{}.", record.name, zone.name)
+        };
+        records.push(format!(
+            "{owner} {} IN {} {}",
+            record.ttl.unwrap_or(zone.default_ttl),
+            record.record_type.as_str(),
+            record_rdata(record)
+        ));
+    }
+    records
 }
 
 fn finish_name(mut name: String) -> String {
@@ -2209,6 +2289,33 @@ mod tests {
         let publisher = publisher(directory.path());
         assert!(publisher.lock().is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn network_filesystems_are_rejected() {
+        for magic in [
+            0x6969,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x5346_414F,
+            0x0102_1997,
+            0x6573_5546,
+        ] {
+            assert!(is_network_filesystem(magic), "{magic:#x} must be rejected");
+        }
+        for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x794C_7630] {
+            assert!(!is_network_filesystem(magic), "{magic:#x} is local");
+        }
+    }
+
+    #[test]
+    fn lock_works_on_local_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let lock = publisher.lock().unwrap();
+        assert!(publisher.lock().is_err(), "the lock is exclusive");
+        drop(lock);
+        assert!(publisher.lock().is_ok());
     }
 
     #[test]

@@ -9,13 +9,16 @@ import {
   ConfirmDialog,
   EmptyState,
   Header,
+  IconButton,
   LoadingState,
   MenuItem,
+  MoonIcon,
   PageHeader,
   SearchField,
   Sidebar,
   SidebarGroup,
   SidebarItem,
+  SunIcon,
   useToast,
 } from '@neoui/react';
 import type {
@@ -28,6 +31,7 @@ import type {
 } from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
+import { useTheme } from '../theme.js';
 import { AccountView } from '../account/AccountView.js';
 import { ServicesView } from '../services/ServicesView.js';
 import { RecordsView } from '../zones/RecordsView.js';
@@ -43,6 +47,7 @@ export function Workspace({
   onSessionExpired: () => void;
 }) {
   const { t, locale, setLocale } = useI18n();
+  const { resolved: theme, setTheme } = useTheme();
   const { notify } = useToast();
   const [zones, setZones] = useState<Zone[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -259,6 +264,13 @@ export function Workspace({
               {t('services.title')}
             </Button>
           ) : null}
+          <IconButton
+            label={theme === 'dark' ? t('theme.toLight') : t('theme.toDark')}
+            variant="tertiary"
+            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+          >
+            {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+          </IconButton>
           <span className="neodns-locale neodns-header__locale">
             <Button
               size="sm"

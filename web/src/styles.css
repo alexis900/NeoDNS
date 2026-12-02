@@ -136,3 +136,7 @@ body {
     max-width: none;
   }
 }
+
+.neodns-theme {
+  width: min(20rem, 100%);
+}

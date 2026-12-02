@@ -61,6 +61,14 @@ struct AgentConfig {
     #[serde(default = "default_rndc_port")]
     rndc_port: u16,
     rndc_key_file: String,
+    #[serde(default = "default_content_verification")]
+    content_verification: String,
+    #[serde(default = "default_dig")]
+    dig_binary: String,
+    #[serde(default = "default_dns_server")]
+    dns_server: String,
+    #[serde(default = "default_dns_port")]
+    dns_port: u16,
     #[serde(default = "default_status_timeout")]
     status_timeout_seconds: u64,
     #[serde(default = "default_command_timeout")]
@@ -94,6 +102,22 @@ fn default_checkzone() -> String {
 
 fn default_checkconf() -> String {
     "/usr/bin/named-checkconf".to_owned()
+}
+
+fn default_content_verification() -> String {
+    "rndc".to_owned()
+}
+
+fn default_dig() -> String {
+    "/usr/bin/dig".to_owned()
+}
+
+fn default_dns_server() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_dns_port() -> u16 {
+    53
 }
 
 fn default_status_timeout() -> u64 {
@@ -196,6 +220,12 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot read agent configuration at {path}"))?;
     let config: Config = toml::from_str(&raw).context("invalid agent TOML")?;
     let agent = config.agent;
+    if !matches!(agent.content_verification.as_str(), "rndc" | "axfr") {
+        anyhow::bail!(
+            "unsupported content_verification {:?}; expected rndc or axfr",
+            agent.content_verification
+        );
+    }
     let token = std::fs::read_to_string(&agent.snapshot_token_file)
         .with_context(|| {
             format!(
@@ -446,6 +476,9 @@ async fn publish(
         let message = combine_failure(&detail, &rollback);
         report_generic_failure(client, base, token, agent, snapshot).await;
         anyhow::bail!("BIND still serves removed zones: {message}");
+    }
+    if failures.is_empty() {
+        failures.extend(verify_axfr(agent, snapshot).await);
     }
     if !failures.is_empty() {
         let detail = failures
@@ -773,6 +806,61 @@ async fn verify_zones(
         }
     }
     failures
+}
+
+async fn verify_axfr(
+    agent: &AgentConfig,
+    snapshot: &Snapshot,
+) -> std::collections::HashMap<Uuid, String> {
+    let mut failures = std::collections::HashMap::new();
+    if agent.content_verification != "axfr" {
+        return failures;
+    }
+    for zone in &snapshot.zones {
+        let mut command = Command::new(&agent.dig_binary);
+        command
+            .args(["+noall", "+answer", "AXFR", &zone.name])
+            .args([&format!("@{}", agent.dns_server), "-p"])
+            .arg(agent.dns_port.to_string());
+        let output = output_with_timeout(command, command_timeout(agent)).await;
+        let output = match output {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                failures.insert(
+                    zone.id,
+                    format!("AXFR rejected: {}", command_detail(&output)),
+                );
+                continue;
+            }
+            Err(error) => {
+                failures.insert(zone.id, format!("cannot execute AXFR: {error}"));
+                continue;
+            }
+        };
+        let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(';') && !line.trim().is_empty())
+            .map(normalize_axfr_line)
+            .collect();
+        let expected: std::collections::BTreeSet<String> =
+            neodns_dns::canonical_zone_records(zone, &agent.primary_ns, &agent.admin_email)
+                .into_iter()
+                .map(|line| normalize_axfr_line(&line))
+                .collect();
+        if actual != expected {
+            let missing: Vec<_> = expected.difference(&actual).take(3).cloned().collect();
+            let extra: Vec<_> = actual.difference(&expected).take(3).cloned().collect();
+            failures.insert(
+                zone.id,
+                format!("AXFR content mismatch; missing: {missing:?}; extra: {extra:?}"),
+            );
+        }
+    }
+    failures
+}
+
+fn normalize_axfr_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn verify_removed_zones(
@@ -1643,6 +1731,10 @@ mod tests {
             rndc_server: "127.0.0.1".to_owned(),
             rndc_port: 953,
             rndc_key_file: "/tmp/rndc.key".to_owned(),
+            content_verification: "rndc".to_owned(),
+            dig_binary: "/usr/bin/dig".to_owned(),
+            dns_server: "127.0.0.1".to_owned(),
+            dns_port: 53,
             status_timeout_seconds: 1,
             command_timeout_seconds: 1,
             allow_insecure_http: true,
@@ -1851,6 +1943,28 @@ exit 0"#,
         let body = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(body.contains("applied"));
         assert!(state.exists(), "the fake rndc must have been called");
+    }
+
+    #[tokio::test]
+    async fn axfr_content_verification_compares_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.content_verification = "axfr".to_owned();
+        let snapshot = single_zone_snapshot();
+        let expected = neodns_dns::canonical_zone_records(
+            &snapshot.zones[0],
+            &agent.primary_ns,
+            &agent.admin_email,
+        )
+        .join("\n");
+        agent.dig_binary = script(directory.path(), &format!("printf '%s\\n' '{expected}'"));
+        assert!(verify_axfr(&agent, &snapshot).await.is_empty());
+
+        agent.dig_binary = script(
+            directory.path(),
+            "printf 'test.home.arpa. 300 IN SOA ns1.example. hostmaster.example. 99 3600 600 86400 300\\n'",
+        );
+        assert!(!verify_axfr(&agent, &snapshot).await.is_empty());
     }
 
     #[tokio::test]

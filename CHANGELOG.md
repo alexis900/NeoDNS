@@ -6,6 +6,24 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-02
+
+### Added
+
+- La consola tiene modo claro, oscuro y sistema, persistido en el navegador y
+  con los tokens compartidos de NeoUI, como NeoID.
+- NeoUI 0.2.3 exporta el set completo de iconos (`SunIcon`, `MoonIcon`,
+  `SettingsIcon`, `UsersIcon`, `MoreIcon`, `EditIcon`, `ShieldIcon` y
+  `LayersIcon`); NeoDNS consume los del tema desde `@neoui/react`.
+- Verificación de contenido opcional por AXFR (`content_verification = "axfr"`):
+  el agente compara los registros que BIND sirve con el snapshot y revierte si
+  difieren.
+
+### Fixed
+
+- El almacén de publicación rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock`
+  no es coherente entre hosts, en vez de asumir exclusión mutua.
+
 ## [0.2.4] - 2026-12-02
 
 ### Fixed
