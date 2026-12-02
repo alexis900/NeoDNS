@@ -33,6 +33,8 @@ neodns-bind-agent  ->  ficheros de zona  ->  rndc reload <zona>
 - Un usuario sin privilegios para el agente (UID `65532` o equivalente).
 - Acceso de red del agente a NeoDNS por HTTPS.
 - Token de servicio (`snapshot_token`) y clave `rndc.key` compartida.
+- Par de claves Ed25519 para firmar manifiestos: privada en `/etc/neodns/manifest.key`
+  (`0600`, fuera de `zones_dir`) y pública en `/etc/neodns/manifest.pub` (`0644`).
 - Zonas servidas desde un directorio escribible por el agente y legible por
   BIND (por ejemplo `/srv/neodns/zones`).
 
@@ -126,6 +128,8 @@ checkzone_binary = "/usr/bin/named-checkzone"
 rndc_server = "127.0.0.1"
 rndc_port = 953
 rndc_key_file = "/run/secrets/rndc.key"
+manifest_key_file = "/etc/neodns/manifest.key"
+manifest_public_key_file = "/etc/neodns/manifest.pub"
 status_timeout_seconds = 10
 interval_seconds = 15
 once = false
@@ -139,6 +143,20 @@ dns_port = 53
 
 `engine` debe coincidir con `dns.engine` de NeoDNS. `interval_seconds` controla
 el heartbeat y la comprobación de snapshot.
+
+Genera el par de claves una vez, antes del primer arranque:
+
+```bash
+install -d -m 0755 /etc/neodns
+sudo -u '#65532' /usr/local/bin/neodns-bind-agent keygen \
+  --private /etc/neodns/manifest.key \
+  --public /etc/neodns/manifest.pub
+chmod 600 /etc/neodns/manifest.key
+```
+
+La clave privada nunca debe estar dentro de `zones_dir` ni en el volumen que
+BIND puede leer. La firma cubre versión, seriales, hashes y rutas; modificar el
+manifiesto invalida la release aunque se recalculen los SHA-256.
 
 Con `content_verification = "axfr"` el agente ejecuta un AXFR de cada zona y
 compara los registros servidos con el snapshot. Requiere que `allow-transfer`
@@ -264,5 +282,8 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
   hay un escape hatch: compartir el volumen por red exige un lock distribuido,
   que no forma parte de esta versión.
 - Una escritura manual en `releases/` o `current` no toma `.publish.lock`. Los
-  hashes del manifiesto la detectan al recuperar; con `content_verification =
-  "axfr"` también se detecta el contenido que BIND sirve.
+  hashes y la firma del manifiesto la detectan al recuperar; con
+  `content_verification = "axfr"` también se detecta el contenido que BIND sirve.
+- Las releases creadas antes de configurar la firma se firman al recuperar solo
+  si sus hashes cuadran. Si el almacén pudo manipularse antes, descártalo y
+  republica; la firma no puede autenticar retroactivamente datos sin ancla.

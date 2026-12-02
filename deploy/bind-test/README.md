@@ -29,6 +29,11 @@ if [ ! -s secrets/rndc.key ]; then
   printf 'key "rndc-key" {\n  algorithm hmac-sha256;\n  secret "%s";\n};\n' "$secret" > secrets/rndc.key
 fi
 chmod 644 secrets/rndc.key   # el directorio secrets/ es 0700
+if [ ! -s secrets/manifest.key ]; then
+  cargo run -q -p neodns-bind-agent -- keygen \
+    --private secrets/manifest.key --public secrets/manifest.pub
+fi
+chmod 644 secrets/manifest.key secrets/manifest.pub   # secrets/ es 0700
 cp agent.toml.example agent.toml   # adapt url and paths
 printf 'NEO_DNS_BIND_ADDRESS=192.0.2.53\nNEO_DNS_CA_CERT=/ruta/a/tu-ca.crt\n' > .env
 docker compose up -d --build

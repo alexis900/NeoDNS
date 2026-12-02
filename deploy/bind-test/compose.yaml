@@ -60,6 +60,10 @@ services:
       - snapshot_token
       - source: rndc_key
         target: rndc.key
+      - source: manifest_key
+        target: manifest.key
+      - source: manifest_public_key
+        target: manifest.pub
     volumes:
       - ./agent.toml:/etc/neodns/agent.toml:ro
       - ./zones:/zones
@@ -74,6 +78,10 @@ secrets:
     file: ../secrets/snapshot_token
   rndc_key:
     file: ./secrets/rndc.key
+  manifest_key:
+    file: ./secrets/manifest.key
+  manifest_public_key:
+    file: ./secrets/manifest.pub
 
 networks:
   dns-test:
