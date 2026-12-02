@@ -1,0 +1,25 @@
+# AppArmor confinement for the NeoDNS BIND agent.
+# Load with: apparmor_parser -r /etc/apparmor.d/neodns-bind-agent
+#include <tunables/global>
+
+profile neodns-bind-agent /usr/local/bin/neodns-bind-agent flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  #include <abstractions/nameservice>
+
+  /etc/neodns/** r,
+  /run/secrets/** r,
+  /srv/neodns/zones/** rwkl,
+  /var/lib/neodns/** rwkl,
+  /usr/bin/rndc ix,
+  /usr/sbin/rndc ix,
+  /usr/bin/named-checkzone ix,
+  /usr/bin/named-checkconf ix,
+  /usr/bin/dig ix,
+  /usr/bin/cat ix,
+
+  network inet stream,
+  network inet6 stream,
+  network unix stream,
+
+  deny /** w,
+}
