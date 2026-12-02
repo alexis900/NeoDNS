@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{
     Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
-    migrate_legacy_manifest,
+    migrate_legacy_manifest, rotate_manifest_key,
 };
 use rand::RngCore as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
@@ -289,6 +289,46 @@ fn keygen() -> Result<()> {
     Ok(())
 }
 
+fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read manifest public key at {path}"))?;
+    let bytes = hex::decode(raw.trim()).context("manifest public key must be hex encoded")?;
+    let public: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("manifest public key must be exactly 32 bytes"))?;
+    VerifyingKey::from_bytes(&public)
+        .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))
+}
+
+fn rotate_manifest() -> Result<()> {
+    let mut release = None;
+    let mut old_public = None;
+    let mut new_key = None;
+    let mut rotated_at = None;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--release" => release = arguments.next(),
+            "--old-public-key" => old_public = arguments.next(),
+            "--new-key" => new_key = arguments.next(),
+            "--at" => rotated_at = arguments.next(),
+            other => anyhow::bail!("unknown rotate-manifest argument {other:?}"),
+        }
+    }
+    let (Some(release), Some(old_public), Some(new_key)) = (release, old_public, new_key) else {
+        anyhow::bail!(
+            "usage: neodns-bind-agent rotate-manifest --release <dir> --old-public-key <path> --new-key <path> [--at <rfc3339>]"
+        );
+    };
+    let old_verifier = read_verifying_key(&old_public)?;
+    let new_key = read_signing_key(&new_key)?;
+    let rotated_at = rotated_at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let report = rotate_manifest_key(Path::new(&release), &old_verifier, &new_key, &rotated_at)?;
+    println!("rotated={}", report.rotated);
+    Ok(())
+}
+
 fn migrate_manifest() -> Result<()> {
     let mut release = None;
     let mut expected = None;
@@ -345,6 +385,7 @@ async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("keygen") => return keygen(),
         Some("migrate-manifest") => return migrate_manifest(),
+        Some("rotate-manifest") => return rotate_manifest(),
         _ => {}
     }
     tracing_subscriber::fmt()
@@ -565,7 +606,7 @@ async fn publish(
         }
     };
 
-    if let Err(error) = write_named_conf(publisher, &pending, agent, snapshot) {
+    if let Err(error) = write_named_conf(&locked, &pending, agent, snapshot) {
         let _ = locked.discard(&pending);
         report_generic_failure(client, base, token, agent, snapshot).await;
         return Err(error).context("cannot render named.conf");
@@ -1587,7 +1628,7 @@ fn ensure_current_conf(root: &Path) -> Result<()> {
 }
 
 fn write_named_conf(
-    publisher: &FilePublisher,
+    publisher: &neodns_dns::LockedPublisher<'_>,
     pending: &PendingRelease,
     agent: &AgentConfig,
     snapshot: &Snapshot,
@@ -1767,10 +1808,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let snapshot = single_zone_snapshot();
-        let pending = locked(&publisher).stage(&snapshot).unwrap();
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.bind_zones_dir = Some("/zones".to_owned());
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
 
         let catalog = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(catalog.contains(&format!(
@@ -1789,14 +1831,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let mut snapshot = single_zone_snapshot();
-        let pending = locked(&publisher).stage(&snapshot).unwrap();
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot).unwrap();
         let agent = agent_config();
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion no;"));
         assert!(body.contains("dnssec-validation auto;"));
         assert!(body.contains("allow-transfer { none; };"));
         assert!(!body.contains("forwarders"));
+        drop(locked);
 
         snapshot.settings = Some(neodns_core::EngineSettings {
             engine: "bind".to_owned(),
@@ -1807,10 +1851,11 @@ mod tests {
             allow_transfer: vec!["10.0.0.0/8".to_owned()],
             updated_at: None,
         });
-        let pending = locked(&publisher)
+        let locked = publisher.locked().unwrap();
+        let pending = locked
             .stage(&snapshot_with_version(&snapshot, "settings"))
             .unwrap();
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion yes;"));
         assert!(body.contains("dnssec-validation no;"));
@@ -1859,10 +1904,6 @@ mod tests {
         assert!(validate_base_url("ftp://neodns.example", true).is_err());
         assert!(validate_base_url("https://user:pass@neodns.example", false).is_err());
         assert!(validate_base_url("not a url", false).is_err());
-    }
-
-    fn locked(publisher: &FilePublisher) -> neodns_dns::LockedPublisher<'_> {
-        publisher.locked().unwrap()
     }
 
     fn agent_config() -> AgentConfig {
@@ -1953,11 +1994,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = FilePublisher::new(directory.path(), "ns1.example", "hostmaster.example");
         let snapshot = single_zone_snapshot();
-        let pending = locked(&publisher).stage(&snapshot).unwrap();
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
         agent.bind_zones_dir = None;
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         (directory, snapshot, pending, agent)
     }
 
@@ -2062,7 +2104,7 @@ mod tests {
         let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         let activation = locked.activate(&pending).unwrap();
         locked.mark_verified(&activation).unwrap();
         locked.confirm(&activation).unwrap();
@@ -2154,7 +2196,7 @@ exit 0"#,
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
         agent.bind_zones_dir = None;
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         let activation = locked.activate(&pending).unwrap();
         locked.mark_verified(&activation).unwrap();
         locked.confirm(&activation).unwrap();
@@ -2227,7 +2269,7 @@ exit 0"#,
         let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
-        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        write_named_conf(&locked, &pending, &agent, &snapshot).unwrap();
         let activation = locked.activate(&pending).unwrap();
         locked.mark_verified(&activation).unwrap();
         locked.confirm(&activation).unwrap();

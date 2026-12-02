@@ -158,12 +158,22 @@ La clave privada nunca debe estar dentro de `zones_dir` ni en el volumen que
 BIND puede leer. La firma cubre versión, seriales, hashes y rutas; modificar el
 manifiesto invalida la release aunque se recalculen los SHA-256.
 
-Rotación de claves: las releases firmadas con la clave anterior dejan de ser
-válidas en cuanto se cambia el par; no hay re-firma automática de contenido ya
-firmado. Para rotar, detén el agente, conserva un respaldo, publica una release
-nueva con la clave nueva y descarta las antiguas (o migra las legacy sin firma
-antes de retirar la clave vieja). Una clave pública distinta a la privada impide
-arrancar el agente.
+Rotación de claves: el comando `rotate-manifest` re-firma una release desde la
+clave pública anterior a la nueva, después de verificar la firma antigua y todos
+los hashes. Es idempotente y deja `rotations` en el manifiesto firmado:
+
+```bash
+sudo -u '#65532' /usr/local/bin/neodns-bind-agent rotate-manifest \
+  --release /srv/neodns/zones/releases/<release> \
+  --old-public-key /etc/neodns/manifest.pub \
+  --new-key /etc/neodns/manifest-new.key \
+  --at 2026-12-02T00:00:00Z
+```
+
+Repite por release antes de cambiar la configuración del agente. Sin la clave
+pública anterior no se puede autenticar el historial; en ese caso republica con
+la clave nueva. Una clave pública distinta a la privada impide arrancar el
+agente.
 
 Con `content_verification = "axfr"` el agente ejecuta un AXFR de cada zona y
 compara los registros servidos con el snapshot. Requiere que `allow-transfer`

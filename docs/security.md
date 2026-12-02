@@ -140,7 +140,8 @@
   `.publish.lock` que el agente, valida que la secuencia no esté duplicada y
   conserva las releases legacy confirmadas más recientes (hasta el límite de
   retención) durante la poda hasta que se migren o se retiren manualmente. Rotar la clave invalida las releases antiguas: no
-  hay re-firma automática y debe republicarse con la clave nueva.
+  hay re-firma automática: usa `rotate-manifest` con la clave pública anterior
+  o republica con la clave nueva.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre
