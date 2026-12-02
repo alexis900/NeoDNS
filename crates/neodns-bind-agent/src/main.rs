@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
 use neodns_dns::{
     Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
-    migrate_legacy_manifest, rotate_manifest_key,
+    migrate_legacy_manifest, migrate_marker, rotate_manifest_key,
 };
 use rand::RngCore as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
@@ -301,6 +301,30 @@ fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
         .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))
 }
 
+fn migrate_marker_command() -> Result<()> {
+    let mut release = None;
+    let mut marker = None;
+    let mut key_path = None;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--release" => release = arguments.next(),
+            "--marker" => marker = arguments.next(),
+            "--key" => key_path = arguments.next(),
+            other => anyhow::bail!("unknown migrate-marker argument {other:?}"),
+        }
+    }
+    let (Some(release), Some(marker), Some(key_path)) = (release, marker, key_path) else {
+        anyhow::bail!(
+            "usage: neodns-bind-agent migrate-marker --release <dir> --marker <verified|confirmed> --key <path>"
+        );
+    };
+    let key = read_signing_key(&key_path)?;
+    let changed = migrate_marker(Path::new(&release), &marker, &key)?;
+    println!("migrated={changed}");
+    Ok(())
+}
+
 fn rotate_manifest() -> Result<()> {
     let mut release = None;
     let mut old_public = None;
@@ -386,6 +410,7 @@ async fn main() -> Result<()> {
         Some("keygen") => return keygen(),
         Some("migrate-manifest") => return migrate_manifest(),
         Some("rotate-manifest") => return rotate_manifest(),
+        Some("migrate-marker") => return migrate_marker_command(),
         _ => {}
     }
     tracing_subscriber::fmt()

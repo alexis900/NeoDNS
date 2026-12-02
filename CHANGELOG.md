@@ -6,6 +6,21 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-02
+
+### Security
+
+- Los marcadores `verified` y `confirmed` se firman con Ed25519. Incluyen
+  formato, propósito, versión, SHA-256 del manifiesto y `key_id`, y rechazan
+  campos duplicados, desconocidos, firmas inválidas y propósitos cruzados.
+- `rotate-manifest` reemite los marcadores válidos con la clave nueva y queda
+  preparado para reintentos tras una rotación interrumpida.
+- `migrate-marker` reemplaza marcadores legacy de forma explícita y con el
+  manifiesto firmado como ancla; la recuperación nunca los migra sola.
+- La política de replay se apoya en la secuencia monotónica autenticada y en el
+  vínculo marcador-manifiesto; una restauración completa del almacén queda fuera
+  del modelo de amenazas sin estado externo.
+
 ## [0.2.8] - 2026-12-02
 
 ### Added
