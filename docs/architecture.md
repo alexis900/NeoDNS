@@ -75,6 +75,7 @@ Cookie neodns_session
      -> SELECT ... WHERE revoked_at IS NULL AND expires_at > now()
      -> descifra tokens con AES-256-GCM y AAD = id de sesión
      -> si el access token caduca, refresca y actualiza UserInfo
+     -> si venció sessions.revalidate_seconds, revalida con UserInfo
      -> si el método muta, compara X-CSRF-Token con la cookie CSRF
   -> handler
      -> principal.require(Permission::…)
@@ -114,6 +115,14 @@ Son dos decisiones distintas y tienen configuración distinta:
 - Renovación: cuando faltan menos de 30 segundos, se canjea el refresh token.
   NeoID lo rota; NeoDNS guarda el nuevo y actualiza permisos y organización. Si
   la organización cambia, la sesión se revoca.
+- Revalidación: cada `sessions.revalidate_seconds` (30 por defecto) se consulta
+  UserInfo con el access token actual, sin rotarlo. Los permisos, `aal`, `amr`,
+  nombre y correo se actualizan. Un `401`/`403` revoca la sesión local; un fallo
+  transitorio del proveedor se registra y se reintenta en el siguiente intervalo.
+- Rate limiting: ventana fija de 60 s por IP en `/v1/auth/login`,
+  `/v1/auth/callback` y el resto de `/v1/`. `/healthz` nunca se limita. El
+  limitador es en proceso y usa la última entrada de `X-Forwarded-For` solo si
+  `rate_limit.trust_forwarded_for` está activo.
 - Logout: revoca la fila local, revoca el refresh token en NeoID y devuelve la
   URL de `end_session` con `id_token_hint` para cerrar también la sesión del OP.
 

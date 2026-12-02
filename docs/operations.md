@@ -268,6 +268,35 @@ dig @192.0.2.53 -p 5354 www.test.example A +short
 - Necesita una clave `rndc.key` compartida y el token de snapshot.
 - BIND exige un A/AAAA para el NS de la zona; el registro `ns1` debe existir.
 
+## Sesiones y límites
+
+```toml
+[sessions]
+key_file = "deploy/secrets/session_key"
+ttl_hours = 12
+# UserInfo cada 30 s para detectar revocaciones en NeoID. 0 lo desactiva, pero
+# producción lo rechaza.
+revalidate_seconds = 30
+
+[rate_limit]
+enabled = true
+login_per_minute = 20
+api_per_minute = 600
+# Detrás de Caddy: usa la última entrada de X-Forwarded-For. Expuesto
+# directamente debe quedar en false.
+trust_forwarded_for = false
+```
+
+- El limitador es una ventana fija de 60 s por IP. `/healthz` no se limita.
+  Al agotar el presupuesto la API responde `429` con `Retry-After`.
+- Con `trust_forwarded_for = false` detrás de un proxy todos los usuarios
+  comparten la IP del proxy y el límite se vuelve global. Actívalo solo si el
+  proxy está en la misma máquina o en una red de confianza y sobrescribe
+  `X-Forwarded-For`.
+- La revalidación consulta UserInfo sin rotar tokens. Si NeoID no responde, la
+  sesión sigue viva un intervalo más y se reintenta; un `401`/`403` la revoca.
+- Varias réplicas necesitan un limitador compartido: este es en proceso.
+
 ## Healthcheck
 
 ```bash
@@ -295,6 +324,7 @@ Devuelve `200 {"status":"ok","version":"0.3.0"}` cuando PostgreSQL responde.
 | Bucle de login | Redirect URI distinta, cookies `Secure` en HTTP o `SameSite` bloqueado |
 | `missing permission neodns.zone.write` | El rol asignado en NeoID no concede el permiso |
 | La sesión caduca al instante | `sessions.key` cambió o el refresh token fue revocado |
+| `429 rate limit exceeded` | Se agotó el presupuesto por IP; espera `Retry-After` o revisa `rate_limit` y `trust_forwarded_for` |
 
 ## Rotación de secretos
 

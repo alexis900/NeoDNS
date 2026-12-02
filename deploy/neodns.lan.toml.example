@@ -46,6 +46,14 @@ organization = "homelab"
 [sessions]
 key_file = "/run/secrets/session_key"
 ttl_hours = 12
+revalidate_seconds = 30
+
+[rate_limit]
+enabled = true
+login_per_minute = 20
+api_per_minute = 600
+# Caddy is the only entry point and overwrites X-Forwarded-For.
+trust_forwarded_for = true
 
 [dns]
 snapshot_token_file = "/run/secrets/snapshot_token"

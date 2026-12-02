@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::crypto::SecretCipher;
 use crate::error::{AuthError, Result};
-use crate::oidc::{OidcClient, TokenBundle, principal_from_userinfo};
+use crate::oidc::{OidcClient, TokenBundle, UserInfo, principal_from_userinfo};
 
 /// Identity and tenant snapshot attached to a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +86,8 @@ pub struct AuthenticatedSession {
 pub struct SessionSettings {
     /// Absolute session lifetime.
     pub ttl: Duration,
+    /// How long a session may go without a UserInfo check. Zero disables it.
+    pub revalidate_after: Duration,
 }
 
 /// Creates, loads and revokes sessions. The OIDC client is optional so tests
@@ -96,6 +98,7 @@ pub struct SessionService {
     cipher: SecretCipher,
     oidc: Option<Arc<OidcClient>>,
     ttl: Duration,
+    revalidate_after: Duration,
     refresh_locks: Arc<std::sync::Mutex<HashMap<Uuid, Arc<Mutex<()>>>>>,
 }
 
@@ -113,6 +116,7 @@ impl SessionService {
             cipher,
             oidc,
             ttl: settings.ttl,
+            revalidate_after: settings.revalidate_after,
             refresh_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -176,7 +180,8 @@ impl SessionService {
         let row = sqlx::query(
             "SELECT id, csrf_token, subject_id, organization_id, organization_slug,
                     display_name, email, permissions, aal, amr,
-                    tokens_ciphertext, tokens_nonce, access_expires_at, expires_at
+                    tokens_ciphertext, tokens_nonce, access_expires_at, expires_at,
+                    revalidated_at
                FROM auth_sessions
               WHERE token_hash = $1
                 AND revoked_at IS NULL
@@ -200,6 +205,7 @@ impl SessionService {
             }
         }
         let (mut tokens, mut principal) = self.decode_row(&row, session_id)?;
+        let revalidated_at: DateTime<Utc> = row.try_get("revalidated_at")?;
         if tokens.access_expires_at <= Utc::now() + Duration::seconds(30) {
             // Serialize refreshes within this process. NeoID rotates the
             // refresh token and treats a reused one as a family compromise.
@@ -217,6 +223,13 @@ impl SessionService {
                 tokens = fresh_tokens;
                 principal = fresh_principal;
             }
+        } else if self.oidc.is_some()
+            && revalidation_due(revalidated_at, Utc::now(), self.revalidate_after)
+        {
+            let (next_tokens, next_principal) =
+                self.revalidate(session_id, &tokens, &principal).await?;
+            tokens = next_tokens;
+            principal = next_principal;
         }
         sqlx::query("UPDATE auth_sessions SET last_seen_at = now() WHERE id = $1")
             .bind(session_id)
@@ -286,7 +299,8 @@ impl SessionService {
         sqlx::query(
             "SELECT id, csrf_token, subject_id, organization_id, organization_slug,
                     display_name, email, permissions, aal, amr,
-                    tokens_ciphertext, tokens_nonce, access_expires_at, expires_at
+                    tokens_ciphertext, tokens_nonce, access_expires_at, expires_at,
+                    revalidated_at
                FROM auth_sessions
               WHERE id = $1
                 AND revoked_at IS NULL
@@ -341,6 +355,7 @@ impl SessionService {
             Err(error) => {
                 if matches!(error, AuthError::Oidc(_)) {
                     self.revoke(session_id, "refresh rejected").await;
+                    return Err(AuthError::Unauthenticated);
                 }
                 return Err(error);
             }
@@ -353,23 +368,14 @@ impl SessionService {
             }
             Err(error) => return Err(error),
         };
-        let info_aal = info.aal;
-        let info_amr = info.amr.clone();
-        let mut next = principal_from_userinfo(
-            info,
-            Some(&principal.organization_slug),
-            Some(principal.organization_id),
-        )?;
-        // UserInfo is authoritative; keep the stored assurance only when the
-        // provider does not report it on refresh.
-        if info_aal.is_none() {
-            next.aal = principal.aal;
-        }
-        if info_amr.is_empty() {
-            next.amr.clone_from(&principal.amr);
-        }
-        if next.organization_id != principal.organization_id {
-            self.revoke(session_id, "organization changed").await;
+        let Ok(next) = Self::next_principal(principal, info) else {
+            self.revoke(session_id, "userinfo invalid").await;
+            return Err(AuthError::Unauthenticated);
+        };
+        if next.subject_id != principal.subject_id
+            || next.organization_id != principal.organization_id
+        {
+            self.revoke(session_id, "identity changed").await;
             return Err(AuthError::Unauthenticated);
         }
         let payload = serde_json::to_vec(&bundle)
@@ -379,7 +385,8 @@ impl SessionService {
             "UPDATE auth_sessions
                 SET tokens_ciphertext = $2, tokens_nonce = $3,
                     access_expires_at = $4, display_name = $5, email = $6,
-                    permissions = $7, aal = $8, amr = $9, last_seen_at = now()
+                    permissions = $7, aal = $8, amr = $9, last_seen_at = now(),
+                    revalidated_at = now()
               WHERE id = $1 AND revoked_at IS NULL",
         )
         .bind(session_id)
@@ -394,6 +401,134 @@ impl SessionService {
         .execute(&self.pool)
         .await?;
         Ok((bundle, next))
+    }
+
+    /// Revalidates a session with UserInfo without rotating its tokens.
+    ///
+    /// A definitive rejection revokes the local session after one refresh
+    /// attempt. A provider outage is fail-open for one interval: the attempt is
+    /// recorded so the next request does not hammer NeoID, and the session
+    /// stays bounded by its absolute expiry.
+    async fn revalidate(
+        &self,
+        session_id: Uuid,
+        tokens: &TokenBundle,
+        principal: &Principal,
+    ) -> Result<(TokenBundle, Principal)> {
+        let oidc = self.oidc.as_ref().ok_or(AuthError::Unauthenticated)?;
+        match oidc.userinfo(&tokens.access_token).await {
+            Ok(info) => {
+                let next = self.persist_identity(session_id, principal, info).await?;
+                Ok((tokens.clone(), next))
+            }
+            Err(AuthError::Unauthenticated) => {
+                self.after_rejected_userinfo(session_id, tokens).await
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "cannot revalidate session; deferring until the next interval"
+                );
+                self.touch_revalidated(session_id).await?;
+                Ok((tokens.clone(), principal.clone()))
+            }
+        }
+    }
+
+    /// Handles a UserInfo rejection: another request may have refreshed first,
+    /// otherwise the refresh token is used once to recover.
+    async fn after_rejected_userinfo(
+        &self,
+        session_id: Uuid,
+        rejected: &TokenBundle,
+    ) -> Result<(TokenBundle, Principal)> {
+        let lock = self.refresh_lock(session_id);
+        let _guard = lock.lock().await;
+        let fresh = self.load_by_id(session_id).await?;
+        let (fresh_tokens, fresh_principal) = self.decode_row(&fresh, session_id)?;
+        if fresh_tokens.access_token != rejected.access_token {
+            let oidc = self.oidc.as_ref().ok_or(AuthError::Unauthenticated)?;
+            return match oidc.userinfo(&fresh_tokens.access_token).await {
+                Ok(info) => {
+                    let next = self
+                        .persist_identity(session_id, &fresh_principal, info)
+                        .await?;
+                    Ok((fresh_tokens, next))
+                }
+                Err(AuthError::Unauthenticated) => {
+                    self.revoke(session_id, "userinfo rejected").await;
+                    Err(AuthError::Unauthenticated)
+                }
+                Err(error) => Err(error),
+            };
+        }
+        self.refresh(session_id, &fresh_tokens, &fresh_principal)
+            .await
+    }
+
+    /// Stores the authoritative UserInfo claims without touching the tokens.
+    async fn persist_identity(
+        &self,
+        session_id: Uuid,
+        principal: &Principal,
+        info: UserInfo,
+    ) -> Result<Principal> {
+        let Ok(next) = Self::next_principal(principal, info) else {
+            self.revoke(session_id, "userinfo invalid").await;
+            return Err(AuthError::Unauthenticated);
+        };
+        if next.subject_id != principal.subject_id
+            || next.organization_id != principal.organization_id
+        {
+            self.revoke(session_id, "identity changed").await;
+            return Err(AuthError::Unauthenticated);
+        }
+        sqlx::query(
+            "UPDATE auth_sessions
+                SET display_name = $2, email = $3, permissions = $4,
+                    aal = $5, amr = $6, last_seen_at = now(),
+                    revalidated_at = now()
+              WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(&next.display_name)
+        .bind(&next.email)
+        .bind(serde_json::to_value(&next.permissions)?)
+        .bind(next.aal)
+        .bind(serde_json::to_value(&next.amr)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(next)
+    }
+
+    async fn touch_revalidated(&self, session_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE auth_sessions SET revalidated_at = now()
+              WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn next_principal(principal: &Principal, info: UserInfo) -> Result<Principal> {
+        let info_aal = info.aal;
+        let info_amr = info.amr.clone();
+        let mut next = principal_from_userinfo(
+            info,
+            Some(&principal.organization_slug),
+            Some(principal.organization_id),
+        )?;
+        // UserInfo is authoritative; keep the stored assurance only when the
+        // provider does not report it on revalidation.
+        if info_aal.is_none() {
+            next.aal = principal.aal;
+        }
+        if info_amr.is_empty() {
+            next.amr.clone_from(&principal.amr);
+        }
+        Ok(next)
     }
 
     async fn revoke(&self, session_id: Uuid, reason: &str) {
@@ -424,6 +559,18 @@ fn hash_token(token: &str) -> Vec<u8> {
 
 fn prune_unused_locks(locks: &mut HashMap<Uuid, Arc<Mutex<()>>>) {
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+}
+
+/// Whether a session must be revalidated with UserInfo.
+///
+/// `interval <= 0` disables revalidation. A clock that moved backwards is
+/// treated as due rather than trusting a future timestamp.
+fn revalidation_due(last: DateTime<Utc>, now: DateTime<Utc>, interval: Duration) -> bool {
+    if interval <= Duration::zero() {
+        return false;
+    }
+    let elapsed = now.signed_duration_since(last);
+    elapsed < Duration::zero() || elapsed >= interval
 }
 
 #[cfg(test)]
@@ -470,5 +617,29 @@ mod tests {
         };
         assert!(principal.require(Permission::ZoneRead).is_ok());
         assert!(principal.require(Permission::ZoneWrite).is_err());
+    }
+
+    #[test]
+    fn revalidation_respects_its_interval() {
+        let now = Utc::now();
+        let interval = Duration::seconds(30);
+        assert!(!revalidation_due(now, now, interval));
+        assert!(!revalidation_due(
+            now - Duration::seconds(29),
+            now,
+            interval
+        ));
+        assert!(revalidation_due(now - Duration::seconds(30), now, interval));
+        assert!(revalidation_due(now + Duration::seconds(5), now, interval));
+    }
+
+    #[test]
+    fn zero_interval_disables_revalidation() {
+        let now = Utc::now();
+        assert!(!revalidation_due(
+            now - Duration::hours(1),
+            now,
+            Duration::zero()
+        ));
     }
 }

@@ -7,10 +7,9 @@
 - Aislamiento por organización, auditoría append-only y OpenAPI.
 - Consola NeoUI con ES/EN.
 
-## 0.2 — Motor DNS (actual)
+## 0.2 — Motor DNS
 
-- [x] Contrato de snapshot versionado y endpoint de servicio.
-- [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
+- [x] Contrato de snapshot versionado y endpoint de servicio.- [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
 - [x] Agente BIND 9: snapshot -> ficheros -> `rndc reconfig`, con servidor de
   pruebas en `:5354`.
 - [x] Estado de publicación por zona y drift en la vista Servicios.
@@ -26,11 +25,14 @@
 - Estado de publicación por zona: `pending`, `applied`, `failed`.
 - Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
 - Paginación y búsqueda en zonas, registros y auditoría.
-- Revalidación de sesión en cada petición o introspección, para revocación
-  inmediata.
-- Rate limiting de login y API.
+- [x] Revalidación de sesión con UserInfo cada `sessions.revalidate_seconds`;
+  un `401` revoca la sesión local.
+- [x] Rate limiting de login y API por IP, con `429` y `Retry-After`.
 
-## 0.3 — Operación
+## 0.3 — Operación (actual)
+
+0.3.0 fue una release de refactorización sin cambios funcionales; las funciones
+de operación de esta línea siguen pendientes.
 
 - Métricas Prometheus y trazas OpenTelemetry.
 - Rotación versionada de la clave de sesión.

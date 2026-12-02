@@ -57,6 +57,19 @@ organization = "homelab"
 # Generate with: cargo run -p neodns-server -- keygen
 key_file = "deploy/secrets/session_key"
 ttl_hours = 12
+# Revalidate the session with UserInfo every N seconds. 0 disables it;
+# production requires a positive value.
+revalidate_seconds = 30
+
+[rate_limit]
+enabled = true
+# Login and callback requests allowed per client and minute.
+login_per_minute = 20
+# Remaining /v1/ requests allowed per client and minute.
+api_per_minute = 600
+# Enable behind a TLS proxy so the client IP comes from X-Forwarded-For.
+# Keep it false when the API is exposed directly.
+trust_forwarded_for = false
 
 [dns]
 # Bearer token used by DNS engine adapters to read /v1/dns/snapshot.

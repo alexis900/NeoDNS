@@ -9,6 +9,8 @@ use neodns_core::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::rate_limit::RateLimiter;
+
 /// Organization allowed to run installation-wide operations.
 ///
 /// Only the stable id is kept: a slug is mutable and never participates in an
@@ -17,6 +19,30 @@ use uuid::Uuid;
 pub struct ControlOrganization {
     /// Stable organization id.
     pub id: Uuid,
+}
+
+/// Request rate limiting applied at the HTTP boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    /// Whether the limiter is active.
+    pub enabled: bool,
+    /// Login and callback requests allowed per client and minute.
+    pub login_per_minute: u32,
+    /// Remaining `/v1/` requests allowed per client and minute.
+    pub api_per_minute: u32,
+    /// Use the last `X-Forwarded-For` entry instead of the socket address.
+    pub trust_forwarded_for: bool,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            login_per_minute: 20,
+            api_per_minute: 600,
+            trust_forwarded_for: false,
+        }
+    }
 }
 
 /// HTTP-facing configuration that is not secret.
@@ -51,6 +77,8 @@ pub struct ApiConfig {
     pub session_ttl_seconds: i64,
     /// Maximum request body size.
     pub body_limit: usize,
+    /// Login and API rate limits.
+    pub rate_limit: RateLimitConfig,
 }
 
 impl Default for ApiConfig {
@@ -70,6 +98,7 @@ impl Default for ApiConfig {
             post_login_redirect: "/".to_owned(),
             session_ttl_seconds: 43_200,
             body_limit: 256 * 1024,
+            rate_limit: RateLimitConfig::default(),
         }
     }
 }
@@ -97,6 +126,8 @@ pub struct AppState {
     pub publications: Arc<PublicationService>,
     /// Engine settings published with the snapshot.
     pub settings: Arc<SettingsService>,
+    /// In-process login and API rate limiter.
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 impl AppState {
@@ -108,6 +139,7 @@ impl AppState {
         sessions: Arc<SessionService>,
         login: Option<Arc<LoginService>>,
     ) -> Self {
+        let rate_limit = config.rate_limit;
         Self {
             config: Arc::new(config),
             zones: Arc::new(ZoneService::new(pool.clone())),
@@ -116,6 +148,10 @@ impl AppState {
             snapshots: Arc::new(SnapshotService::new(pool.clone())),
             publications: Arc::new(PublicationService::new(pool.clone())),
             settings: Arc::new(SettingsService::new(pool.clone())),
+            rate_limiter: Arc::new(RateLimiter::new(
+                rate_limit.login_per_minute,
+                rate_limit.api_per_minute,
+            )),
             sessions,
             login,
             pool,

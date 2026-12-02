@@ -2,6 +2,7 @@
 
 mod config;
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -106,6 +107,7 @@ async fn serve() -> Result<()> {
         Some(oidc.clone()),
         SessionSettings {
             ttl: chrono::Duration::hours(config.sessions.ttl_hours),
+            revalidate_after: chrono::Duration::seconds(config.sessions.revalidate_seconds),
         },
     ));
     let login = Arc::new(LoginService::new(pool.clone(), cipher, oidc));
@@ -120,10 +122,13 @@ async fn serve() -> Result<()> {
         public_url = %config.server.public_url,
         "NeoDNS listening"
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server failed")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server failed")
 }
 
 async fn shutdown_signal() {

@@ -212,7 +212,12 @@ impl OidcClient {
         let response = request
             .request_async(&self.http)
             .await
-            .map_err(|error| AuthError::Oidc(format!("refresh failed: {error}")))?;
+            .map_err(|error| match error {
+                openidconnect::RequestTokenError::Request(
+                    openidconnect::HttpClientError::Reqwest(error),
+                ) => AuthError::Network(*error),
+                error => AuthError::Oidc(format!("refresh failed: {error}")),
+            })?;
         Ok(Self::bundle_from(&response))
     }
 
@@ -244,8 +249,17 @@ impl OidcClient {
             .header("Accept", "application/json")
             .send()
             .await?;
-        if !response.status().is_success() {
+        let status = response.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
             return Err(AuthError::Unauthenticated);
+        }
+        if !status.is_success() {
+            return Err(AuthError::Oidc(format!(
+                "userinfo failed with status {status}"
+            )));
         }
         response
             .json::<UserInfo>()

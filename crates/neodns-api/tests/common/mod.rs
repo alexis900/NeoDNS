@@ -116,6 +116,7 @@ pub async fn harness_with(
         None,
         SessionSettings {
             ttl: chrono::Duration::hours(1),
+            revalidate_after: chrono::Duration::zero(),
         },
     ));
     let principal = principal_in(organization_id, organization_slug, permissions);
