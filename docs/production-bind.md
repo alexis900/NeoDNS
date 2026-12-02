@@ -158,13 +158,21 @@ La clave privada nunca debe estar dentro de `zones_dir` ni en el volumen que
 BIND puede leer. La firma cubre versión, seriales, hashes y rutas; modificar el
 manifiesto invalida la release aunque se recalculen los SHA-256.
 
+Rotación de claves: las releases firmadas con la clave anterior dejan de ser
+válidas en cuanto se cambia el par; no hay re-firma automática de contenido ya
+firmado. Para rotar, detén el agente, conserva un respaldo, publica una release
+nueva con la clave nueva y descarta las antiguas (o migra las legacy sin firma
+antes de retirar la clave vieja). Una clave pública distinta a la privada impide
+arrancar el agente.
+
 Con `content_verification = "axfr"` el agente ejecuta un AXFR de cada zona y
 compara los registros servidos con el snapshot. Requiere que `allow-transfer`
 incluya la dirección del agente; en **Servicios → Configuración del motor DNS**
 pon solo esa red o IP, nunca `any`, y mantén `allow-query` según tu política. Si
 la comparación falla, la release no se confirma y se revierte. Este modo consume
-un AXFR por publicación y por zona; es el que detecta cambios hechos directamente
-en los ficheros de BIND sin pasar por el agente.
+un AXFR por publicación, zona y arranque/reconciliación; es el que detecta
+cambios hechos directamente en los ficheros de BIND sin pasar por el agente. Un
+ciclo sin snapshot nuevo (304) no repite el AXFR.
 
 ## 4. Primer arranque
 
@@ -284,6 +292,24 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
 - Una escritura manual en `releases/` o `current` no toma `.publish.lock`. Los
   hashes y la firma del manifiesto la detectan al recuperar; con
   `content_verification = "axfr"` también se detecta el contenido que BIND sirve.
-- Las releases creadas antes de configurar la firma se firman al recuperar solo
-  si sus hashes cuadran. Si el almacén pudo manipularse antes, descártalo y
-  republica; la firma no puede autenticar retroactivamente datos sin ancla.
+- Las releases creadas antes de configurar la firma no se recuperan ni se
+  confirman. Migra solo con un digest del manifiesto obtenido fuera del almacén
+  (copia de seguridad, auditoría o registro del servidor):
+
+  ```bash
+  sha256sum /ruta/confiable/manifest.json
+  sudo -u '#65532' /usr/local/bin/neodns-bind-agent migrate-manifest \
+    --release /srv/neodns/zones/releases/<release> \
+    --expected-sha256 <sha256> \
+    --sequence <secuencia> \
+    --key /etc/neodns/manifest.key
+  ```
+
+  El comando toma el lock de publicación: detén el agente o espera a que no
+  esté publicando. Valida hashes, escribe la secuencia, firma, deja
+  `migration.from_sha256` en el manifiesto y es idempotente. Si no hay un digest
+  confiable, descarta el almacén y republica: la firma no puede autenticar
+  retroactivamente datos sin ancla.
+- Una release activada sin `sequence` o con una secuencia fuera del manifiesto
+  firmado es inválida. No edites `sequence` a mano; la siguiente operación de
+  publicación debe crear una release nueva.

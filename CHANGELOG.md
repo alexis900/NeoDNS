@@ -6,6 +6,34 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-02
+
+### Security
+
+- Los manifiestos legacy ya no se firman durante la recuperación. La migración
+  es un comando explícito que exige el SHA-256 del manifiesto obtenido fuera del
+  almacén, valida los hashes y deja un registro firmado.
+- `sequence` es obligatorio y está cubierto por el manifiesto firmado en toda
+  release activada; un fichero o entrada fuera del manifiesto invalida la
+  release.
+- La generación de secuencias falla cerrada ante directorios, entradas o
+  secuencias ilegibles, y no emite un número si no pudo enumerar el almacén.
+- La verificación AXFR compara registros DNS tipados y canónicos: nombres,
+  TTL, clase, tipo y RDATA, incluyendo IPv4/IPv6, TXT por segmentos, CAA, DS,
+  SSHFP y TLSA.
+
+### Added
+
+- `neodns-bind-agent migrate-manifest` para migrar releases legacy con un
+  digest de confianza y una secuencia explícita.
+
+### Changed
+
+- **BREAKING:** el agente exige `manifest_public_key_file`. La clave privada
+  debe ser un fichero regular sin permisos de grupo/mundo. En Docker, ajusta el
+  propietario a UID 65532 y el modo a `0600`; revisa
+  `docs/production-bind.md` antes de actualizar.
+
 ## [0.2.6] - 2026-12-02
 
 ### Security

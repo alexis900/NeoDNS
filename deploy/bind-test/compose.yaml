@@ -62,8 +62,14 @@ services:
         target: rndc.key
       - source: manifest_key
         target: manifest.key
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
       - source: manifest_public_key
         target: manifest.pub
+        uid: "65532"
+        gid: "65532"
+        mode: 0444
     volumes:
       - ./agent.toml:/etc/neodns/agent.toml:ro
       - ./zones:/zones

@@ -112,24 +112,35 @@
   defecto) el agente comprueba el serial SOA cargado, la ausencia de zonas
   eliminadas y los hashes del manifiesto (zonas y `named.conf`). Con
   `content_verification = "axfr"` además transfiere cada zona desde BIND y
-  compara el conjunto de registros con el snapshot; requiere `allow-transfer`
-  limitado al agente y `dig` en la imagen. Una diferencia de contenido fuerza
+  compara registros DNS tipados (owner, TTL, clase, tipo y RDATA), no texto:
+  nombres sin distinguir mayúsculas, IPv4/IPv6 normalizadas, TXT por segmentos,
+  CAA, DS, SSHFP y TLSA canónicos. Requiere `allow-transfer` limitado al agente
+  y `dig` en la imagen. Se ejecuta en cada publicación y en la vía rápida de
+  arranque/reconciliación; un ciclo 304 sin snapshot nuevo no revalida el
+  contenido. Una diferencia semántica o una respuesta malformada fuerza
   rollback y reporte de fallo.
 - **Fallo transitorio de `rndc`:** hay tres intentos con backoff para `reconfig`
   y `reload`. Un fallo que dure más puede provocar rollback.
 - **Orden de recuperación:** las releases confirmadas se ordenan por una
-  secuencia persistida (`.sequence` y `sequence` por release), no por `mtime`;
-  las releases antiguas sin secuencia usan `mtime` como fallback. Un contador
-  raíz corrupto o desbordado falla de forma explícita; una secuencia de release
-  inválida excluye esa release y se registra.
+  secuencia persistida (`.sequence` y `sequence` por release); `mtime` solo
+  desempata secuencias iguales. Toda release activada debe declarar `sequence`
+  en el manifiesto firmado. Un contador raíz corrupto, una entrada ilegible o
+  una secuencia inválida abortan la operación: nunca se sustituyen por cero ni
+  se ignora la release para seguir emitiendo números.
 - **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero y una
   firma Ed25519 sobre el documento sin el campo `signature`. La clave privada
   vive fuera de `zones_dir` y la pública se configura como ancla externa; una
   release truncada, modificada, sin firma, con firma inválida, rutas inseguras,
   symlinks o ficheros no listados se rechaza antes de recuperar, revertir o
-  podar. Las releases antiguas sin firma se firman una sola vez al recuperar,
-  solo si sus hashes ya cuadran; esa migración es la única ventana de confianza
-  y debe hacerse con el almacén en mantenimiento.
+  podar. Las releases legacy sin firma **no** se migran durante la recuperación
+  ni el rollback: quedan fuera de recuperación, confirmación y poda hasta que un
+  operador ejecute `neodns-bind-agent migrate-manifest` con el SHA-256 del
+  manifiesto obtenido fuera del almacén. Sin ese ancla externa la procedencia no
+  puede demostrarse y la migración se rechaza. La migración toma el mismo
+  `.publish.lock` que el agente, valida que la secuencia no esté duplicada y
+  conserva las releases legacy confirmadas más recientes (hasta el límite de
+  retención) durante la poda hasta que se migren o se retiren manualmente. Rotar la clave invalida las releases antiguas: no
+  hay re-firma automática y debe republicarse con la clave nueva.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre

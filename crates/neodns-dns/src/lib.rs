@@ -43,6 +43,18 @@ const SEQUENCE_FILE: &str = ".sequence";
 /// Number of confirmed releases kept in addition to the active one.
 const RETAINED: usize = 2;
 
+/// How `sequence` participates in release integrity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SequencePolicy {
+    /// A staged candidate may omit it, but a present file and its manifest
+    /// entry must agree.
+    Optional,
+    /// Activated releases must declare and contain a valid `sequence`.
+    Required,
+    /// Only for the explicit legacy migration, before the sequence is rewritten.
+    Ignore,
+}
+
 /// Publication errors.
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
@@ -305,6 +317,7 @@ pub struct FilePublisher {
     primary_ns: String,
     admin_email: String,
     manifest_key: Option<SigningKey>,
+    manifest_verifier: Option<VerifyingKey>,
 }
 
 impl FilePublisher {
@@ -320,6 +333,7 @@ impl FilePublisher {
             primary_ns: finish_name(primary_ns.into()),
             admin_email: finish_name(admin_email.into()),
             manifest_key: None,
+            manifest_verifier: None,
         }
     }
 
@@ -329,21 +343,37 @@ impl FilePublisher {
     /// whose manifest signature is missing or invalid.
     #[must_use]
     pub fn with_manifest_signing_key(mut self, key: SigningKey) -> Self {
+        self.manifest_verifier = Some(key.verifying_key());
         self.manifest_key = Some(key);
         self
     }
 
+    /// Uses a signing key and an independent public trust anchor.
+    #[must_use]
+    pub fn with_manifest_keys(mut self, key: SigningKey, verifier: VerifyingKey) -> Self {
+        self.manifest_key = Some(key);
+        self.manifest_verifier = Some(verifier);
+        self
+    }
+
     fn verifying_key(&self) -> Option<VerifyingKey> {
-        self.manifest_key.as_ref().map(SigningKey::verifying_key)
+        self.manifest_verifier
+            .or_else(|| self.manifest_key.as_ref().map(SigningKey::verifying_key))
     }
 
     fn release_is_valid(&self, directory: &Path) -> bool {
-        release_is_valid(directory, self.manifest_key.as_ref())
+        let verifier = self.verifying_key();
+        release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
+    }
+
+    fn release_is_valid_staged(&self, directory: &Path) -> bool {
+        let verifier = self.verifying_key();
+        release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Optional)
     }
 
     fn release_integrity_ok(&self, directory: &Path) -> bool {
         let verifier = self.verifying_key();
-        release_integrity_ok(directory, verifier.as_ref())
+        release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
     }
 
     /// Root directory.
@@ -402,6 +432,7 @@ impl FilePublisher {
                     None
                 }
             }
+            Err(error) if matches!(error, PublishError::Io(_)) => return Err(error),
             Ok(_) | Err(_) => {
                 self.clear_current()?;
                 restored = true;
@@ -522,6 +553,47 @@ impl FilePublisher {
         Ok((snapshot.zones.len(), record_count))
     }
 
+    /// Writes an extra release file and protects it with the signed manifest.
+    ///
+    /// Engines use this for files rendered after [`Self::stage`], such as
+    /// `named.conf`. The file must live directly in the staged release and use
+    /// a path relative to it.
+    pub fn write_release_file(
+        &self,
+        pending: &PendingRelease,
+        relative: &str,
+        bytes: &[u8],
+    ) -> PublishResult<()> {
+        let reserved = matches!(
+            relative,
+            "manifest.json" | CURRENT | SEQUENCE | VERIFIED | CONFIRMED
+        );
+        if !safe_relative_path(relative)
+            || relative.starts_with('.')
+            || relative.contains('/')
+            || reserved
+        {
+            return Err(PublishError::Engine(format!(
+                "unsafe release file path {relative:?}"
+            )));
+        }
+        if pending.directory.parent() != Some(self.root.join(RELEASES).as_path())
+            || !pending.directory.is_dir()
+        {
+            return Err(PublishError::Engine(
+                "release file target is not a staged publication".to_owned(),
+            ));
+        }
+        write_new_file(&pending.directory.join(relative), bytes)?;
+        register_file_hash(
+            &pending.directory,
+            relative,
+            bytes,
+            self.manifest_key.as_ref(),
+        )?;
+        sync_directory(&pending.directory)
+    }
+
     /// Discards a candidate that was never activated.
     fn discard(&self, pending: &PendingRelease) -> PublishResult<()> {
         if pending.directory.parent() != Some(self.root.join(RELEASES).as_path()) {
@@ -556,7 +628,7 @@ impl FilePublisher {
                 "release directory is not a staged publication".to_owned(),
             ));
         }
-        if !self.release_is_valid(&pending.directory) {
+        if !self.release_is_valid_staged(&pending.directory) {
             return Err(PublishError::Engine(
                 "staged release failed integrity validation".to_owned(),
             ));
@@ -645,10 +717,6 @@ impl FilePublisher {
             return Err(PublishError::Engine(
                 "BIND release must be verified before confirmation".to_owned(),
             ));
-        }
-        if Self::release_sequence(&activation.directory)? == 0 {
-            let sequence = self.next_sequence()?;
-            Self::write_sequence(&activation.directory, sequence, self.manifest_key.as_ref())?;
         }
         match marker_version(&activation.directory, CONFIRMED) {
             Some(version) if version == activation.version => {}
@@ -844,12 +912,18 @@ impl FilePublisher {
         // The root counter can be lost or rolled back. Never issue a sequence
         // lower than one already present in a release.
         let mut current = root_sequence;
-        if let Ok(entries) = fs::read_dir(self.root.join(RELEASES)) {
-            for entry in entries.flatten() {
-                let release = entry.path();
-                if let Ok(sequence) = Self::release_sequence(&release) {
-                    current = current.max(sequence);
-                }
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let release = entry.path();
+            let metadata = fs::symlink_metadata(&release)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(PublishError::Engine(format!(
+                    "{} is not a release directory",
+                    release.display()
+                )));
+            }
+            if let Some(sequence) = Self::release_sequence(&release)? {
+                current = current.max(sequence);
             }
         }
         let next = current
@@ -864,7 +938,10 @@ impl FilePublisher {
             .root
             .join(format!(".{name}-{}", Uuid::now_v7().simple()));
         write_new_file(&temporary, bytes)?;
-        fs::rename(&temporary, self.root.join(name))?;
+        if let Err(error) = fs::rename(&temporary, self.root.join(name)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(PublishError::Io(error));
+        }
         sync_directory(&self.root)
     }
 
@@ -876,20 +953,34 @@ impl FilePublisher {
         let bytes = sequence.to_string();
         let temporary = directory.join(format!(".{SEQUENCE}-{}", Uuid::now_v7().simple()));
         write_new_file(&temporary, bytes.as_bytes())?;
-        fs::rename(&temporary, directory.join(SEQUENCE))?;
+        if let Err(error) = fs::rename(&temporary, directory.join(SEQUENCE)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(PublishError::Io(error));
+        }
         register_file_hash(directory, SEQUENCE, bytes.as_bytes(), key)?;
         sync_directory(directory)
     }
 
-    fn release_sequence(directory: &Path) -> PublishResult<u64> {
-        match fs::read_to_string(directory.join(SEQUENCE)) {
-            Ok(value) => value
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| PublishError::Engine("release sequence is corrupt".to_owned())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(PublishError::Io(error)),
+    fn release_sequence(directory: &Path) -> PublishResult<Option<u64>> {
+        let path = directory.join(SEQUENCE);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(PublishError::Engine(format!(
+                    "{} must be a regular file",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(PublishError::Io(error)),
         }
+        let value = fs::read_to_string(&path)?;
+        value
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| PublishError::Engine("release sequence is corrupt".to_owned()))
     }
 
     fn confirmed_releases(
@@ -911,17 +1002,12 @@ impl FilePublisher {
                 continue;
             };
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-            let sequence = match Self::release_sequence(&path) {
-                Ok(sequence) => sequence,
-                Err(error) => {
-                    tracing::warn!(
-                        release = %path.display(),
-                        error = %error,
-                        "ignoring release with an invalid sequence"
-                    );
-                    continue;
-                }
-            };
+            let sequence = Self::release_sequence(&path)?.ok_or_else(|| {
+                PublishError::Engine(format!(
+                    "confirmed release {} has no sequence",
+                    path.display()
+                ))
+            })?;
             releases.push((name.to_owned(), path, sequence, modified));
         }
         Ok(releases)
@@ -945,17 +1031,12 @@ impl FilePublisher {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let sequence = match Self::release_sequence(&path) {
-                Ok(sequence) => sequence,
-                Err(error) => {
-                    tracing::warn!(
-                        release = %path.display(),
-                        error = %error,
-                        "ignoring release with an invalid sequence"
-                    );
-                    continue;
-                }
-            };
+            let sequence = Self::release_sequence(&path)?.ok_or_else(|| {
+                PublishError::Engine(format!(
+                    "release {} with the {marker} marker has no sequence",
+                    path.display()
+                ))
+            })?;
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
             releases.push((name.to_owned(), sequence, modified));
         }
@@ -981,6 +1062,26 @@ impl FilePublisher {
         let mut verified = self.releases_with_marker(VERIFIED)?;
         verified.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
         for (name, _, _) in verified.into_iter().take(RETAINED) {
+            keep.insert(name);
+        }
+        let mut legacy = Vec::new();
+        for entry in fs::read_dir(self.root.join(RELEASES))? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if keep.contains(name) || !manifest_is_unsigned_legacy(&path) {
+                continue;
+            }
+            let sequence = Self::release_sequence(&path)?.unwrap_or(0);
+            let modified = fs::symlink_metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            legacy.push((name.to_owned(), sequence, modified));
+        }
+        legacy.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
+        for (name, _, _) in legacy.into_iter().take(RETAINED) {
             keep.insert(name);
         }
         for entry in fs::read_dir(self.root.join(RELEASES))? {
@@ -1231,98 +1332,232 @@ fn release_from_target(target: &Path) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn parse_soa_serial(value: &str) -> Option<u32> {
-    let tokens: Vec<&str> = value
-        .split_whitespace()
-        .map(|token| token.trim_matches(|character| matches!(character, '(' | ')' | ';')))
-        .filter(|token| !token.is_empty())
-        .collect();
-    let soa = tokens
-        .iter()
-        .position(|token| token.eq_ignore_ascii_case("SOA"))?;
-    tokens.get(soa + 3)?.parse().ok()
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
 }
 
-fn release_is_valid(directory: &Path, key: Option<&SigningKey>) -> bool {
-    let verifier = key.map(SigningKey::verifying_key);
-    upgrade_legacy_manifest(directory, key) && release_integrity_ok(directory, verifier.as_ref())
+#[cfg(test)]
+fn release_is_valid(
+    directory: &Path,
+    verifier: Option<&VerifyingKey>,
+    sequence: SequencePolicy,
+) -> bool {
+    release_integrity_ok(directory, verifier, sequence)
 }
 
-fn upgrade_legacy_manifest(directory: &Path, key: Option<&SigningKey>) -> bool {
+/// Result of an explicit legacy manifest migration.
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrationReport {
+    /// Whether this call wrote the signature, or found it already migrated.
+    pub migrated: bool,
+    /// Sequence recorded in the release.
+    pub sequence: u64,
+}
+
+/// Signs a legacy release only when its manifest matches a trusted digest.
+#[allow(clippy::too_many_lines)]
+///
+/// The digest must come from outside the publication store (a backup, an
+/// audit trail or the server operator). Without it there is no way to
+/// distinguish an authentic legacy manifest from one rewritten together with
+/// its zone files. The function is idempotent: an already valid signature is
+/// reported without changes.
+pub fn migrate_legacy_manifest(
+    directory: &Path,
+    key: &SigningKey,
+    expected_sha256: &str,
+    sequence: Option<u64>,
+    migrated_at: &str,
+) -> PublishResult<MigrationReport> {
+    let releases = directory
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == RELEASES))
+        .ok_or_else(|| {
+            PublishError::Engine("legacy release must live under a releases directory".to_owned())
+        })?;
+    let root = releases
+        .parent()
+        .ok_or_else(|| PublishError::Engine("legacy release has no publication root".to_owned()))?;
+    let publisher = FilePublisher::new(root, "", "").with_manifest_signing_key(key.clone());
+    let _lock = publisher.lock()?;
+    migrate_legacy_manifest_locked(root, directory, key, expected_sha256, sequence, migrated_at)
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_legacy_manifest_locked(
+    root: &Path,
+    directory: &Path,
+    key: &SigningKey,
+    expected_sha256: &str,
+    sequence: Option<u64>,
+    migrated_at: &str,
+) -> PublishResult<MigrationReport> {
+    let metadata = fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(PublishError::Engine(
+            "legacy migration target must be a real directory".to_owned(),
+        ));
+    }
     let manifest_path = directory.join("manifest.json");
-    let Ok(raw) = fs::read(&manifest_path) else {
-        return false;
-    };
-    let Ok(mut manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    let unsigned = manifest.get("signature").is_none();
-    let has_files = manifest
-        .get("files")
-        .and_then(serde_json::Value::as_object)
-        .is_some();
-    if let (Some(key), true, true) = (key, unsigned, has_files)
-        && release_integrity_ok(directory, None)
-    {
-        sign_manifest(&mut manifest, key);
-        return persist_manifest(directory, &manifest);
+    let manifest_metadata = fs::symlink_metadata(&manifest_path)?;
+    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+        return Err(PublishError::Engine(
+            "legacy manifest must be a regular file".to_owned(),
+        ));
     }
-    if has_files {
-        return true;
+    let raw = fs::read(&manifest_path)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    if manifest.as_object().is_none() {
+        return Err(PublishError::Engine(
+            "legacy manifest must be a JSON object".to_owned(),
+        ));
     }
-    let Some(zones) = manifest.get("zones").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    let mut serials = manifest
-        .get("zone_serials")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut files = serde_json::Map::new();
-    for zone in zones {
-        let Some(zone) = zone.as_str() else {
-            return false;
-        };
-        let relative = format!("zones/{zone}.zone");
-        let Ok(bytes) = fs::read(directory.join(&relative)) else {
-            return false;
-        };
-        if !serials.contains_key(zone) {
-            let Some(serial) = std::str::from_utf8(&bytes).ok().and_then(parse_soa_serial) else {
-                return false;
-            };
-            serials.insert(zone.to_owned(), serde_json::Value::Number(serial.into()));
+    let verifier = key.verifying_key();
+    if manifest.get("signature").is_some() {
+        if !manifest_signature_ok(&manifest, &verifier) {
+            return Err(PublishError::Engine(
+                "existing manifest signature is invalid for this key".to_owned(),
+            ));
         }
-        files.insert(relative, serde_json::Value::String(sha256_hex(&bytes)));
+        if !release_integrity_ok(directory, Some(&verifier), SequencePolicy::Required) {
+            return Err(PublishError::Engine(
+                "signed release no longer matches its manifest".to_owned(),
+            ));
+        }
+        let sequence = FilePublisher::release_sequence(directory)?.ok_or_else(|| {
+            PublishError::Engine("signed manifest has no sequence file".to_owned())
+        })?;
+        return Ok(MigrationReport {
+            migrated: false,
+            sequence,
+        });
     }
-    manifest["zone_serials"] = serde_json::Value::Object(serials);
-    for relative in ["named.conf", "sequence"] {
-        let path = directory.join(relative);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => {
-                let Ok(bytes) = fs::read(&path) else {
-                    return false;
-                };
-                files.insert(
-                    relative.to_owned(),
-                    serde_json::Value::String(sha256_hex(&bytes)),
-                );
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(PublishError::Engine(
+            "expected manifest digest must be 64 hex characters".to_owned(),
+        ));
+    }
+    if sha256_hex(&raw) != expected {
+        return Err(PublishError::Engine(
+            "manifest digest does not match the trusted value".to_owned(),
+        ));
+    }
+    if !release_integrity_ok(directory, None, SequencePolicy::Ignore) {
+        return Err(PublishError::Engine(
+            "legacy release content does not match its manifest".to_owned(),
+        ));
+    }
+    let physical = FilePublisher::release_sequence(directory)?;
+    let sequence = match (sequence, physical) {
+        (Some(requested), Some(existing)) if requested != existing => {
+            return Err(PublishError::Engine(format!(
+                "requested sequence {requested} does not match the existing file {existing}"
+            )));
+        }
+        (Some(requested), _) => requested,
+        (None, Some(existing)) => existing,
+        (None, None) => {
+            return Err(PublishError::Engine(
+                "legacy release has no sequence; provide the trusted value".to_owned(),
+            ));
+        }
+    };
+    validate_migration_sequence(root, directory, sequence, physical.is_some())?;
+    // Always rewrite the sequence canonically: the manifest hashes the bytes,
+    // not the parsed integer, so `17\n` and `017` must not be signed as if they
+    // were `17`.
+    let bytes = sequence.to_string();
+    let temporary = directory.join(format!(".{SEQUENCE}-{}", Uuid::now_v7().simple()));
+    write_new_file(&temporary, bytes.as_bytes())?;
+    if let Err(error) = fs::rename(&temporary, directory.join(SEQUENCE)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(PublishError::Io(error));
+    }
+    sync_directory(directory)?;
+    let Some(files) = manifest
+        .as_object_mut()
+        .and_then(|object| object.get_mut("files"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err(PublishError::Engine(
+            "legacy manifest has no file map".to_owned(),
+        ));
+    };
+    files.insert(
+        SEQUENCE.to_owned(),
+        serde_json::Value::String(sha256_hex(sequence.to_string().as_bytes())),
+    );
+    manifest["migration"] = serde_json::json!({
+        "from_sha256": expected,
+        "sequence": sequence,
+        "migrated_at": migrated_at,
+    });
+    sign_manifest(&mut manifest, key);
+    if !persist_manifest(directory, &manifest) {
+        return Err(PublishError::Engine(
+            "cannot persist the migrated manifest".to_owned(),
+        ));
+    }
+    if !release_integrity_ok(directory, Some(&verifier), SequencePolicy::Required) {
+        return Err(PublishError::Engine(
+            "migrated release failed integrity verification".to_owned(),
+        ));
+    }
+    Ok(MigrationReport {
+        migrated: true,
+        sequence,
+    })
+}
+
+fn validate_migration_sequence(
+    root: &Path,
+    directory: &Path,
+    sequence: u64,
+    physical_exists: bool,
+) -> PublishResult<()> {
+    let mut other_max = 0u64;
+    for entry in fs::read_dir(root.join(RELEASES))? {
+        let path = entry?.path();
+        if path == directory {
+            continue;
+        }
+        if let Some(existing) = FilePublisher::release_sequence(&path)? {
+            if existing == sequence {
+                return Err(PublishError::Engine(format!(
+                    "sequence {sequence} is already used by {}",
+                    path.display()
+                )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return false,
+            other_max = other_max.max(existing);
         }
     }
-    manifest["files"] = serde_json::Value::Object(files);
-    if let Some(key) = key {
-        sign_manifest(&mut manifest, key);
+    let root_sequence = match fs::read_to_string(root.join(SEQUENCE_FILE)) {
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| PublishError::Engine("activation sequence is corrupt".to_owned()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(PublishError::Io(error)),
+    };
+    if !physical_exists && sequence <= other_max.max(root_sequence) {
+        return Err(PublishError::Engine(format!(
+            "new legacy sequence {sequence} must be greater than {other_max} and the root counter {root_sequence}"
+        )));
     }
-    persist_manifest(directory, &manifest)
+    Ok(())
+}
+
+fn manifest_is_unsigned_legacy(directory: &Path) -> bool {
+    let unsigned = fs::read(directory.join("manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|manifest| manifest.get("signature").is_none());
+    unsigned
+        && (marker_matches(directory, CONFIRMED) || marker_matches(directory, VERIFIED))
+        && release_integrity_ok(directory, None, SequencePolicy::Optional)
 }
 
 fn persist_manifest(directory: &Path, manifest: &serde_json::Value) -> bool {
@@ -1376,7 +1611,11 @@ fn manifest_signature_ok(manifest: &serde_json::Value, key: &VerifyingKey) -> bo
 }
 
 #[allow(clippy::too_many_lines)]
-fn release_integrity_ok(directory: &Path, verifier: Option<&VerifyingKey>) -> bool {
+fn release_integrity_ok(
+    directory: &Path,
+    verifier: Option<&VerifyingKey>,
+    sequence_policy: SequencePolicy,
+) -> bool {
     let Ok(metadata) = fs::symlink_metadata(directory) else {
         return false;
     };
@@ -1432,14 +1671,42 @@ fn release_integrity_ok(directory: &Path, verifier: Option<&VerifyingKey>) -> bo
     if files.contains_key("named.conf") {
         expected.insert("named.conf".to_owned());
     }
-    if files.contains_key("sequence") {
-        expected.insert("sequence".to_owned());
+    let sequence_declared = files.contains_key(SEQUENCE);
+    let sequence_metadata = fs::symlink_metadata(directory.join(SEQUENCE));
+    let sequence_exists = match sequence_metadata {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => return false,
+    };
+    if sequence_policy != SequencePolicy::Ignore {
+        if sequence_exists != sequence_declared {
+            return false;
+        }
+        if sequence_policy == SequencePolicy::Required && !sequence_exists {
+            return false;
+        }
+        if sequence_exists {
+            let Ok(value) = fs::read_to_string(directory.join(SEQUENCE)) else {
+                return false;
+            };
+            if value.trim().parse::<u64>().is_err() {
+                return false;
+            }
+        }
+    }
+    if sequence_declared && sequence_policy != SequencePolicy::Ignore {
+        expected.insert(SEQUENCE.to_owned());
     }
 
     for (relative, hash) in files {
         let Some(hash) = hash.as_str() else {
             return false;
         };
+        if sequence_policy == SequencePolicy::Ignore && relative == SEQUENCE {
+            continue;
+        }
         if !expected.contains(relative) || !safe_relative_path(relative) {
             return false;
         }
@@ -1531,7 +1798,7 @@ fn release_integrity_ok(directory: &Path, verifier: Option<&VerifyingKey>) -> bo
         } else if matches!(
             name.as_str(),
             "manifest.json" | "sequence" | "confirmed" | "verified"
-        ) || [".confirmed-", ".verified-", ".sequence-"]
+        ) || [".confirmed-", ".verified-", ".sequence-", ".manifest-"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
         {
@@ -1758,36 +2025,775 @@ fn record_rdata(record: &neodns_core::SnapshotRecord) -> String {
     }
 }
 
-/// Canonical records as they should appear in an AXFR, for content verification.
-#[must_use]
+/// A DNS record with semantically normalized fields.
+///
+/// Textual AXFR output is parsed into this type so equivalent representations
+/// (IPv6 compression, name case, TXT quoting) compare equal without hiding
+/// real differences in owner, TTL, type or RDATA.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ZoneRecord {
+    /// Owner name, lowercase and without a trailing dot.
+    pub name: String,
+    /// Record TTL in seconds.
+    pub ttl: u32,
+    /// Record class; NeoDNS only publishes `IN`.
+    pub class: String,
+    /// Upper-case record type.
+    pub record_type: String,
+    /// Semantically normalized RDATA.
+    pub rdata: ZoneRdata,
+}
+
+/// Typed RDATA for the record types NeoDNS publishes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZoneRdata {
+    /// IPv4 address.
+    A(std::net::Ipv4Addr),
+    /// IPv6 address.
+    Aaaa(std::net::Ipv6Addr),
+    /// A single domain name (NS, CNAME, PTR).
+    Name(String),
+    /// MX preference and exchange.
+    Mx(u16, String),
+    /// SRV priority, weight, port and target.
+    Srv(u16, u16, u16, String),
+    /// SOA fields.
+    Soa {
+        /// Primary name server.
+        mname: String,
+        /// Responsible mailbox.
+        rname: String,
+        /// Zone serial.
+        serial: u32,
+        /// Refresh interval.
+        refresh: u32,
+        /// Retry interval.
+        retry: u32,
+        /// Expire interval.
+        expire: u32,
+        /// Negative TTL.
+        minimum: u32,
+    },
+    /// TXT character-strings, preserving segment boundaries.
+    Txt(Vec<Vec<u8>>),
+    /// CAA flags, tag and value.
+    Caa {
+        /// CAA flags.
+        flags: u8,
+        /// CAA tag, lowercase.
+        tag: String,
+        /// CAA value bytes.
+        value: Vec<u8>,
+    },
+    /// DS key tag, algorithm, digest type and digest.
+    Ds {
+        /// Key tag.
+        key_tag: u16,
+        /// Algorithm.
+        algorithm: u8,
+        /// Digest type.
+        digest_type: u8,
+        /// Lower-case hex digest.
+        digest: String,
+    },
+    /// SSHFP algorithm, fingerprint type and fingerprint.
+    Sshfp {
+        /// Algorithm.
+        algorithm: u8,
+        /// Fingerprint type.
+        fingerprint_type: u8,
+        /// Lower-case hex fingerprint.
+        fingerprint: String,
+    },
+    /// TLSA usage, selector, matching type and certificate association.
+    Tlsa {
+        /// Certificate usage.
+        usage: u8,
+        /// Selector.
+        selector: u8,
+        /// Matching type.
+        matching_type: u8,
+        /// Lower-case hex association data.
+        certificate: String,
+    },
+}
+
+impl ZoneRecord {
+    /// Presentation-format representation, used by diagnostics and tests.
+    #[must_use]
+    pub fn to_zone_line(&self) -> String {
+        let name = if self.name == "." {
+            ".".to_owned()
+        } else {
+            format!("{}.", self.name)
+        };
+        let rdata = match &self.rdata {
+            ZoneRdata::A(address) => address.to_string(),
+            ZoneRdata::Aaaa(address) => address.to_string(),
+            ZoneRdata::Name(target) => format!("{target}."),
+            ZoneRdata::Mx(priority, exchange) => format!("{priority} {exchange}."),
+            ZoneRdata::Srv(priority, weight, port, target) => {
+                format!("{priority} {weight} {port} {target}.")
+            }
+            ZoneRdata::Soa {
+                mname,
+                rname,
+                serial,
+                refresh,
+                retry,
+                expire,
+                minimum,
+            } => format!("{mname}. {rname}. {serial} {refresh} {retry} {expire} {minimum}"),
+            ZoneRdata::Txt(segments) => segments
+                .iter()
+                .map(|segment| quote_bytes(segment))
+                .collect::<Vec<_>>()
+                .join(" "),
+            ZoneRdata::Caa { flags, tag, value } => {
+                format!("{flags} {tag} {}", quote_bytes(value))
+            }
+            ZoneRdata::Ds {
+                key_tag,
+                algorithm,
+                digest_type,
+                digest,
+            } => format!("{key_tag} {algorithm} {digest_type} {digest}"),
+            ZoneRdata::Sshfp {
+                algorithm,
+                fingerprint_type,
+                fingerprint,
+            } => format!("{algorithm} {fingerprint_type} {fingerprint}"),
+            ZoneRdata::Tlsa {
+                usage,
+                selector,
+                matching_type,
+                certificate,
+            } => format!("{usage} {selector} {matching_type} {certificate}"),
+        };
+        format!(
+            "{name} {} {} {} {rdata}",
+            self.ttl, self.class, self.record_type
+        )
+    }
+}
+
+impl std::fmt::Display for ZoneRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.to_zone_line())
+    }
+}
+
+fn quote_bytes(value: &[u8]) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for &byte in value {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(byte)),
+            _ => {
+                write!(&mut out, "\\{byte:03}").expect("write to string");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Bare(String),
+    Quoted(Vec<u8>),
+}
+
+impl Token {
+    fn bare(self) -> Result<String, String> {
+        match self {
+            Self::Bare(value) => Ok(value),
+            Self::Quoted(_) => Err("expected an unquoted token".to_owned()),
+        }
+    }
+
+    fn text(self) -> Vec<u8> {
+        match self {
+            Self::Bare(value) => value.into_bytes(),
+            Self::Quoted(value) => value,
+        }
+    }
+}
+
+fn tokenize(line: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_whitespace() {
+            continue;
+        }
+        if character == '"' {
+            let mut value = Vec::new();
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some('\\') => match chars.next() {
+                        Some(digit @ '0'..='9') => {
+                            let two: String = std::iter::once(digit)
+                                .chain(chars.next())
+                                .chain(chars.next())
+                                .collect();
+                            if two.len() != 3 {
+                                return Err("truncated decimal escape".to_owned());
+                            }
+                            let byte = two
+                                .parse::<u8>()
+                                .map_err(|_| "invalid decimal escape".to_owned())?;
+                            value.push(byte);
+                        }
+                        Some(escaped) => value.extend(escaped.to_string().as_bytes()),
+                        None => return Err("unterminated escape".to_owned()),
+                    },
+                    Some(other) => {
+                        let mut buffer = [0u8; 4];
+                        value.extend(other.encode_utf8(&mut buffer).as_bytes());
+                    }
+                    None => return Err("unterminated quoted string".to_owned()),
+                }
+            }
+            tokens.push(Token::Quoted(value));
+            continue;
+        }
+        let mut value = String::new();
+        value.push(character);
+        while let Some(next) = chars.peek() {
+            if next.is_whitespace() {
+                break;
+            }
+            value.push(chars.next().expect("peeked character"));
+        }
+        tokens.push(Token::Bare(value));
+    }
+    Ok(tokens)
+}
+
+fn normalize_name(value: &str) -> String {
+    if value == "." {
+        return ".".to_owned();
+    }
+    value.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn parse_u8(value: &str, field: &str) -> Result<u8, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {field}: {value:?}"))
+}
+
+fn parse_u16(value: &str, field: &str) -> Result<u16, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {field}: {value:?}"))
+}
+
+fn parse_u32(value: &str, field: &str) -> Result<u32, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {field}: {value:?}"))
+}
+
+fn parse_hex(value: &str) -> Result<String, String> {
+    let value = value.to_ascii_lowercase();
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex value: {value:?}"));
+    }
+    Ok(value)
+}
+
+fn require_fields(tokens: &[Token], expected: usize, record_type: &str) -> Result<(), String> {
+    if tokens.len() != expected {
+        return Err(format!(
+            "{record_type} needs {expected} RDATA fields, got {}",
+            tokens.len()
+        ));
+    }
+    Ok(())
+}
+
+fn hex_fields(tokens: &[Token], skip: usize, record_type: &str) -> Result<String, String> {
+    if tokens.len() <= skip {
+        return Err(format!("{record_type} has no hex data"));
+    }
+    let mut value = String::new();
+    for token in &tokens[skip..] {
+        value.push_str(&token.clone().bare()?);
+    }
+    parse_hex(&value)
+}
+
+impl ZoneRecord {
+    /// Parses one `dig` AXFR answer line.
+    #[allow(clippy::too_many_lines)]
+    pub fn parse_axfr_line(line: &str) -> Result<Self, String> {
+        let tokens = tokenize(line)?;
+        if tokens.len() < 5 {
+            return Err(format!("record has too few fields: {line:?}"));
+        }
+        let mut tokens = tokens.into_iter();
+        let name = normalize_name(
+            &tokens
+                .next()
+                .ok_or_else(|| "missing owner".to_owned())?
+                .bare()?,
+        );
+        let ttl = parse_u32(
+            &tokens
+                .next()
+                .ok_or_else(|| "missing TTL".to_owned())?
+                .bare()?,
+            "TTL",
+        )?;
+        let class = tokens
+            .next()
+            .ok_or_else(|| "missing class".to_owned())?
+            .bare()?
+            .to_ascii_uppercase();
+        if class != "IN" {
+            return Err(format!("unsupported class {class:?}"));
+        }
+        let record_type = tokens
+            .next()
+            .ok_or_else(|| "missing type".to_owned())?
+            .bare()?
+            .to_ascii_uppercase();
+        let rest: Vec<Token> = tokens.collect();
+        let rdata = match record_type.as_str() {
+            "A" => {
+                require_fields(&rest, 1, "A")?;
+                ZoneRdata::A(
+                    rest.first()
+                        .ok_or_else(|| "missing IPv4".to_owned())?
+                        .clone()
+                        .bare()?
+                        .parse()
+                        .map_err(|_| "invalid IPv4 address".to_owned())?,
+                )
+            }
+            "AAAA" => {
+                require_fields(&rest, 1, "AAAA")?;
+                ZoneRdata::Aaaa(
+                    rest.first()
+                        .ok_or_else(|| "missing IPv6".to_owned())?
+                        .clone()
+                        .bare()?
+                        .parse()
+                        .map_err(|_| "invalid IPv6 address".to_owned())?,
+                )
+            }
+            "NS" | "CNAME" | "PTR" => {
+                require_fields(&rest, 1, &record_type)?;
+                ZoneRdata::Name(normalize_name(
+                    &rest
+                        .first()
+                        .ok_or_else(|| "missing target name".to_owned())?
+                        .clone()
+                        .bare()?,
+                ))
+            }
+            "MX" => {
+                require_fields(&rest, 2, "MX")?;
+                ZoneRdata::Mx(
+                    parse_u16(
+                        &rest
+                            .first()
+                            .ok_or_else(|| "missing MX priority".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "MX priority",
+                    )?,
+                    normalize_name(
+                        &rest
+                            .get(1)
+                            .ok_or_else(|| "missing MX exchange".to_owned())?
+                            .clone()
+                            .bare()?,
+                    ),
+                )
+            }
+            "SRV" => {
+                require_fields(&rest, 4, "SRV")?;
+                ZoneRdata::Srv(
+                    parse_u16(
+                        &rest
+                            .first()
+                            .ok_or_else(|| "missing SRV priority".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SRV priority",
+                    )?,
+                    parse_u16(
+                        &rest
+                            .get(1)
+                            .ok_or_else(|| "missing SRV weight".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SRV weight",
+                    )?,
+                    parse_u16(
+                        &rest
+                            .get(2)
+                            .ok_or_else(|| "missing SRV port".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SRV port",
+                    )?,
+                    normalize_name(
+                        &rest
+                            .get(3)
+                            .ok_or_else(|| "missing SRV target".to_owned())?
+                            .clone()
+                            .bare()?,
+                    ),
+                )
+            }
+            "SOA" => {
+                require_fields(&rest, 7, "SOA")?;
+                ZoneRdata::Soa {
+                    mname: normalize_name(
+                        &rest
+                            .first()
+                            .ok_or_else(|| "missing SOA mname".to_owned())?
+                            .clone()
+                            .bare()?,
+                    ),
+                    rname: normalize_name(
+                        &rest
+                            .get(1)
+                            .ok_or_else(|| "missing SOA rname".to_owned())?
+                            .clone()
+                            .bare()?,
+                    ),
+                    serial: parse_u32(
+                        &rest
+                            .get(2)
+                            .ok_or_else(|| "missing SOA serial".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SOA serial",
+                    )?,
+                    refresh: parse_u32(
+                        &rest
+                            .get(3)
+                            .ok_or_else(|| "missing SOA refresh".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SOA refresh",
+                    )?,
+                    retry: parse_u32(
+                        &rest
+                            .get(4)
+                            .ok_or_else(|| "missing SOA retry".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SOA retry",
+                    )?,
+                    expire: parse_u32(
+                        &rest
+                            .get(5)
+                            .ok_or_else(|| "missing SOA expire".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SOA expire",
+                    )?,
+                    minimum: parse_u32(
+                        &rest
+                            .get(6)
+                            .ok_or_else(|| "missing SOA minimum".to_owned())?
+                            .clone()
+                            .bare()?,
+                        "SOA minimum",
+                    )?,
+                }
+            }
+            "TXT" => {
+                let mut segments = Vec::new();
+                for token in &rest {
+                    let Token::Quoted(value) = token else {
+                        return Err("TXT fields must be quoted".to_owned());
+                    };
+                    segments.push(value.clone());
+                }
+                if segments.is_empty() {
+                    return Err("TXT has no character-strings".to_owned());
+                }
+                ZoneRdata::Txt(segments)
+            }
+            "CAA" => {
+                require_fields(&rest, 3, "CAA")?;
+                let flags = parse_u8(
+                    &rest
+                        .first()
+                        .ok_or_else(|| "missing CAA flags".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "CAA flags",
+                )?;
+                let tag = rest
+                    .get(1)
+                    .ok_or_else(|| "missing CAA tag".to_owned())?
+                    .clone()
+                    .bare()?
+                    .to_ascii_lowercase();
+                let value = rest
+                    .get(2)
+                    .ok_or_else(|| "missing CAA value".to_owned())?
+                    .clone()
+                    .text();
+                ZoneRdata::Caa { flags, tag, value }
+            }
+            "DS" => ZoneRdata::Ds {
+                key_tag: parse_u16(
+                    &rest
+                        .first()
+                        .ok_or_else(|| "missing DS key tag".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "DS key tag",
+                )?,
+                algorithm: parse_u8(
+                    &rest
+                        .get(1)
+                        .ok_or_else(|| "missing DS algorithm".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "DS algorithm",
+                )?,
+                digest_type: parse_u8(
+                    &rest
+                        .get(2)
+                        .ok_or_else(|| "missing DS digest type".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "DS digest type",
+                )?,
+                digest: hex_fields(&rest, 3, "DS")?,
+            },
+            "SSHFP" => ZoneRdata::Sshfp {
+                algorithm: parse_u8(
+                    &rest
+                        .first()
+                        .ok_or_else(|| "missing SSHFP algorithm".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "SSHFP algorithm",
+                )?,
+                fingerprint_type: parse_u8(
+                    &rest
+                        .get(1)
+                        .ok_or_else(|| "missing SSHFP type".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "SSHFP fingerprint type",
+                )?,
+                fingerprint: hex_fields(&rest, 2, "SSHFP")?,
+            },
+            "TLSA" => ZoneRdata::Tlsa {
+                usage: parse_u8(
+                    &rest
+                        .first()
+                        .ok_or_else(|| "missing TLSA usage".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "TLSA usage",
+                )?,
+                selector: parse_u8(
+                    &rest
+                        .get(1)
+                        .ok_or_else(|| "missing TLSA selector".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "TLSA selector",
+                )?,
+                matching_type: parse_u8(
+                    &rest
+                        .get(2)
+                        .ok_or_else(|| "missing TLSA matching type".to_owned())?
+                        .clone()
+                        .bare()?,
+                    "TLSA matching type",
+                )?,
+                certificate: hex_fields(&rest, 3, "TLSA")?,
+            },
+            other => return Err(format!("unsupported record type {other:?}")),
+        };
+        Ok(Self {
+            name,
+            ttl,
+            class,
+            record_type,
+            rdata,
+        })
+    }
+}
+
+fn split_rdata(value: &str, fields: usize) -> Result<Vec<String>, String> {
+    let tokens = tokenize(value)?;
+    if tokens.len() < fields {
+        return Err(format!("rdata has too few fields: {value:?}"));
+    }
+    let mut values = Vec::new();
+    for token in tokens.into_iter().take(fields) {
+        values.push(token.bare()?);
+    }
+    Ok(values)
+}
+
+/// Canonical records as BIND should serve them, for AXFR verification.
+#[allow(clippy::too_many_lines)]
 pub fn canonical_zone_records(
     zone: &SnapshotZone,
     primary_ns: &str,
     admin_email: &str,
-) -> Vec<String> {
-    let primary_ns = finish_name(primary_ns.to_owned());
-    let admin_email = finish_name(admin_email.to_owned());
+) -> Result<Vec<ZoneRecord>, String> {
+    let primary_ns = normalize_name(primary_ns);
+    let admin_email = normalize_name(admin_email);
+    let zone_name = normalize_name(&zone.name);
     let mut records = vec![
-        format!(
-            "{}. {} IN SOA {} {} {} 3600 600 86400 300",
-            zone.name, zone.default_ttl, primary_ns, admin_email, zone.soa_serial
-        ),
-        format!("{}. {} IN NS {}", zone.name, zone.default_ttl, primary_ns),
+        ZoneRecord {
+            name: zone_name.clone(),
+            ttl: zone.default_ttl,
+            class: "IN".to_owned(),
+            record_type: "SOA".to_owned(),
+            rdata: ZoneRdata::Soa {
+                mname: primary_ns.clone(),
+                rname: admin_email,
+                serial: zone.soa_serial,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            },
+        },
+        ZoneRecord {
+            name: zone_name.clone(),
+            ttl: zone.default_ttl,
+            class: "IN".to_owned(),
+            record_type: "NS".to_owned(),
+            rdata: ZoneRdata::Name(primary_ns),
+        },
     ];
     for record in &zone.records {
         let owner = if record.name == "@" {
-            format!("{}.", zone.name)
+            zone_name.clone()
         } else {
-            format!("{}.{}.", record.name, zone.name)
+            normalize_name(&format!("{}.{}", record.name, zone_name))
         };
-        records.push(format!(
-            "{owner} {} IN {} {}",
-            record.ttl.unwrap_or(zone.default_ttl),
-            record.record_type.as_str(),
-            record_rdata(record)
-        ));
+        let record_type = record.record_type.as_str().to_ascii_uppercase();
+        let rdata = match record.record_type {
+            RecordType::A => ZoneRdata::A(
+                record
+                    .value
+                    .parse()
+                    .map_err(|_| format!("invalid IPv4 address {:?}", record.value))?,
+            ),
+            RecordType::Aaaa => ZoneRdata::Aaaa(
+                record
+                    .value
+                    .parse()
+                    .map_err(|_| format!("invalid IPv6 address {:?}", record.value))?,
+            ),
+            RecordType::Cname | RecordType::Ns | RecordType::Ptr => {
+                ZoneRdata::Name(normalize_name(&record.value))
+            }
+            RecordType::Mx => {
+                let values = split_rdata(&record.value, 1)?;
+                ZoneRdata::Mx(record.priority.unwrap_or(0), normalize_name(&values[0]))
+            }
+            RecordType::Srv => ZoneRdata::Srv(
+                record.priority.unwrap_or(0),
+                record.weight.unwrap_or(0),
+                record.port.unwrap_or(0),
+                normalize_name(&record.value),
+            ),
+            RecordType::Txt => {
+                let bytes = record.value.as_bytes();
+                ZoneRdata::Txt(if bytes.is_empty() {
+                    vec![Vec::new()]
+                } else {
+                    bytes.chunks(255).map(<[u8]>::to_vec).collect()
+                })
+            }
+            RecordType::Caa => {
+                let values = split_rdata(&record.value, 2)?;
+                let rest = record
+                    .value
+                    .trim_start()
+                    .strip_prefix(&values[0])
+                    .and_then(|value| value.trim_start().strip_prefix(&values[1]))
+                    .ok_or_else(|| format!("invalid CAA rdata {:?}", record.value))?
+                    .trim_start();
+                let value = tokenize(rest)?
+                    .first()
+                    .ok_or_else(|| "missing CAA value".to_owned())?
+                    .clone()
+                    .text();
+                ZoneRdata::Caa {
+                    flags: values[0]
+                        .parse()
+                        .map_err(|_| format!("invalid CAA flags {:?}", values[0]))?,
+                    tag: values[1].to_ascii_lowercase(),
+                    value,
+                }
+            }
+            RecordType::Ds => {
+                let values = split_rdata(&record.value, 4)?;
+                ZoneRdata::Ds {
+                    key_tag: values[0]
+                        .parse()
+                        .map_err(|_| format!("invalid DS key tag {:?}", values[0]))?,
+                    algorithm: values[1]
+                        .parse()
+                        .map_err(|_| format!("invalid DS algorithm {:?}", values[1]))?,
+                    digest_type: values[2]
+                        .parse()
+                        .map_err(|_| format!("invalid DS digest type {:?}", values[2]))?,
+                    digest: parse_hex(&values[3])?,
+                }
+            }
+            RecordType::Sshfp => {
+                let values = split_rdata(&record.value, 3)?;
+                ZoneRdata::Sshfp {
+                    algorithm: values[0]
+                        .parse()
+                        .map_err(|_| format!("invalid SSHFP algorithm {:?}", values[0]))?,
+                    fingerprint_type: values[1]
+                        .parse()
+                        .map_err(|_| format!("invalid SSHFP type {:?}", values[1]))?,
+                    fingerprint: parse_hex(&values[2])?,
+                }
+            }
+            RecordType::Tlsa => {
+                let values = split_rdata(&record.value, 4)?;
+                ZoneRdata::Tlsa {
+                    usage: values[0]
+                        .parse()
+                        .map_err(|_| format!("invalid TLSA usage {:?}", values[0]))?,
+                    selector: values[1]
+                        .parse()
+                        .map_err(|_| format!("invalid TLSA selector {:?}", values[1]))?,
+                    matching_type: values[2]
+                        .parse()
+                        .map_err(|_| format!("invalid TLSA matching type {:?}", values[2]))?,
+                    certificate: parse_hex(&values[3])?,
+                }
+            }
+        };
+        records.push(ZoneRecord {
+            name: owner,
+            ttl: record.ttl.unwrap_or(zone.default_ttl),
+            class: "IN".to_owned(),
+            record_type,
+            rdata,
+        });
     }
-    records
+    Ok(records)
 }
 
 fn finish_name(mut name: String) -> String {
@@ -2138,10 +3144,37 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let publisher = publisher(directory.path());
         let pending = publisher.stage(&snapshot()).unwrap();
-        assert!(release_integrity_ok(pending.directory(), None));
+        assert!(release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
         let zone = pending.zone_path("test.home.arpa");
         fs::write(&zone, "tampered").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
+    }
+
+    #[test]
+    fn a_mismatched_verifier_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes(&[21u8; 32]);
+        let unrelated = SigningKey::from_bytes(&[22u8; 32]);
+        let publisher = publisher(directory.path())
+            .with_manifest_keys(signing.clone(), unrelated.verifying_key());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        assert!(
+            publisher.activate(&pending).is_err(),
+            "a manifest signed by another key must not activate"
+        );
+        assert!(!release_is_valid(
+            pending.directory(),
+            Some(&unrelated.verifying_key()),
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2151,7 +3184,11 @@ mod tests {
         let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
         let pending = publisher.stage(&snapshot()).unwrap();
         let verifier = key.verifying_key();
-        assert!(release_integrity_ok(pending.directory(), Some(&verifier)));
+        assert!(release_integrity_ok(
+            pending.directory(),
+            Some(&verifier),
+            SequencePolicy::Optional
+        ));
 
         let manifest_path = pending.directory().join("manifest.json");
         let original = fs::read_to_string(&manifest_path).unwrap();
@@ -2160,15 +3197,27 @@ mod tests {
 
         manifest["records"] = serde_json::json!(999);
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), Some(&verifier)));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            Some(&verifier),
+            SequencePolicy::Optional
+        ));
 
         let mut unsigned: serde_json::Value = serde_json::from_str(&original).unwrap();
         unsigned.as_object_mut().unwrap().remove("signature");
         fs::write(&manifest_path, serde_json::to_vec(&unsigned).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), Some(&verifier)));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            Some(&verifier),
+            SequencePolicy::Optional
+        ));
 
         fs::write(&manifest_path, &original).unwrap();
-        assert!(release_integrity_ok(pending.directory(), Some(&verifier)));
+        assert!(release_integrity_ok(
+            pending.directory(),
+            Some(&verifier),
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2191,9 +3240,123 @@ mod tests {
     }
 
     #[test]
-    fn legacy_manifest_without_hashes_is_signed_on_recovery() {
+    fn unsigned_manifest_is_not_trusted_during_recovery() {
         let directory = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[11u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("signature");
+        fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            Some(&key.verifying_key()),
+            SequencePolicy::Required
+        ));
+
+        let recovery = publisher.recover().unwrap();
+        assert!(recovery.active_release.is_none());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert!(stored.get("signature").is_none(), "recovery must not sign");
+    }
+
+    #[test]
+    fn legacy_manifest_migrates_only_with_a_trusted_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[12u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+        let manifest_path = pending.directory().join("manifest.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("signature");
+        fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(pending.directory().join(SEQUENCE), b"1\n").unwrap();
+        let trusted = sha256_hex(&fs::read(&manifest_path).unwrap());
+
+        let held = publisher.lock().unwrap();
+        assert!(
+            migrate_legacy_manifest(
+                pending.directory(),
+                &key,
+                &trusted,
+                None,
+                "2026-12-02T00:00:00Z"
+            )
+            .is_err(),
+            "migration must respect the publication lock"
+        );
+        drop(held);
+        assert!(
+            migrate_legacy_manifest(
+                pending.directory(),
+                &key,
+                &"00".repeat(32),
+                None,
+                "2026-12-02T00:00:00Z"
+            )
+            .is_err(),
+            "an unauthorized digest must not migrate"
+        );
+        let report = migrate_legacy_manifest(
+            pending.directory(),
+            &key,
+            &trusted,
+            None,
+            "2026-12-02T00:00:00Z",
+        )
+        .unwrap();
+        assert!(report.migrated);
+        assert_eq!(
+            fs::read_to_string(pending.directory().join(SEQUENCE)).unwrap(),
+            report.sequence.to_string()
+        );
+        assert!(release_is_valid(
+            pending.directory(),
+            Some(&key.verifying_key()),
+            SequencePolicy::Required
+        ));
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert!(migrated["signature"].is_string());
+        assert_eq!(migrated["migration"]["from_sha256"], trusted);
+
+        let again = migrate_legacy_manifest(
+            pending.directory(),
+            &key,
+            &trusted,
+            None,
+            "2026-12-02T00:01:00Z",
+        )
+        .unwrap();
+        assert!(!again.migrated, "migration must be idempotent");
+
+        let zone = pending.zone_path("test.home.arpa");
+        let original = fs::read(&zone).unwrap();
+        fs::write(&zone, "tampered").unwrap();
+        assert!(
+            migrate_legacy_manifest(
+                pending.directory(),
+                &key,
+                &trusted,
+                None,
+                "2026-12-02T00:02:00Z"
+            )
+            .is_err(),
+            "an already signed but tampered release must fail"
+        );
+        fs::write(&zone, original).unwrap();
+    }
+
+    #[test]
+    fn legacy_manifest_without_hashes_is_not_migrated() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[13u8; 32]);
         let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
         let pending = publisher.stage(&snapshot()).unwrap();
         publisher.activate(&pending).unwrap();
@@ -2204,15 +3367,22 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("zone_serials");
         legacy.as_object_mut().unwrap().remove("signature");
         fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
-
-        let recovery = publisher.recover().unwrap();
-        assert!(recovery.active_release.is_some());
-        assert!(release_is_valid(pending.directory(), Some(&key)));
-        let repaired: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        assert!(repaired["signature"].is_string());
-        assert_eq!(repaired["zone_serials"]["test.home.arpa"], 1);
+        let trusted = sha256_hex(&fs::read(&manifest_path).unwrap());
+        assert!(
+            migrate_legacy_manifest(
+                pending.directory(),
+                &key,
+                &trusted,
+                None,
+                "2026-12-02T00:00:00Z"
+            )
+            .is_err()
+        );
+        assert!(!release_is_valid(
+            pending.directory(),
+            Some(&key.verifying_key()),
+            SequencePolicy::Required
+        ));
     }
 
     #[test]
@@ -2224,21 +3394,37 @@ mod tests {
         let original = fs::read_to_string(&manifest_path).unwrap();
 
         fs::write(&manifest_path, "not json").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
         fs::write(&manifest_path, &original).unwrap();
 
         let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
         manifest["files"] = serde_json::json!({ "/etc/passwd": "00" });
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
 
         manifest["files"] = serde_json::json!({ "../escape": "00" });
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
 
         fs::write(&manifest_path, &original).unwrap();
         fs::remove_file(pending.zone_path("test.home.arpa")).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2252,12 +3438,20 @@ mod tests {
         fs::write(&outside, &content).unwrap();
         fs::remove_file(&zone).unwrap();
         std::os::unix::fs::symlink(&outside, &zone).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
 
         fs::remove_file(&zone).unwrap();
         fs::write(&zone, &content).unwrap();
         fs::write(pending.directory().join("unexpected.txt"), "x").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2272,9 +3466,17 @@ mod tests {
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         manifest["files"]["named.conf"] = serde_json::Value::String(sha256_hex(b"options {};"));
         fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!(release_integrity_ok(pending.directory(), None));
+        assert!(release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
         fs::write(&named_conf, "options { };").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2313,37 +3515,6 @@ mod tests {
         assert!(publisher.confirm(&activation).is_err());
         publisher.mark_verified(&activation).unwrap();
         publisher.confirm(&activation).unwrap();
-    }
-
-    #[test]
-    fn legacy_manifest_without_hashes_is_upgraded_on_recovery() {
-        let directory = tempfile::tempdir().unwrap();
-        let publisher = publisher(directory.path());
-        let pending = publisher.stage(&snapshot()).unwrap();
-        let named_conf = pending.directory().join("named.conf");
-        fs::write(&named_conf, "options {};").unwrap();
-        let manifest_path = pending.directory().join("manifest.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        manifest["files"]["named.conf"] = serde_json::Value::String(sha256_hex(b"options {};"));
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let activation = publisher.activate(&pending).unwrap();
-        publisher.mark_verified(&activation).unwrap();
-        publisher.confirm(&activation).unwrap();
-
-        let mut legacy: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        legacy.as_object_mut().unwrap().remove("files");
-        legacy.as_object_mut().unwrap().remove("zone_serials");
-        fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
-
-        let recovery = publisher.recover().unwrap();
-        assert!(recovery.active_confirmed);
-        assert!(release_is_valid(pending.directory(), None));
-        let repaired: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(repaired["zone_serials"]["test.home.arpa"], 1);
     }
 
     #[test]
@@ -2430,10 +3601,18 @@ mod tests {
         let publisher = publisher(directory.path());
         let pending = publisher.stage(&snapshot()).unwrap();
         fs::write(pending.directory().join("named.conf"), "options {};").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
         fs::remove_file(pending.directory().join("named.conf")).unwrap();
         fs::write(pending.directory().join(".evil"), "x").unwrap();
-        assert!(!release_integrity_ok(pending.directory(), None));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
     }
 
     #[test]
@@ -2529,6 +3708,146 @@ mod tests {
         let activation = publisher.activate(&pending).unwrap();
         fs::write(activation.directory().join(SEQUENCE), "bad").unwrap();
         assert!(publisher.confirm(&activation).is_err());
+    }
+
+    #[test]
+    fn sequence_is_mandatory_and_hashed_after_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        assert!(release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Required
+        ));
+
+        publisher.activate(&pending).unwrap();
+        assert!(release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Required
+        ));
+
+        let sequence_path = pending.directory().join(SEQUENCE);
+        let original = fs::read(&sequence_path).unwrap();
+        fs::write(&sequence_path, "9999").unwrap();
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Required
+        ));
+        fs::write(&sequence_path, &original).unwrap();
+        assert!(release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Required
+        ));
+
+        let manifest_path = pending.directory().join("manifest.json");
+        let original_manifest = fs::read(&manifest_path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+        manifest["files"].as_object_mut().unwrap().remove(SEQUENCE);
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
+
+        fs::write(&manifest_path, &original_manifest).unwrap();
+        fs::remove_file(&sequence_path).unwrap();
+        assert!(!release_integrity_ok(
+            pending.directory(),
+            None,
+            SequencePolicy::Optional
+        ));
+    }
+
+    #[test]
+    fn next_sequence_fails_closed_when_releases_cannot_be_enumerated() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let lock = publisher.lock().unwrap();
+        drop(lock);
+        fs::remove_dir_all(directory.path().join(RELEASES)).unwrap();
+        assert!(publisher.next_sequence().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_sequence_fails_closed_when_a_release_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let lock = publisher.lock().unwrap();
+        drop(lock);
+        let release = directory.path().join(RELEASES).join("broken");
+        fs::create_dir(&release).unwrap();
+        let sequence = release.join(SEQUENCE);
+        fs::write(&sequence, "3").unwrap();
+        fs::set_permissions(&sequence, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_to_string(&sequence).is_ok();
+        let result = publisher.next_sequence();
+        fs::set_permissions(&sequence, fs::Permissions::from_mode(0o644)).unwrap();
+        if readable {
+            return; // running as root: permissions cannot reproduce the fault
+        }
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn next_sequence_rejects_a_corrupt_release_sequence() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let lock = publisher.lock().unwrap();
+        drop(lock);
+        let release = directory.path().join(RELEASES).join("broken");
+        fs::create_dir(&release).unwrap();
+        fs::write(release.join(SEQUENCE), "not-a-number").unwrap();
+        assert!(publisher.next_sequence().is_err());
+        assert!(!directory.path().join(SEQUENCE_FILE).exists());
+    }
+
+    #[test]
+    fn concurrent_publishers_do_not_share_a_sequence() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let publisher = publisher.clone();
+            handles.push(std::thread::spawn(move || match publisher.lock() {
+                Ok(_lock) => Ok(publisher.next_sequence().unwrap()),
+                Err(error) => Err(error),
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let mut sequences: Vec<u64> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok().copied())
+            .collect();
+        sequences.sort_unstable();
+        sequences.dedup();
+        assert_eq!(
+            sequences.len(),
+            results.iter().filter(|r| r.is_ok()).count()
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(_) | Err(PublishError::Busy)))
+        );
+        assert_eq!(
+            publisher.next_sequence().unwrap(),
+            u64::try_from(sequences.len()).unwrap() + 1
+        );
     }
 
     #[test]
@@ -2733,6 +4052,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prune_preserves_unsigned_legacy_releases_for_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let first = publisher.stage(&snapshot()).unwrap();
+        let activation = publisher.activate(&first).unwrap();
+        publisher.confirm(&activation).unwrap();
+
+        let legacy = publisher
+            .stage(&snapshot_with_version("legacy-unsigned"))
+            .unwrap();
+        fs::write(legacy.directory().join(CONFIRMED), "legacy-unsigned").unwrap();
+        assert!(manifest_is_unsigned_legacy(legacy.directory()));
+        publisher
+            .prune(Some(&activation.release_name), None)
+            .unwrap();
+        assert!(
+            legacy.directory().is_dir(),
+            "an unsigned legacy release must survive pruning until migrated"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_prune_failure_does_not_undo_a_durable_confirmation() {
@@ -2828,5 +4169,103 @@ mod tests {
         fake.apply(&snapshot).await.unwrap();
         assert_eq!(fake.applied().len(), 1);
         assert_eq!(fake.applied()[0].version, snapshot.version);
+    }
+    fn parse_record(line: &str) -> ZoneRecord {
+        ZoneRecord::parse_axfr_line(line).unwrap()
+    }
+
+    #[test]
+    fn axfr_parser_normalizes_equivalent_records() {
+        assert_eq!(
+            parse_record("www.example. 300 IN A 192.0.2.1"),
+            parse_record("WWW.EXAMPLE 300 in a 192.0.2.1")
+        );
+        assert_eq!(
+            parse_record("www.example. 300 IN AAAA 2001:0db8::1"),
+            parse_record("www.example. 300 IN AAAA 2001:db8:0:0:0:0:0:1")
+        );
+        assert_eq!(
+            parse_record("alias.example. 300 IN CNAME Target.Example."),
+            parse_record("ALIAS.EXAMPLE. 300 IN CNAME target.example")
+        );
+        assert_eq!(
+            parse_record("txt.example. 300 IN TXT \"a\" \"b\""),
+            parse_record("txt.example. 300 IN TXT \"a\" \"b\"")
+        );
+        assert_eq!(
+            parse_record("txt.example. 300 IN TXT \"\\097\""),
+            parse_record("txt.example. 300 IN TXT \"a\"")
+        );
+        assert_eq!(
+            parse_record("caa.example. 300 IN CAA 0 ISSUE \"letsencrypt.org\""),
+            parse_record("caa.example. 300 IN CAA 0 issue \"letsencrypt.org\"")
+        );
+        assert_eq!(
+            parse_record("ds.example. 300 IN DS 12345 13 2 AABBCCDD"),
+            parse_record("ds.example. 300 IN DS 12345 13 2 aabbccdd")
+        );
+        assert_eq!(
+            parse_record("tlsa.example. 300 IN TLSA 3 1 1 AABBCC"),
+            parse_record("tlsa.example. 300 IN TLSA 3 1 1 aabbcc")
+        );
+        let hex = "8acb6f3d771d7805a8acb6f3d771d7805a8acb6f3d771d7805a8acb6f3d771d7805a";
+        let (first, second) = hex.split_at(56);
+        assert_eq!(
+            parse_record(&format!("ds.example. 300 IN DS 19718 13 2 {hex}")),
+            parse_record(&format!(
+                "ds.example. 300 IN DS 19718 13 2 {first} {second}"
+            ))
+        );
+        assert_eq!(
+            parse_record(&format!("sshfp.example. 300 IN SSHFP 4 2 {hex}")),
+            parse_record(&format!("sshfp.example. 300 IN SSHFP 4 2 {first} {second}"))
+        );
+        assert_eq!(
+            parse_record(&format!("tlsa.example. 300 IN TLSA 3 1 1 {hex}")),
+            parse_record(&format!("tlsa.example. 300 IN TLSA 3 1 1 {first} {second}"))
+        );
+    }
+
+    #[test]
+    fn axfr_parser_detects_real_differences() {
+        let base = parse_record("www.example. 300 IN A 192.0.2.1");
+        assert_ne!(base, parse_record("www.example. 600 IN A 192.0.2.1"));
+        assert_ne!(base, parse_record("other.example. 300 IN A 192.0.2.1"));
+        assert_ne!(base, parse_record("www.example. 300 IN A 192.0.2.2"));
+        assert_ne!(
+            parse_record("txt.example. 300 IN TXT \"a\" \"b\""),
+            parse_record("txt.example. 300 IN TXT \"ab\"")
+        );
+    }
+
+    #[test]
+    fn axfr_parser_rejects_malformed_and_unsupported_records() {
+        for line in [
+            "",
+            "www.example. 300 IN",
+            "www.example. 300 CH A 192.0.2.1",
+            "www.example. 300 IN A not-an-ip",
+            "www.example. 300 IN TXT unquoted",
+            "www.example. 300 IN UNKNOWN value",
+            "www.example. 300 IN A 192.0.2.1 extra",
+            "www.example. 300 IN MX 10 mail.example extra",
+        ] {
+            assert!(
+                ZoneRecord::parse_axfr_line(line).is_err(),
+                "{line:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_axfr_records_collapse_semantically() {
+        let records: BTreeSet<ZoneRecord> = [
+            "www.example. 300 IN A 192.0.2.1",
+            "WWW.EXAMPLE. 300 IN A 192.0.2.1",
+        ]
+        .into_iter()
+        .map(parse_record)
+        .collect();
+        assert_eq!(records.len(), 1);
     }
 }
