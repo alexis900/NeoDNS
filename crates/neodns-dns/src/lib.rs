@@ -1195,6 +1195,18 @@ fn release_from_target(target: &Path) -> Option<String> {
     Some(name.to_owned())
 }
 
+fn parse_soa_serial(value: &str) -> Option<u32> {
+    let tokens: Vec<&str> = value
+        .split_whitespace()
+        .map(|token| token.trim_matches(|character| matches!(character, '(' | ')' | ';')))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let soa = tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("SOA"))?;
+    tokens.get(soa + 3)?.parse().ok()
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1223,13 +1235,11 @@ fn upgrade_legacy_manifest(directory: &Path) -> bool {
     let Some(zones) = manifest.get("zones").and_then(serde_json::Value::as_array) else {
         return false;
     };
-    if manifest
+    let mut serials = manifest
         .get("zone_serials")
         .and_then(serde_json::Value::as_object)
-        .is_none()
-    {
-        return false;
-    }
+        .cloned()
+        .unwrap_or_default();
     let mut files = serde_json::Map::new();
     for zone in zones {
         let Some(zone) = zone.as_str() else {
@@ -1239,8 +1249,15 @@ fn upgrade_legacy_manifest(directory: &Path) -> bool {
         let Ok(bytes) = fs::read(directory.join(&relative)) else {
             return false;
         };
+        if !serials.contains_key(zone) {
+            let Some(serial) = std::str::from_utf8(&bytes).ok().and_then(parse_soa_serial) else {
+                return false;
+            };
+            serials.insert(zone.to_owned(), serde_json::Value::Number(serial.into()));
+        }
         files.insert(relative, serde_json::Value::String(sha256_hex(&bytes)));
     }
+    manifest["zone_serials"] = serde_json::Value::Object(serials);
     for relative in ["named.conf", "sequence"] {
         let path = directory.join(relative);
         match fs::symlink_metadata(&path) {
@@ -1523,23 +1540,15 @@ fn ensure_directory(path: &Path) -> PublishResult<()> {
 }
 
 fn open_lock_file(path: &Path) -> PublishResult<File> {
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(PublishError::Engine(format!(
-            "{} must not be a symlink",
-            path.display()
-        )));
-    }
+    use std::os::unix::fs::OpenOptionsExt as _;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
     Ok(file)
 }
 
@@ -2077,12 +2086,16 @@ mod tests {
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         legacy.as_object_mut().unwrap().remove("files");
+        legacy.as_object_mut().unwrap().remove("zone_serials");
         fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(!release_integrity_ok(pending.directory()));
 
         let recovery = publisher.recover().unwrap();
         assert!(recovery.active_confirmed);
         assert!(release_is_valid(pending.directory()));
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(repaired["zone_serials"]["test.home.arpa"], 1);
     }
 
     #[test]
