@@ -166,8 +166,17 @@
   nuevos, el máximo local baja y la detección de replay deja de tener evidencia;
   por eso la garantía se limita a un almacén con su historial intacto. La
   restauración completa o parcial del almacén queda fuera del modelo y se
-  documenta como límite. `FilePublisher` sin claves es un modo de librería no
-  autenticado; el agente de producción siempre exige clave y ancla pública.
+  documenta como límite. `FilePublisher` sin claves ya no acepta marcadores por
+  defecto: requiere `with_insecure_legacy_markers()` explícito, que el agente
+  nunca activa.
+- **Ancla externa:** `state_anchor_file` registra fuera del almacén la última
+  release confirmada y su secuencia. Si el almacén se restaura a un estado
+  anterior y el ancla se conserva, la recuperación falla de forma cerrada. Si se
+  restaura también el ancla, hace falta una fuente externa al host; se
+  documenta como límite del modelo.
+- **Rollback manual:** `rollback-to` exige la clave, comprueba que el objetivo
+  esté firmado y confirmado, emite el marcador `rollback` y conmuta `current`.
+  No existe una ruta sin clave para reapuntar `current`.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre

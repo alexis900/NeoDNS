@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-api"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "axum",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-auth"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-bind-agent"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "chrono",
  "hex",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-dns"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "neodns-server"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "axum",

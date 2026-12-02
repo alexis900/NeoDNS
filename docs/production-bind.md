@@ -129,6 +129,7 @@ rndc_server = "127.0.0.1"
 rndc_port = 953
 rndc_key_file = "/run/secrets/rndc.key"
 manifest_key_file = "/etc/neodns/manifest.key"
+state_anchor_file = "/var/lib/neodns/state.anchor"
 manifest_public_key_file = "/etc/neodns/manifest.pub"
 status_timeout_seconds = 10
 interval_seconds = 15
@@ -154,6 +155,12 @@ sudo -u '#65532' /usr/local/bin/neodns-bind-agent keygen \
 chmod 600 /etc/neodns/manifest.key
 ```
 
+El ancla `state_anchor_file` debe vivir fuera de `zones_dir` y conservarse en un
+backup distinto del almacén: registra la última release confirmada y permite
+detectar la restauración completa o parcial del almacén. Si se restaura también
+el ancla, la protección desaparece; en ese caso hace falta un ancla externa al
+host.
+
 La clave privada nunca debe estar dentro de `zones_dir` ni en el volumen que
 BIND puede leer. La firma cubre versión, seriales, hashes y rutas; modificar el
 manifiesto invalida la release aunque se recalculen los SHA-256.
@@ -172,9 +179,9 @@ sudo -u '#65532' /usr/local/bin/neodns-bind-agent rotate-manifest \
 
 Migra los marcadores legacy de cada release antes de rotar; la rotación solo
 reemite marcadores firmados válidos. Repite por release antes de cambiar la
-configuración del agente. El agente lee
-la clave de confianza al arrancar: tras rotar hay que reiniciarlo para que deje
-de aceptar la clave anterior. Sin la clave pública anterior no se puede
+configuración del agente. El agente lee la clave de confianza al arrancar: tras
+rotar, envía `SIGHUP`; el agente sale con éxito y el supervisor lo reinicia con
+la clave nueva. Sin la clave pública anterior no se puede
 autenticar el historial; en ese caso republica con la clave nueva. Una clave
 pública distinta a la privada impide arrancar el agente.
 
@@ -339,6 +346,15 @@ rutas de las zonas los genera el agente en `current.conf`; no edites
   agente: sin marcadores firmados, la primera publicación tras la actualización
   no tendrá release anterior y perderá el rollback de esa release. La operación
   es idempotente y exige el manifiesto firmado y todos los hashes válidos.
+- El rollback manual se autoriza con `rollback-to`; exige la clave y un objetivo
+  firmado y confirmado, deja un marcador `rollback` firmado y conmuta `current`:
+
+  ```bash
+  sudo -u '#65532' /usr/local/bin/neodns-bind-agent rollback-to \
+    --release /srv/neodns/zones/releases/<release> \
+    --key /etc/neodns/manifest.key
+  ```
+
 - Una release activada sin `sequence` o con una secuencia fuera del manifiesto
   firmado es inválida. No edites `sequence` a mano; la siguiente operación de
   publicación debe crear una release nueva.

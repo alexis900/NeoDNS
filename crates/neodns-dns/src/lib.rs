@@ -332,6 +332,8 @@ pub struct FilePublisher {
     admin_email: String,
     manifest_key: Option<SigningKey>,
     manifest_verifier: Option<VerifyingKey>,
+    insecure_legacy_markers: bool,
+    state_anchor: Option<PathBuf>,
 }
 
 impl FilePublisher {
@@ -348,6 +350,8 @@ impl FilePublisher {
             admin_email: finish_name(admin_email.into()),
             manifest_key: None,
             manifest_verifier: None,
+            insecure_legacy_markers: false,
+            state_anchor: None,
         }
     }
 
@@ -359,6 +363,26 @@ impl FilePublisher {
     pub fn with_manifest_signing_key(mut self, key: SigningKey) -> Self {
         self.manifest_verifier = Some(key.verifying_key());
         self.manifest_key = Some(key);
+        self
+    }
+
+    /// Records the latest confirmed release in a file outside the store.
+    ///
+    /// The anchor makes a full or partial store restore detectable as long as
+    /// the anchor itself is not restored with it.
+    #[must_use]
+    pub fn with_state_anchor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_anchor = Some(path.into());
+        self
+    }
+
+    /// Enables unsigned plaintext markers for tests and non-production use.
+    ///
+    /// This mode is deliberately opt-in: without it, a publisher with no key
+    /// rejects marker reads and writes instead of trusting legacy text files.
+    #[must_use]
+    pub fn with_insecure_legacy_markers(mut self) -> Self {
+        self.insecure_legacy_markers = true;
         self
     }
 
@@ -485,6 +509,7 @@ impl FilePublisher {
                 restored = true;
             }
         }
+        self.check_state_anchor()?;
         let active_name = active.as_ref().map(|(name, _)| name.clone());
         if active_name.is_some()
             && let Err(error) = self.prune(active_name.as_deref(), None)
@@ -767,6 +792,7 @@ impl FilePublisher {
         }
         self.clear_rollback_markers()?;
         self.write_marker(&activation.directory, CONFIRMED, &activation.version)?;
+        self.write_state_anchor(&activation.directory, &activation.version)?;
         if let Err(error) = self.prune(
             Some(&activation.release_name),
             activation.previous.as_ref().map(|(name, _)| name.as_str()),
@@ -818,10 +844,80 @@ impl FilePublisher {
         self.confirm(&activation)
     }
 
+    fn write_state_anchor(&self, directory: &Path, version: &str) -> PublishResult<()> {
+        let Some(path) = &self.state_anchor else {
+            return Ok(());
+        };
+        if path.starts_with(&self.root) {
+            return Err(PublishError::Engine(
+                "state anchor must live outside the publication store".to_owned(),
+            ));
+        }
+        let sequence = Self::release_sequence(directory)?
+            .ok_or_else(|| PublishError::Engine("confirmed release has no sequence".to_owned()))?;
+        let release = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| PublishError::Engine("confirmed release has no name".to_owned()))?;
+        let anchor = serde_json::json!({
+            "format_version": 1,
+            "sequence": sequence,
+            "release_name": release,
+            "release_version": version,
+        });
+        let parent = path.parent().ok_or_else(|| {
+            PublishError::Engine("state anchor has no parent directory".to_owned())
+        })?;
+        fs::create_dir_all(parent)?;
+        let temporary = path.with_extension(format!("tmp-{}", Uuid::now_v7().simple()));
+        write_new_file(&temporary, serde_json::to_vec(&anchor)?.as_slice())?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(PublishError::Io(error));
+        }
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
+        Ok(())
+    }
+
+    fn check_state_anchor(&self) -> PublishResult<()> {
+        let Some(path) = &self.state_anchor else {
+            return Ok(());
+        };
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(PublishError::Io(error)),
+        };
+        let anchor: serde_json::Value = serde_json::from_slice(&raw)?;
+        let sequence = anchor
+            .get("sequence")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| PublishError::Engine("state anchor has no sequence".to_owned()))?;
+        let name = anchor
+            .get("release_name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PublishError::Engine("state anchor has no release name".to_owned()))?;
+        let confirmed = self.confirmed_releases()?;
+        if !confirmed.iter().any(|(release, _, _, _)| release == name)
+            || confirmed
+                .iter()
+                .map(|(_, _, existing, _)| *existing)
+                .max()
+                .unwrap_or(0)
+                < sequence
+        {
+            return Err(PublishError::Engine(format!(
+                "publication store is older than the external anchor ({name}, sequence {sequence})"
+            )));
+        }
+        Ok(())
+    }
+
     fn marker_matches(&self, directory: &Path, name: &str) -> bool {
         let Some(verifier) = self.verifying_key() else {
-            // Library-only mode without keys keeps the historical behavior.
-            return legacy_marker_matches(directory, name);
+            return self.insecure_legacy_markers && legacy_marker_matches(directory, name);
         };
         let Ok(manifest) = fs::read(directory.join("manifest.json")) else {
             return false;
@@ -864,6 +960,11 @@ impl FilePublisher {
             return Ok(());
         }
         let Some(key) = &self.manifest_key else {
+            if !self.insecure_legacy_markers {
+                return Err(PublishError::Engine(
+                    "unsigned markers are disabled; configure a manifest key".to_owned(),
+                ));
+            }
             let temporary = directory.join(format!(".{name}-{}", Uuid::now_v7().simple()));
             write_new_file(&temporary, version.as_bytes())?;
             match fs::rename(&temporary, directory.join(name)) {
@@ -1715,6 +1816,41 @@ pub fn migrate_marker(
         ));
     }
     Ok(true)
+}
+
+/// Explicitly authorizes and activates a rollback to a confirmed release.
+///
+/// The release must have a valid signed `confirmed` marker and full integrity.
+/// The signed `rollback` marker is written before switching `current`, so a
+/// crash cannot leave an unauthenticated rollback target.
+pub fn manual_rollback(directory: &Path, key: &SigningKey) -> PublishResult<()> {
+    let releases = directory
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == RELEASES))
+        .ok_or_else(|| {
+            PublishError::Engine("release must live under a releases directory".to_owned())
+        })?;
+    let root = releases
+        .parent()
+        .ok_or_else(|| PublishError::Engine("release has no publication root".to_owned()))?;
+    let name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PublishError::Engine("release has no valid name".to_owned()))?;
+    let publisher = FilePublisher::new(root, "", "").with_manifest_signing_key(key.clone());
+    let _lock = publisher.lock()?;
+    if !publisher.marker_matches(directory, CONFIRMED) || !publisher.release_is_valid(directory) {
+        return Err(PublishError::Engine(
+            "rollback target must be a signed and confirmed release".to_owned(),
+        ));
+    }
+    let version = read_manifest_version(directory)?;
+    publisher.write_marker(directory, ROLLBACK, &version)?;
+    if let Err(error) = publisher.set_current(name) {
+        let _ = fs::remove_file(directory.join(ROLLBACK));
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Result of rotating the manifest signing key.
@@ -3418,6 +3554,7 @@ mod tests {
 
     fn publisher(directory: &Path) -> FilePublisher {
         FilePublisher::new(directory, "ns1.test.home.arpa", "hostmaster.test.home.arpa")
+            .with_insecure_legacy_markers()
     }
 
     fn active_directory(root: &Path) -> PathBuf {
@@ -4895,6 +5032,102 @@ mod tests {
         )
         .unwrap();
         assert!(publisher.release_is_valid(pending.directory()));
+    }
+
+    #[test]
+    fn unsigned_markers_require_an_explicit_opt_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        );
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        assert!(locked.mark_verified(&activation).is_err());
+        assert!(!publisher.marker_matches(pending.directory(), VERIFIED));
+    }
+
+    #[test]
+    fn external_anchor_detects_a_restored_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let anchor_dir = tempfile::tempdir().unwrap();
+        let anchor_path = anchor_dir.path().join("state.anchor");
+        let key = SigningKey::from_bytes(&[78u8; 32]);
+        let publisher = publisher(directory.path())
+            .with_manifest_signing_key(key)
+            .with_state_anchor(&anchor_path);
+        let locked = publisher.locked().unwrap();
+        let first = locked.stage(&snapshot_with_version("aaaa")).unwrap();
+        locked
+            .write_release_file(&first, "named.conf", b"options {};")
+            .unwrap();
+        let first_activation = locked.activate(&first).unwrap();
+        locked.mark_verified(&first_activation).unwrap();
+        locked.confirm(&first_activation).unwrap();
+
+        let second = locked.stage(&snapshot_with_version("bbbb")).unwrap();
+        locked
+            .write_release_file(&second, "named.conf", b"options {};")
+            .unwrap();
+        let second_activation = locked.activate(&second).unwrap();
+        locked.mark_verified(&second_activation).unwrap();
+        locked.confirm(&second_activation).unwrap();
+        drop(locked);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&anchor_path).unwrap()).unwrap();
+        assert_eq!(value["sequence"], 2);
+        assert_eq!(value["release_name"], second_activation.release_name);
+
+        // Restore an older store: current points to A and B is gone, but the
+        // external anchor still records B.
+        publisher
+            .set_current(&first_activation.release_name)
+            .unwrap();
+        fs::remove_dir_all(second.directory()).unwrap();
+        assert!(publisher.recover().is_err());
+    }
+
+    #[test]
+    fn manual_rollback_requires_the_key_and_a_confirmed_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[77u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key.clone());
+        let locked = publisher.locked().unwrap();
+        let first = locked.stage(&snapshot_with_version("aaaa")).unwrap();
+        locked
+            .write_release_file(&first, "named.conf", b"options {};")
+            .unwrap();
+        let first_activation = locked.activate(&first).unwrap();
+        locked.mark_verified(&first_activation).unwrap();
+        locked.confirm(&first_activation).unwrap();
+
+        let second = locked.stage(&snapshot_with_version("bbbb")).unwrap();
+        locked
+            .write_release_file(&second, "named.conf", b"options {};")
+            .unwrap();
+        let second_activation = locked.activate(&second).unwrap();
+        locked.mark_verified(&second_activation).unwrap();
+        locked.confirm(&second_activation).unwrap();
+        drop(locked);
+
+        let candidate = publisher.stage(&snapshot_with_version("cccc")).unwrap();
+        assert!(
+            manual_rollback(candidate.directory(), &key).is_err(),
+            "unconfirmed releases cannot be rollback targets"
+        );
+        manual_rollback(first.directory(), &key).unwrap();
+        assert!(publisher.marker_matches(first.directory(), ROLLBACK));
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(
+            recovery.active_release.as_deref(),
+            Some(first_activation.release_name.as_str())
+        );
+        assert!(!recovery.restored);
     }
 
     #[test]

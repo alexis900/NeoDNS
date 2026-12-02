@@ -6,6 +6,18 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-02
+
+### Security
+
+- Los marcadores sin firma dejan de ser el comportamiento por defecto: requieren
+  `with_insecure_legacy_markers()` explícito y el agente nunca lo activa.
+- Nuevo ancla externa monotónica (`state_anchor_file`) que detecta restauraciones
+  completas o parciales del almacén.
+- `rollback-to` autoriza y activa un rollback manual con marcador firmado.
+- `SIGHUP` hace salir al agente para que el supervisor recargue las claves tras
+  una rotación.
+
 ## [0.2.9] - 2026-12-02
 
 ### Security

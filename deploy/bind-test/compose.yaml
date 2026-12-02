@@ -73,6 +73,7 @@ services:
     volumes:
       - ./agent.toml:/etc/neodns/agent.toml:ro
       - ./zones:/zones
+      - ./state:/var/lib/neodns
       - ${NEO_DNS_CA_CERT:-/etc/ssl/certs/ca-certificates.crt}:/run/ca/myhomeca.crt:ro
     depends_on:
       - bind
