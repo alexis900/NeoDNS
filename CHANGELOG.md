@@ -6,6 +6,20 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-02
+
+### Added
+
+- `neodns-bind-agent rotate-manifest` re-firma releases desde una clave pública
+  anterior verificada, con registro firmado en `rotations` e idempotencia.
+- `write_release_file` pasa a `LockedPublisher`, de modo que el tipo exige el
+  lock para mutar un manifiesto firmado.
+
+### Fixed
+
+- Las entradas que no son directorios en `releases/` se ignoran al calcular la
+  secuencia; un fichero suelto ya no bloquea la publicación.
+
 ## [0.2.7] - 2026-12-02
 
 ### Security

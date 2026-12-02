@@ -269,6 +269,16 @@ pub struct LockedPublisher<'a> {
 }
 
 impl LockedPublisher<'_> {
+    /// Writes an extra release file and protects it with the signed manifest.
+    pub fn write_release_file(
+        &self,
+        pending: &PendingRelease,
+        relative: &str,
+        bytes: &[u8],
+    ) -> PublishResult<()> {
+        self.inner.write_release_file(pending, relative, bytes)
+    }
+
     /// Creates the layout and repairs an interrupted publication.
     pub fn recover(&self) -> PublishResult<Recovery> {
         self.inner.recover()
@@ -558,7 +568,7 @@ impl FilePublisher {
     /// Engines use this for files rendered after [`Self::stage`], such as
     /// `named.conf`. The file must live directly in the staged release and use
     /// a path relative to it.
-    pub fn write_release_file(
+    fn write_release_file(
         &self,
         pending: &PendingRelease,
         relative: &str,
@@ -917,10 +927,9 @@ impl FilePublisher {
             let release = entry.path();
             let metadata = fs::symlink_metadata(&release)?;
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(PublishError::Engine(format!(
-                    "{} is not a release directory",
-                    release.display()
-                )));
+                // Not a release: it cannot carry a sequence. Ignoring it is
+                // safe and avoids blocking publication on editor leftovers.
+                continue;
             }
             if let Some(sequence) = Self::release_sequence(&release)? {
                 current = current.max(sequence);
@@ -1558,6 +1567,85 @@ fn manifest_is_unsigned_legacy(directory: &Path) -> bool {
     unsigned
         && (marker_matches(directory, CONFIRMED) || marker_matches(directory, VERIFIED))
         && release_integrity_ok(directory, None, SequencePolicy::Optional)
+}
+
+/// Result of rotating the manifest signing key.
+#[derive(Debug, Clone, Serialize)]
+pub struct RotationReport {
+    /// Whether this call re-signed the manifest.
+    pub rotated: bool,
+}
+
+/// Re-signs a release from a trusted old public key to a new signing key.
+///
+/// The old signature authenticates every field and file hash, so this is safe
+/// without an external digest. It is idempotent with the new key and fails
+/// closed if neither key authenticates the manifest.
+pub fn rotate_manifest_key(
+    directory: &Path,
+    old_verifier: &VerifyingKey,
+    new_key: &SigningKey,
+    rotated_at: &str,
+) -> PublishResult<RotationReport> {
+    let releases = directory
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == RELEASES))
+        .ok_or_else(|| {
+            PublishError::Engine("release must live under a releases directory".to_owned())
+        })?;
+    let root = releases
+        .parent()
+        .ok_or_else(|| PublishError::Engine("release has no publication root".to_owned()))?;
+    let publisher = FilePublisher::new(root, "", "").with_manifest_signing_key(new_key.clone());
+    let _lock = publisher.lock()?;
+
+    let manifest_path = directory.join("manifest.json");
+    let raw = fs::read(&manifest_path)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+    let new_verifier = new_key.verifying_key();
+    if manifest_signature_ok(&manifest, &new_verifier)
+        && release_integrity_ok(directory, Some(&new_verifier), SequencePolicy::Required)
+    {
+        return Ok(RotationReport { rotated: false });
+    }
+    if !manifest_signature_ok(&manifest, old_verifier) {
+        return Err(PublishError::Engine(
+            "manifest signature does not match the old public key".to_owned(),
+        ));
+    }
+    if !release_integrity_ok(directory, Some(old_verifier), SequencePolicy::Required) {
+        return Err(PublishError::Engine(
+            "release files do not match the old signed manifest".to_owned(),
+        ));
+    }
+    manifest.as_object_mut().unwrap().remove("signature");
+    let rotations = manifest
+        .as_object_mut()
+        .unwrap()
+        .entry("rotations")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(rotations) = rotations.as_array_mut() else {
+        return Err(PublishError::Engine(
+            "manifest rotations field is not an array".to_owned(),
+        ));
+    };
+    rotations.push(serde_json::json!({
+        "from_public_key": hex::encode(old_verifier.to_bytes()),
+        "to_public_key": hex::encode(new_verifier.to_bytes()),
+        "rotated_at": rotated_at,
+    }));
+    sign_manifest(&mut manifest, new_key);
+    if !persist_manifest(directory, &manifest) {
+        return Err(PublishError::Engine(
+            "cannot persist the rotated manifest".to_owned(),
+        ));
+    }
+    if !release_integrity_ok(directory, Some(&new_verifier), SequencePolicy::Required) {
+        return Err(PublishError::Engine(
+            "rotated release failed integrity verification".to_owned(),
+        ));
+    }
+    Ok(RotationReport { rotated: true })
 }
 
 fn persist_manifest(directory: &Path, manifest: &serde_json::Value) -> bool {
@@ -3354,6 +3442,75 @@ mod tests {
     }
 
     #[test]
+    fn manifest_key_rotation_requires_the_old_signature() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = SigningKey::from_bytes(&[41u8; 32]);
+        let new = SigningKey::from_bytes(&[42u8; 32]);
+        let unrelated = SigningKey::from_bytes(&[43u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(old.clone());
+        let pending = publisher.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+
+        assert!(
+            rotate_manifest_key(
+                pending.directory(),
+                &unrelated.verifying_key(),
+                &new,
+                "2026-12-02T00:00:00Z"
+            )
+            .is_err(),
+            "an unrelated old key must not rotate"
+        );
+        assert!(
+            rotate_manifest_key(
+                pending.directory(),
+                &old.verifying_key(),
+                &new,
+                "2026-12-02T00:00:00Z"
+            )
+            .unwrap()
+            .rotated
+        );
+        assert!(release_is_valid(
+            pending.directory(),
+            Some(&new.verifying_key()),
+            SequencePolicy::Required
+        ));
+        assert!(!release_is_valid(
+            pending.directory(),
+            Some(&old.verifying_key()),
+            SequencePolicy::Required
+        ));
+        assert!(
+            !rotate_manifest_key(
+                pending.directory(),
+                &old.verifying_key(),
+                &new,
+                "2026-12-02T00:01:00Z"
+            )
+            .unwrap()
+            .rotated,
+            "rotation must be idempotent with the new key"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(pending.directory().join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["rotations"].as_array().unwrap().len(), 1);
+
+        let zone = pending.zone_path("test.home.arpa");
+        fs::write(&zone, "tampered").unwrap();
+        assert!(
+            rotate_manifest_key(
+                pending.directory(),
+                &new.verifying_key(),
+                &new,
+                "2026-12-02T00:02:00Z"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn legacy_manifest_without_hashes_is_not_migrated() {
         let directory = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[13u8; 32]);
@@ -3798,6 +3955,17 @@ mod tests {
             return; // running as root: permissions cannot reproduce the fault
         }
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn next_sequence_ignores_non_release_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let lock = publisher.lock().unwrap();
+        drop(lock);
+        fs::write(directory.path().join(RELEASES).join("README"), "x").unwrap();
+        fs::write(directory.path().join(RELEASES).join(".tmp"), "x").unwrap();
+        assert_eq!(publisher.next_sequence().unwrap(), 1);
     }
 
     #[test]
