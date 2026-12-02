@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
-use neodns_dns::{Activation, FilePublisher, PendingRelease, Recovery, SigningKey};
+use neodns_dns::{
+    Activation, FilePublisher, PendingRelease, Recovery, SigningKey, VerifyingKey,
+    migrate_legacy_manifest,
+};
 use rand::RngCore as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -65,9 +67,9 @@ struct AgentConfig {
     /// Ed25519 private key for release manifests. It must live outside
     /// `zones_dir`; release recovery rejects unsigned or tampered manifests.
     manifest_key_file: String,
-    /// Optional public key; when set it must match the private key.
-    #[serde(default)]
-    manifest_public_key_file: Option<String>,
+    /// Public key used as the signature trust anchor. It must match the
+    /// private key and lives outside `zones_dir`.
+    manifest_public_key_file: String,
     #[serde(default = "default_content_verification")]
     content_verification: String,
     #[serde(default = "default_dig")]
@@ -211,25 +213,52 @@ impl AgentConfig {
     }
 }
 
-fn load_manifest_key(agent: &AgentConfig) -> Result<SigningKey> {
-    let raw = std::fs::read_to_string(&agent.manifest_key_file)
-        .with_context(|| format!("cannot read manifest key at {}", agent.manifest_key_file))?;
+fn read_signing_key(path: &str) -> Result<SigningKey> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot stat manifest key at {path}"))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        anyhow::bail!("manifest key {path} must be a regular file, not a symlink");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("manifest key {path} must not be group or world accessible");
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read manifest key at {path}"))?;
     let mut bytes = hex::decode(raw.trim()).context("manifest key must be hex encoded")?;
     let secret: [u8; 32] = bytes
         .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("manifest key must be exactly 32 bytes"))?;
     bytes.fill(0);
-    let key = SigningKey::from_bytes(&secret);
-    if let Some(public_path) = &agent.manifest_public_key_file {
-        let expected = std::fs::read_to_string(public_path)
-            .with_context(|| format!("cannot read manifest public key at {public_path}"))?;
-        let derived = hex::encode(key.verifying_key().to_bytes());
-        if expected.trim() != derived {
-            anyhow::bail!("manifest public key at {public_path} does not match the private key");
-        }
+    Ok(SigningKey::from_bytes(&secret))
+}
+
+fn load_manifest_keys(agent: &AgentConfig) -> Result<(SigningKey, VerifyingKey)> {
+    let key = read_signing_key(&agent.manifest_key_file)?;
+    let raw = std::fs::read_to_string(&agent.manifest_public_key_file).with_context(|| {
+        format!(
+            "cannot read manifest public key at {}",
+            agent.manifest_public_key_file
+        )
+    })?;
+    let bytes = hex::decode(raw.trim()).context("manifest public key must be hex encoded")?;
+    let public: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("manifest public key must be exactly 32 bytes"))?;
+    let verifier = VerifyingKey::from_bytes(&public)
+        .map_err(|_| anyhow::anyhow!("manifest public key is not a valid Ed25519 key"))?;
+    if key.verifying_key() != verifier {
+        anyhow::bail!(
+            "manifest public key at {} does not match the private key",
+            agent.manifest_public_key_file
+        );
     }
-    Ok(key)
+    Ok((key, verifier))
 }
 
 fn keygen() -> Result<()> {
@@ -251,8 +280,50 @@ fn keygen() -> Result<()> {
     let key = SigningKey::from_bytes(&secret);
     secret.fill(0);
     write_key_file(&private, &hex::encode(key.to_bytes()), 0o600)?;
-    write_key_file(&public, &hex::encode(key.verifying_key().to_bytes()), 0o644)?;
+    if let Err(error) = write_key_file(&public, &hex::encode(key.verifying_key().to_bytes()), 0o644)
+    {
+        let _ = std::fs::remove_file(&private);
+        return Err(error);
+    }
     println!("{}", hex::encode(key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+fn migrate_manifest() -> Result<()> {
+    let mut release = None;
+    let mut expected = None;
+    let mut sequence = None;
+    let mut key_path = None;
+    let mut migrated_at = None;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--release" => release = arguments.next(),
+            "--expected-sha256" => expected = arguments.next(),
+            "--sequence" => {
+                sequence = Some(
+                    arguments
+                        .next()
+                        .context("--sequence needs a value")?
+                        .parse::<u64>()
+                        .context("--sequence must be a number")?,
+                );
+            }
+            "--key" => key_path = arguments.next(),
+            "--at" => migrated_at = arguments.next(),
+            other => anyhow::bail!("unknown migrate-manifest argument {other:?}"),
+        }
+    }
+    let (Some(release), Some(expected), Some(key_path)) = (release, expected, key_path) else {
+        anyhow::bail!(
+            "usage: neodns-bind-agent migrate-manifest --release <dir> --expected-sha256 <hex> --key <path> [--sequence <n>] [--at <rfc3339>]"
+        );
+    };
+    let key = read_signing_key(&key_path)?;
+    let migrated_at = migrated_at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let report =
+        migrate_legacy_manifest(Path::new(&release), &key, &expected, sequence, &migrated_at)?;
+    println!("migrated={} sequence={}", report.migrated, report.sequence);
     Ok(())
 }
 
@@ -271,8 +342,10 @@ fn write_key_file(path: &str, contents: &str, mode: u32) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("keygen") {
-        return keygen();
+    match std::env::args().nth(1).as_deref() {
+        Some("keygen") => return keygen(),
+        Some("migrate-manifest") => return migrate_manifest(),
+        _ => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -307,12 +380,13 @@ async fn main() -> Result<()> {
         anyhow::bail!("snapshot token is empty");
     }
 
+    let (key, verifier) = load_manifest_keys(&agent)?;
     let publisher = FilePublisher::new(
         agent.zones_dir.as_str(),
         agent.primary_ns.as_str(),
         agent.admin_email.as_str(),
     )
-    .with_manifest_signing_key(load_manifest_key(&agent)?);
+    .with_manifest_keys(key, verifier);
     let client = reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -491,7 +565,7 @@ async fn publish(
         }
     };
 
-    if let Err(error) = write_named_conf(&pending, agent, snapshot) {
+    if let Err(error) = write_named_conf(publisher, &pending, agent, snapshot) {
         let _ = locked.discard(&pending);
         report_generic_failure(client, base, token, agent, snapshot).await;
         return Err(error).context("cannot render named.conf");
@@ -644,6 +718,16 @@ async fn apply_already_active(
             report_generic_failure(client, base, token, agent, snapshot).await;
             anyhow::bail!("active release still does not match BIND: {detail}");
         }
+    }
+    let axfr = verify_axfr(agent, snapshot).await;
+    if !axfr.is_empty() {
+        let detail = axfr
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        report_generic_failure(client, base, token, agent, snapshot).await;
+        anyhow::bail!("active release content does not match BIND: {detail}");
     }
     if !recovery.active_confirmed
         && let Err(error) = locked.confirm_active(&snapshot.version)
@@ -906,19 +990,45 @@ async fn verify_axfr(
                 continue;
             }
         };
-        let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.trim_start().starts_with(';') && !line.trim().is_empty())
-            .map(normalize_axfr_line)
-            .collect();
-        let expected: std::collections::BTreeSet<String> =
-            neodns_dns::canonical_zone_records(zone, &agent.primary_ns, &agent.admin_email)
-                .into_iter()
-                .map(|line| normalize_axfr_line(&line))
-                .collect();
+        let mut actual = std::collections::BTreeSet::new();
+        let mut malformed = None;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if line.trim().is_empty() || line.trim_start().starts_with(';') {
+                continue;
+            }
+            match neodns_dns::ZoneRecord::parse_axfr_line(line) {
+                Ok(record) => {
+                    actual.insert(record);
+                }
+                Err(error) => {
+                    malformed = Some(format!("{error}; line: {line:?}"));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = malformed {
+            failures.insert(zone.id, format!("AXFR response is malformed: {error}"));
+            continue;
+        }
+        let expected =
+            match neodns_dns::canonical_zone_records(zone, &agent.primary_ns, &agent.admin_email) {
+                Ok(records) => records.into_iter().collect(),
+                Err(error) => {
+                    failures.insert(zone.id, format!("cannot canonicalize snapshot: {error}"));
+                    continue;
+                }
+            };
         if actual != expected {
-            let missing: Vec<_> = expected.difference(&actual).take(3).cloned().collect();
-            let extra: Vec<_> = actual.difference(&expected).take(3).cloned().collect();
+            let missing: Vec<String> = expected
+                .difference(&actual)
+                .take(3)
+                .map(ToString::to_string)
+                .collect();
+            let extra: Vec<String> = actual
+                .difference(&expected)
+                .take(3)
+                .map(ToString::to_string)
+                .collect();
             failures.insert(
                 zone.id,
                 format!("AXFR content mismatch; missing: {missing:?}; extra: {extra:?}"),
@@ -926,10 +1036,6 @@ async fn verify_axfr(
         }
     }
     failures
-}
-
-fn normalize_axfr_line(line: &str) -> String {
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn verify_removed_zones(
@@ -1066,7 +1172,7 @@ async fn verify_zone(
                 let text = command_output(&output);
                 if parse_serial(&text) == Some(expected_serial)
                     && expected_file.is_none_or(|expected| {
-                        parse_file(&text).is_none_or(|loaded| loaded == expected)
+                        parse_file(&text).is_some_and(|loaded| loaded == expected)
                     })
                 {
                     return Ok(());
@@ -1143,9 +1249,12 @@ fn command_output(output: &std::process::Output) -> String {
 }
 
 fn parse_file(output: &str) -> Option<&str> {
-    output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("file:").map(str::trim))
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("file:")
+            .or_else(|| line.strip_prefix("files:"))
+            .map(str::trim)
+    })
 }
 
 fn parse_serial(output: &str) -> Option<u32> {
@@ -1478,6 +1587,7 @@ fn ensure_current_conf(root: &Path) -> Result<()> {
 }
 
 fn write_named_conf(
+    publisher: &FilePublisher,
     pending: &PendingRelease,
     agent: &AgentConfig,
     snapshot: &Snapshot,
@@ -1559,37 +1669,9 @@ fn write_named_conf(
         )
         .expect("write to string");
     }
-    let path = pending.directory().join("named.conf");
-    write_synced_file(&path, body.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    register_manifest_file(pending.directory(), "named.conf", body.as_bytes())?;
-    sync_directory(pending.directory())
-        .with_context(|| format!("cannot sync {}", pending.directory().display()))?;
-    Ok(())
-}
-
-fn register_manifest_file(directory: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
-    let path = directory.join("manifest.json");
-    let raw = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&raw).with_context(|| format!("invalid {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let hash = hex::encode(hasher.finalize());
-    let files = manifest
-        .as_object_mut()
-        .and_then(|object| object.get_mut("files"))
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| anyhow::anyhow!("manifest has no file map"))?;
-    files.insert(relative.to_owned(), serde_json::Value::String(hash));
-    write_synced_file(
-        &path,
-        serde_json::to_vec_pretty(&manifest)
-            .context("cannot encode manifest")?
-            .as_slice(),
-    )
-    .with_context(|| format!("cannot update {}", path.display()))?;
-    Ok(())
+    publisher
+        .write_release_file(pending, "named.conf", body.as_bytes())
+        .map_err(Into::into)
 }
 
 fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1688,7 +1770,7 @@ mod tests {
         let pending = locked(&publisher).stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.bind_zones_dir = Some("/zones".to_owned());
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
 
         let catalog = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(catalog.contains(&format!(
@@ -1709,7 +1791,7 @@ mod tests {
         let mut snapshot = single_zone_snapshot();
         let pending = locked(&publisher).stage(&snapshot).unwrap();
         let agent = agent_config();
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
         let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion no;"));
         assert!(body.contains("dnssec-validation auto;"));
@@ -1728,7 +1810,7 @@ mod tests {
         let pending = locked(&publisher)
             .stage(&snapshot_with_version(&snapshot, "settings"))
             .unwrap();
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
         let body = std::fs::read_to_string(pending.directory().join("named.conf")).unwrap();
         assert!(body.contains("recursion yes;"));
         assert!(body.contains("dnssec-validation no;"));
@@ -1801,7 +1883,7 @@ mod tests {
             rndc_port: 953,
             rndc_key_file: "/tmp/rndc.key".to_owned(),
             manifest_key_file: "/tmp/manifest.key".to_owned(),
-            manifest_public_key_file: None,
+            manifest_public_key_file: "/tmp/manifest.pub".to_owned(),
             content_verification: "rndc".to_owned(),
             dig_binary: "/usr/bin/dig".to_owned(),
             dns_server: "127.0.0.1".to_owned(),
@@ -1875,7 +1957,7 @@ mod tests {
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
         agent.bind_zones_dir = None;
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
         (directory, snapshot, pending, agent)
     }
 
@@ -1980,20 +2062,27 @@ mod tests {
         let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
         let activation = locked.activate(&pending).unwrap();
         locked.mark_verified(&activation).unwrap();
         locked.confirm(&activation).unwrap();
 
         let state = directory.path().join("rndc-state");
+        let zone_file = format!(
+            "{}/releases/{}/zones/test.home.arpa.zone",
+            directory.path().display(),
+            pending.release_name()
+        );
         let script_body = format!(
             r#"case "$*" in
   *zonestatus*)
     if [ -f "{state}" ]; then echo "serial: 1"; else touch "{state}"; echo "serial: 999"; fi
+    echo "file: {zone_file}"
     ;;
 esac
 exit 0"#,
-            state = state.display()
+            state = state.display(),
+            zone_file = zone_file
         );
         agent.rndc_binary = script(directory.path(), &script_body);
         let (base, captured) = capture_server().await;
@@ -2027,6 +2116,10 @@ exit 0"#,
             &agent.primary_ns,
             &agent.admin_email,
         )
+        .unwrap()
+        .iter()
+        .map(neodns_dns::ZoneRecord::to_zone_line)
+        .collect::<Vec<_>>()
         .join("\n");
         agent.dig_binary = script(directory.path(), &format!("printf '%s\\n' '{expected}'"));
         assert!(verify_axfr(&agent, &snapshot).await.is_empty());
@@ -2035,6 +2128,54 @@ exit 0"#,
             directory.path(),
             "printf 'test.home.arpa. 300 IN SOA ns1.example. hostmaster.example. 99 3600 600 86400 300\\n'",
         );
+        assert!(!verify_axfr(&agent, &snapshot).await.is_empty());
+    }
+
+    #[test]
+    fn rndc_file_line_accepts_both_spellings() {
+        assert_eq!(parse_file("file: /zones/a.zone"), Some("/zones/a.zone"));
+        assert_eq!(parse_file("files: /zones/a.zone"), Some("/zones/a.zone"));
+        assert_eq!(parse_file("serial: 1"), None);
+    }
+
+    #[tokio::test]
+    async fn signed_publisher_survives_named_conf_and_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = neodns_dns::SigningKey::from_bytes(&[31u8; 32]);
+        let publisher = FilePublisher::new(
+            directory.path(),
+            "ns1.test.home.arpa",
+            "hostmaster.test.home.arpa",
+        )
+        .with_manifest_signing_key(key);
+        let snapshot = single_zone_snapshot();
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot).unwrap();
+        let mut agent = agent_config();
+        agent.zones_dir = directory.path().to_string_lossy().into_owned();
+        agent.bind_zones_dir = None;
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        locked.mark_verified(&activation).unwrap();
+        locked.confirm(&activation).unwrap();
+        assert!(pending.directory().join("manifest.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn axfr_rejection_timeout_and_malformed_lines_fail() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut agent = agent_config();
+        agent.content_verification = "axfr".to_owned();
+        let snapshot = single_zone_snapshot();
+
+        agent.dig_binary = script(directory.path(), "echo rejected >&2; exit 1");
+        assert!(!verify_axfr(&agent, &snapshot).await.is_empty());
+
+        agent.dig_binary = script(directory.path(), "printf 'not a dns record\\n'");
+        assert!(!verify_axfr(&agent, &snapshot).await.is_empty());
+
+        agent.dig_binary = script(directory.path(), "sleep 5");
+        agent.command_timeout_seconds = 1;
         assert!(!verify_axfr(&agent, &snapshot).await.is_empty());
     }
 
@@ -2086,7 +2227,7 @@ exit 0"#,
         let pending = locked.stage(&snapshot).unwrap();
         let mut agent = agent_config();
         agent.zones_dir = directory.path().to_string_lossy().into_owned();
-        write_named_conf(&pending, &agent, &snapshot).unwrap();
+        write_named_conf(&publisher, &pending, &agent, &snapshot).unwrap();
         let activation = locked.activate(&pending).unwrap();
         locked.mark_verified(&activation).unwrap();
         locked.confirm(&activation).unwrap();
@@ -2118,7 +2259,19 @@ exit 0"#,
         )
         .unwrap();
         let mut agent = agent_config();
-        agent.rndc_binary = script(directory.path(), "echo 'serial: 42'; exit 0");
+        let release = directory
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap();
+        let zone_file = format!(
+            "{}/releases/{release}/zones/test.home.arpa.zone",
+            agent.bind_zones_dir()
+        );
+        agent.rndc_binary = script(
+            directory.path(),
+            &format!("echo 'serial: 42'; echo 'file: {zone_file}'; exit 0"),
+        );
         verify_release(&agent, directory.path(), Duration::from_millis(200))
             .await
             .expect("matching serial");

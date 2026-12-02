@@ -33,7 +33,9 @@ if [ ! -s secrets/manifest.key ]; then
   cargo run -q -p neodns-bind-agent -- keygen \
     --private secrets/manifest.key --public secrets/manifest.pub
 fi
-chmod 644 secrets/manifest.key secrets/manifest.pub   # secrets/ es 0700
+# The agent runs as UID 65532 and requires a private key it owns.
+docker run --rm -v "$PWD/secrets:/s" alpine sh -c \
+  'chown 65532:65532 /s/manifest.key && chmod 600 /s/manifest.key && chmod 644 /s/manifest.pub'
 cp agent.toml.example agent.toml   # adapt url and paths
 printf 'NEO_DNS_BIND_ADDRESS=192.0.2.53\nNEO_DNS_CA_CERT=/ruta/a/tu-ca.crt\n' > .env
 docker compose up -d --build

@@ -11,6 +11,7 @@ description = "NeoDNS agent that applies snapshots to BIND 9"
 neodns-core.workspace = true
 neodns-dns.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 hex.workspace = true
 rand.workspace = true
 reqwest.workspace = true
