@@ -414,12 +414,34 @@ impl FilePublisher {
         release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
     }
 
-    /// Confirmed release name and sequence currently selected by `current`.
-    pub fn active_release_state(&self) -> PublishResult<Option<(String, u64)>> {
-        let Some((name, directory)) = self.current_release()? else {
+    /// Highest confirmed release name and sequence, or `None` on a fresh store.
+    ///
+    /// A `current` pointer that exists but is corrupt, points to a missing
+    /// release, or lacks a sequence is an error, not a bootstrap state.
+    pub fn confirmed_release_state(&self) -> PublishResult<Option<(String, u64)>> {
+        let confirmed = self.confirmed_releases()?;
+        if let Some((name, _, sequence, _)) = confirmed.into_iter().max_by(|left, right| {
+            left.2
+                .cmp(&right.2)
+                .then_with(|| left.3.cmp(&right.3))
+                .then_with(|| left.0.cmp(&right.0))
+        }) {
+            return Ok(Some((name, sequence)));
+        }
+        let Some((_, directory)) = self.current_release()? else {
             return Ok(None);
         };
-        Ok(Self::release_sequence(&directory)?.map(|sequence| (name, sequence)))
+        if !directory.is_dir() {
+            return Err(PublishError::Engine(
+                "current points to a missing release".to_owned(),
+            ));
+        }
+        match Self::release_sequence(&directory)? {
+            Some(_) if !self.release_is_valid(&directory) => Err(PublishError::Engine(
+                "current release is not valid".to_owned(),
+            )),
+            None | Some(_) => Ok(None),
+        }
     }
 
     /// Root directory.
@@ -1958,8 +1980,12 @@ pub fn migrate_marker(
 /// The release must have a valid signed `confirmed` marker and full integrity.
 /// The signed `rollback` marker is written before switching `current`, so a
 /// crash cannot leave an unauthenticated rollback target.
-pub fn manual_rollback(directory: &Path, key: &SigningKey) -> PublishResult<()> {
-    let releases = directory
+pub fn manual_rollback(
+    source: &Path,
+    key: &SigningKey,
+    rolled_back_at: &str,
+) -> PublishResult<Option<String>> {
+    let releases = source
         .parent()
         .filter(|parent| parent.file_name().is_some_and(|name| name == RELEASES))
         .ok_or_else(|| {
@@ -1968,24 +1994,90 @@ pub fn manual_rollback(directory: &Path, key: &SigningKey) -> PublishResult<()> 
     let root = releases
         .parent()
         .ok_or_else(|| PublishError::Engine("release has no publication root".to_owned()))?;
-    let name = directory
+    let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| PublishError::Engine("release has no valid name".to_owned()))?;
     let publisher = FilePublisher::new(root, "", "").with_manifest_signing_key(key.clone());
     let _lock = publisher.lock()?;
-    if !publisher.marker_matches(directory, CONFIRMED) || !publisher.release_is_valid(directory) {
+
+    if let Some((_, current)) = publisher.current_release()?
+        && publisher.marker_matches(&current, CONFIRMED)
+        && publisher.release_is_valid(&current)
+        && read_manifest_field(&current, "rollback_from").as_deref() == Some(source_name)
+    {
+        return Ok(None);
+    }
+
+    if !publisher.marker_matches(source, CONFIRMED) || !publisher.release_is_valid(source) {
         return Err(PublishError::Engine(
-            "rollback target must be a signed and confirmed release".to_owned(),
+            "rollback source must be a signed and confirmed release".to_owned(),
         ));
     }
-    let version = read_manifest_version(directory)?;
-    publisher.write_marker(directory, ROLLBACK, &version)?;
-    if let Err(error) = publisher.set_current(name) {
-        let _ = fs::remove_file(directory.join(ROLLBACK));
-        return Err(error);
+    let source_raw = fs::read(source.join("manifest.json"))?;
+    let source_manifest: serde_json::Value = serde_json::from_slice(&source_raw)?;
+    let version = source_manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PublishError::Engine("source manifest has no version".to_owned()))?
+        .to_owned();
+    let source_files = source_manifest
+        .get("files")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| PublishError::Engine("source manifest has no files".to_owned()))?;
+
+    let sequence = publisher.next_sequence()?;
+    let new_name = format!("{source_name}-rollback-{}", Uuid::now_v7().simple());
+    let new_directory = root.join(RELEASES).join(&new_name);
+    fs::create_dir(&new_directory)?;
+    set_directory_mode(&new_directory)?;
+    let mut files = BTreeMap::new();
+    for relative in source_files.keys() {
+        if relative == SEQUENCE || !safe_relative_path(relative) {
+            continue;
+        }
+        let bytes = fs::read(source.join(relative))?;
+        let target = new_directory.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_new_file(&target, &bytes)?;
+        files.insert(relative.clone(), sha256_hex(&bytes));
     }
-    Ok(())
+    let sequence_bytes = sequence.to_string();
+    write_new_file(&new_directory.join(SEQUENCE), sequence_bytes.as_bytes())?;
+    files.insert(SEQUENCE.to_owned(), sha256_hex(sequence_bytes.as_bytes()));
+
+    let mut manifest = source_manifest;
+    manifest["files"] = serde_json::to_value(files)?;
+    manifest["rollback_from"] = serde_json::Value::String(source_name.to_owned());
+    manifest["rollback_from_version"] = serde_json::Value::String(version.clone());
+    manifest["rollback_at"] = serde_json::Value::String(rolled_back_at.to_owned());
+    manifest
+        .as_object_mut()
+        .expect("manifest object")
+        .remove("signature");
+    sign_manifest(&mut manifest, key);
+    if !persist_manifest(&new_directory, &manifest) {
+        return Err(PublishError::Engine(
+            "cannot persist the rollback manifest".to_owned(),
+        ));
+    }
+    sync_directory(&new_directory)?;
+    if !release_integrity_ok(
+        &new_directory,
+        Some(&key.verifying_key()),
+        SequencePolicy::Required,
+    ) {
+        return Err(PublishError::Engine(
+            "rollback release failed integrity verification".to_owned(),
+        ));
+    }
+    publisher.write_marker(&new_directory, VERIFIED, &version)?;
+    publisher.write_marker(&new_directory, CONFIRMED, &version)?;
+    publisher.write_state_anchor(&new_directory, &version)?;
+    publisher.set_current(&new_name)?;
+    Ok(Some(new_name))
 }
 
 /// Result of rotating the manifest signing key.
@@ -2661,6 +2753,18 @@ fn marker_version(directory: &Path, name: &str) -> Option<String> {
 
 fn marker_matches(directory: &Path, name: &str) -> bool {
     legacy_marker_matches(directory, name)
+}
+
+fn read_manifest_field(directory: &Path, field: &str) -> Option<String> {
+    fs::read(directory.join("manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|manifest| {
+            manifest
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
 }
 
 fn read_manifest_version(directory: &Path) -> PublishResult<String> {
@@ -5188,8 +5292,8 @@ mod tests {
 
     #[test]
     fn concurrent_writer_ignoring_the_lock_cannot_get_a_tampered_marker() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
         let directory = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[80u8; 32]);
         let publisher = publisher(directory.path()).with_manifest_signing_key(key);
@@ -5206,37 +5310,78 @@ mod tests {
         let original = fs::read(&manifest_path).unwrap();
         let original_hash = sha256_hex(&original);
         let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
         let writer = {
             let stop = stop.clone();
+            let barrier = barrier.clone();
             let manifest_path = manifest_path.clone();
             let original = original.clone();
             std::thread::spawn(move || {
+                barrier.wait();
                 while !stop.load(Ordering::SeqCst) {
-                    let _ = fs::write(&manifest_path, b"{}");
-                    let _ = fs::write(&manifest_path, &original);
+                    fs::write(&manifest_path, b"{}").unwrap();
+                    fs::write(&manifest_path, &original).unwrap();
+                    std::thread::yield_now();
                 }
             })
         };
+        barrier.wait();
         let mut succeeded = false;
-        for _ in 0..100 {
-            match publisher.confirm(&activation) {
-                Ok(()) => {
-                    succeeded = true;
-                    break;
-                }
-                Err(_) => std::thread::yield_now(),
+        for _ in 0..200 {
+            if publisher.confirm(&activation).is_ok() {
+                succeeded = true;
+                break;
             }
+            std::thread::yield_now();
         }
         stop.store(true, Ordering::SeqCst);
         writer.join().unwrap();
-        if let Ok(raw) = fs::read(pending.directory().join(CONFIRMED)) {
-            let marker: SignedMarker = serde_json::from_slice(&raw).unwrap();
-            assert_eq!(
-                marker.manifest_sha256, original_hash,
-                "a marker must never sign bytes written by the unlocked writer"
+        fs::write(&manifest_path, &original).unwrap();
+
+        if succeeded {
+            assert!(publisher.marker_matches(pending.directory(), CONFIRMED));
+            assert!(publisher.release_is_valid(pending.directory()));
+            let marker: SignedMarker =
+                serde_json::from_slice(&fs::read(pending.directory().join(CONFIRMED)).unwrap())
+                    .unwrap();
+            assert_eq!(marker.manifest_sha256, original_hash);
+        } else {
+            assert!(
+                !publisher.marker_matches(pending.directory(), CONFIRMED),
+                "a failed confirmation must not leave an acceptable marker"
             );
         }
-        let _ = succeeded;
+    }
+
+    #[test]
+    fn marker_commit_rejects_a_zone_file_swapped_after_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[81u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        publisher.activate(&pending).unwrap();
+        let version = read_manifest_version(pending.directory()).unwrap();
+        let prepared = publisher
+            .prepare_marker(pending.directory(), VERIFIED, &version)
+            .unwrap();
+        let zone = pending.zone_path("test.home.arpa");
+        fs::write(&zone, "tampered").unwrap();
+        assert!(
+            publisher
+                .commit_marker(pending.directory(), VERIFIED, &version, &prepared)
+                .is_err()
+        );
+        assert!(!pending.directory().join(VERIFIED).exists());
+
+        fs::remove_file(&zone).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &zone).unwrap();
+        assert!(
+            publisher
+                .commit_marker(pending.directory(), VERIFIED, &version, &prepared)
+                .is_err()
+        );
+        assert!(!pending.directory().join(VERIFIED).exists());
     }
 
     #[test]
@@ -5343,17 +5488,45 @@ mod tests {
 
         let candidate = publisher.stage(&snapshot_with_version("cccc")).unwrap();
         assert!(
-            manual_rollback(candidate.directory(), &key).is_err(),
+            manual_rollback(candidate.directory(), &key, "2026-12-02T00:00:00Z").is_err(),
             "unconfirmed releases cannot be rollback targets"
         );
-        manual_rollback(first.directory(), &key).unwrap();
-        assert!(publisher.marker_matches(first.directory(), ROLLBACK));
-        let recovery = publisher.recover().unwrap();
+        let source_manifest = fs::read(first.directory().join("manifest.json")).unwrap();
+        let source_zone = fs::read(first.zone_path("test.home.arpa")).unwrap();
+        let new_name = manual_rollback(first.directory(), &key, "2026-12-02T00:00:00Z")
+            .unwrap()
+            .expect("a new rollback release");
         assert_eq!(
-            recovery.active_release.as_deref(),
-            Some(first_activation.release_name.as_str())
+            fs::read(first.directory().join("manifest.json")).unwrap(),
+            source_manifest,
+            "the historical release must not be modified"
         );
+        let new_directory = directory.path().join(RELEASES).join(&new_name);
+        assert_ne!(new_name, first_activation.release_name);
+        assert_eq!(
+            fs::read(new_directory.join("zones/test.home.arpa.zone")).unwrap(),
+            source_zone
+        );
+        assert!(publisher.marker_matches(&new_directory, VERIFIED));
+        assert!(publisher.marker_matches(&new_directory, CONFIRMED));
+        let new_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(new_directory.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(new_manifest["rollback_from"], first_activation.release_name);
+        assert_eq!(new_manifest["version"], "aaaa");
+        assert_eq!(
+            FilePublisher::release_sequence(&new_directory).unwrap(),
+            Some(3)
+        );
+        let recovery = publisher.recover().unwrap();
+        assert_eq!(recovery.active_release.as_deref(), Some(new_name.as_str()));
         assert!(!recovery.restored);
+        assert!(
+            manual_rollback(first.directory(), &key, "2026-12-02T00:01:00Z")
+                .unwrap()
+                .is_none(),
+            "repeating the same rollback is idempotent"
+        );
     }
 
     #[test]

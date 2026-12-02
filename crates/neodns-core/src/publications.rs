@@ -230,6 +230,7 @@ impl PublicationService {
         confirmed_sequence: Option<u64>,
         confirmed_release: Option<&str>,
     ) -> Result<(Option<i64>, bool, u64)> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO dns_agents (
                 engine, agent_version, last_seen_at, refresh_requested_at,
@@ -243,44 +244,48 @@ impl PublicationService {
         )
         .bind(engine)
         .bind(agent_version)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        let existing: (i64, Option<String>) = sqlx::query_as(
+        let (floor, stored_release): (i64, Option<String>) = sqlx::query_as(
             "SELECT max_confirmed_sequence, max_confirmed_release
-               FROM dns_agents WHERE engine = $1",
+               FROM dns_agents WHERE engine = $1 FOR UPDATE",
         )
         .bind(engine)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        let mut restored = false;
+        let mut restored = confirmed_sequence.is_none() && floor > 0;
+        let mut next_floor = floor;
+        let mut next_release = stored_release.clone();
         if let Some(sequence) = confirmed_sequence {
             let sequence = i64::try_from(sequence).unwrap_or(i64::MAX);
-            if sequence < existing.0
-                || (sequence == existing.0
+            if sequence < floor
+                || (sequence == floor
                     && confirmed_release.is_some()
-                    && existing.1.as_deref() != confirmed_release)
+                    && stored_release.as_deref() != confirmed_release)
             {
                 restored = true;
-            } else if sequence > existing.0 || existing.1.as_deref() != confirmed_release {
-                sqlx::query(
-                    "UPDATE dns_agents
-                        SET max_confirmed_sequence = GREATEST(max_confirmed_sequence, $2),
-                            max_confirmed_release = COALESCE($3, max_confirmed_release),
-                            updated_at = now()
-                      WHERE engine = $1",
-                )
-                .bind(engine)
-                .bind(sequence)
-                .bind(confirmed_release)
-                .execute(&self.pool)
-                .await?;
+            } else if sequence > floor {
+                next_floor = sequence;
+                next_release = confirmed_release.map(str::to_owned);
+            } else if stored_release.as_deref() != confirmed_release && confirmed_release.is_some()
+            {
+                next_release = confirmed_release.map(str::to_owned);
             }
         }
-        let floor: i64 =
-            sqlx::query_scalar("SELECT max_confirmed_sequence FROM dns_agents WHERE engine = $1")
-                .bind(engine)
-                .fetch_one(&self.pool)
-                .await?;
+        if next_floor != floor || next_release != stored_release {
+            sqlx::query(
+                "UPDATE dns_agents
+                    SET max_confirmed_sequence = $2,
+                        max_confirmed_release = $3,
+                        updated_at = now()
+                  WHERE engine = $1",
+            )
+            .bind(engine)
+            .bind(next_floor)
+            .bind(next_release.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(acknowledge) = acknowledge {
             sqlx::query(
                 "UPDATE dns_agents
@@ -294,7 +299,7 @@ impl PublicationService {
             )
             .bind(engine)
             .bind(acknowledge)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
         let pending: Option<i64> = sqlx::query_scalar(
@@ -303,9 +308,14 @@ impl PublicationService {
               WHERE engine = $1 AND refresh_request_seq > refresh_consumed_seq",
         )
         .bind(engine)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok((pending, restored, u64::try_from(floor).unwrap_or(u64::MAX)))
+        tx.commit().await?;
+        Ok((
+            pending,
+            restored,
+            u64::try_from(next_floor).unwrap_or(u64::MAX),
+        ))
     }
 
     /// Requests a full refresh on the next heartbeat.

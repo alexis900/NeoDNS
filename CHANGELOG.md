@@ -6,6 +6,20 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.13] - 2026-12-02
+
+### Security
+
+- El suelo monotónico del heartbeat se actualiza en una transacción con bloqueo
+  de fila: secuencia y release siempre pertenecen al mismo estado.
+- El agente distingue bootstrap de corrupción al leer el estado confirmado y
+  propaga los errores en lugar de enviar un heartbeat vacío.
+- `rollback-to` crea una release nueva con secuencia nueva y auditoría
+  `rollback_from`; no modifica ni reutiliza la release histórica.
+- El test de escritor concurrente es determinista y verifica explícitamente
+  éxito/fallo, manifiesto, ficheros y symlinks.
+- Perfil AppArmor sin `deny /** w` que anulaba los permisos de escritura.
+
 ## [0.2.12] - 2026-12-02
 
 ### Security

@@ -311,20 +311,27 @@ fn read_verifying_key(path: &str) -> Result<VerifyingKey> {
 fn rollback_to_command() -> Result<()> {
     let mut release = None;
     let mut key_path = None;
+    let mut at = None;
     let mut arguments = std::env::args().skip(2);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--release" => release = arguments.next(),
             "--key" => key_path = arguments.next(),
+            "--at" => at = arguments.next(),
             other => anyhow::bail!("unknown rollback-to argument {other:?}"),
         }
     }
     let (Some(release), Some(key_path)) = (release, key_path) else {
-        anyhow::bail!("usage: neodns-bind-agent rollback-to --release <dir> --key <path>");
+        anyhow::bail!(
+            "usage: neodns-bind-agent rollback-to --release <dir> --key <path> [--at <rfc3339>]"
+        );
     };
     let key = read_signing_key(&key_path)?;
-    manual_rollback(Path::new(&release), &key)?;
-    println!("rollback authorized");
+    let at = at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    match manual_rollback(Path::new(&release), &key, &at)? {
+        Some(name) => println!("rollback release created: {name}"),
+        None => println!("rollback already active"),
+    }
     Ok(())
 }
 
@@ -520,7 +527,7 @@ async fn main() -> Result<()> {
             break;
         }
         sync_failed = false;
-        let confirmed = publisher.active_release_state().ok().flatten();
+        let confirmed = publisher.confirmed_release_state()?;
         match heartbeat(
             &client,
             &base,

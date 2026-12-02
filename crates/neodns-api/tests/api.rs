@@ -1200,6 +1200,73 @@ async fn heartbeat_detects_a_restored_store() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn heartbeat_floor_stays_consistent_under_concurrency() {
+    let admin = control_harness(ALL).await;
+    let floor: i64 =
+        sqlx::query_scalar("SELECT max_confirmed_sequence FROM dns_agents WHERE engine = 'bind'")
+            .fetch_optional(&admin.pool)
+            .await
+            .unwrap()
+            .unwrap_or(0);
+    let base = u64::try_from(floor).unwrap() + 10_000;
+    let call = |sequence: u64, release: &'static str| {
+        service_post_json(
+            admin.app.clone(),
+            "/v1/dns/heartbeat",
+            "test-snapshot-token",
+            json!({
+                "engine": "bind",
+                "agent_version": "test",
+                "confirmed_sequence": sequence,
+                "confirmed_release": release,
+            }),
+        )
+    };
+
+    let newer = tokio::spawn(call(base + 10, "newer"));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let (old_status, old_body) = call(base + 5, "older").await;
+    let (new_status, new_body) = newer.await.unwrap();
+    assert_eq!(new_status, StatusCode::OK);
+    assert_eq!(old_status, StatusCode::OK);
+    assert_eq!(new_body.unwrap()["restore_detected"], false);
+    assert_eq!(old_body.unwrap()["restore_detected"], true);
+
+    let state: (i64, Option<String>) = sqlx::query_as(
+        "SELECT max_confirmed_sequence, max_confirmed_release
+           FROM dns_agents WHERE engine = 'bind'",
+    )
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert_eq!(state.0, i64::try_from(base + 10).unwrap());
+    assert_eq!(state.1.as_deref(), Some("newer"));
+
+    let (status, body) = call(base + 10, "other").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["restore_detected"], true);
+    let state: (i64, Option<String>) = sqlx::query_as(
+        "SELECT max_confirmed_sequence, max_confirmed_release
+           FROM dns_agents WHERE engine = 'bind'",
+    )
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert_eq!(state.1.as_deref(), Some("newer"));
+
+    let (status, body) = service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        json!({ "engine": "bind", "agent_version": "test" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["restore_detected"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn concurrent_heartbeats_consume_a_refresh_only_once() {
     let admin = control_harness(ALL).await;
     let (status, _) = admin
