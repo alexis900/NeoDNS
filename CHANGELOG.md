@@ -6,6 +6,15 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-02
+
+### Security
+
+- `read_snapshot` exige que la fuente de rollback esté dentro de `releases/`,
+  sea un directorio real sin symlink, tenga integridad firmada y marcadores
+  `verified` y `confirmed` válidos. Una release solo firmada no puede ser origen
+  de rollback.
+
 ## [0.2.14] - 2026-12-02
 
 ### Security

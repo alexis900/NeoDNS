@@ -452,11 +452,42 @@ impl FilePublisher {
         release_integrity_ok(directory, verifier.as_ref(), SequencePolicy::Required)
     }
 
-    /// Reads a verified release snapshot for rollback preparation.
+    /// Reads a verified and confirmed release snapshot for rollback.
     pub fn read_snapshot(&self, directory: &Path) -> PublishResult<Snapshot> {
+        if directory.parent() != Some(self.root.join(RELEASES).as_path()) {
+            return Err(PublishError::Engine(
+                "snapshot source is outside the release store".to_owned(),
+            ));
+        }
+        let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
+            return Err(PublishError::Engine(
+                "snapshot source has no valid release name".to_owned(),
+            ));
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(PublishError::Engine(
+                "snapshot source has no valid release name".to_owned(),
+            ));
+        }
+        let metadata = fs::symlink_metadata(directory)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(PublishError::Engine(
+                "snapshot source must be a real release directory".to_owned(),
+            ));
+        }
         if !self.release_is_valid(directory) {
             return Err(PublishError::Engine(
                 "snapshot source failed integrity validation".to_owned(),
+            ));
+        }
+        if !self.marker_matches(directory, VERIFIED) {
+            return Err(PublishError::Engine(
+                "snapshot source is not verified".to_owned(),
+            ));
+        }
+        if !self.marker_matches(directory, CONFIRMED) {
+            return Err(PublishError::Engine(
+                "snapshot source is not confirmed".to_owned(),
             ));
         }
         let raw = fs::read(directory.join("snapshot.json"))?;
@@ -5490,6 +5521,56 @@ mod tests {
         locked.confirm(&activation).unwrap();
         let snapshot = publisher.read_snapshot(pending.directory()).unwrap();
         assert_eq!(snapshot.version, "0123456789abcdef");
+    }
+
+    #[test]
+    fn snapshot_source_requires_verified_and_confirmed_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[84u8; 32]);
+        let publisher = publisher(directory.path()).with_manifest_signing_key(key);
+        let locked = publisher.locked().unwrap();
+        let pending = locked.stage(&snapshot()).unwrap();
+        locked
+            .write_release_file(&pending, "named.conf", b"options {};")
+            .unwrap();
+        let activation = locked.activate(&pending).unwrap();
+        assert!(publisher.read_snapshot(pending.directory()).is_err());
+        locked.mark_verified(&activation).unwrap();
+        assert!(publisher.read_snapshot(pending.directory()).is_err());
+        locked.confirm(&activation).unwrap();
+        assert_eq!(
+            publisher
+                .read_snapshot(pending.directory())
+                .unwrap()
+                .version,
+            "0123456789abcdef"
+        );
+
+        let confirmed_path = pending.directory().join(CONFIRMED);
+        let verified_path = pending.directory().join(VERIFIED);
+        let confirmed = fs::read(&confirmed_path).unwrap();
+        let verified = fs::read(&verified_path).unwrap();
+        fs::write(&confirmed_path, "forged").unwrap();
+        assert!(publisher.read_snapshot(pending.directory()).is_err());
+        fs::write(&confirmed_path, &confirmed).unwrap();
+        fs::write(&verified_path, "forged").unwrap();
+        assert!(publisher.read_snapshot(pending.directory()).is_err());
+        fs::write(&verified_path, &verified).unwrap();
+
+        let snapshot_path = pending.directory().join("snapshot.json");
+        let original = fs::read(&snapshot_path).unwrap();
+        fs::write(&snapshot_path, b"{}").unwrap();
+        assert!(publisher.read_snapshot(pending.directory()).is_err());
+        fs::write(&snapshot_path, original).unwrap();
+
+        assert!(
+            publisher.read_snapshot(external.path()).is_err(),
+            "directories outside the release store must be rejected"
+        );
+        let link = directory.path().join(RELEASES).join("linked-release");
+        std::os::unix::fs::symlink(pending.directory(), &link).unwrap();
+        assert!(publisher.read_snapshot(&link).is_err());
     }
 
     #[test]
