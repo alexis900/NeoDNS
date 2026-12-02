@@ -26,6 +26,11 @@
 | Renovación | Refresh token rotado por NeoID; se revalida UserInfo |
 | Revalidación | UserInfo cada `sessions.revalidate_seconds`; un `401` revoca la sesión |
 | Rate limiting | Ventana fija por IP en login y API; `429` con `Retry-After` |
+| Preview | Render y diff sin escrituras; solo organización de control |
+| Validación de preview | Comando `validate` con `publication.control`; directorio temporal y sin activación |
+| Controles de motor | `publication.control`, auditoría y freeze fail-closed |
+| Comandos de agente | Allowlist (`rollback`/`reload`/`notify`/`validate`), token de servicio, resultado acotado |
+| Historial | Revisiones por tenant; restaurar exige `record.write` |
 | Logout | Revoca sesión local y refresh token; `end_session` con `id_token_hint` |
 | Aislamiento | Toda consulta filtra por `organization_id` de la sesión |
 | Auditoría | Append-only por trigger; escritura en la misma transacción |
@@ -42,6 +47,11 @@
 6. Los logs no incluyen tokens, secretos del cliente ni cuerpos completos.
 7. Los errores internos se registran y se devuelven como problema genérico.
 8. La clave de sesión tiene exactamente 32 bytes y no se commitea.
+9. Los comandos del agente no aceptan shell ni rutas arbitrarias: solo
+   `rollback` con nombre de release validado, `reload` y `notify` con zona
+   normalizada.
+10. El historial y la restauración filtran por `organization_id` de la sesión y
+    nunca aceptan el tenant del cliente.
 
 ## Publicación DNS
 
@@ -222,6 +232,16 @@
   el siguiente intervalo; mientras tanto siguen vigentes hasta su caducidad
   (12 h por defecto). No concede administración global, que depende de
   `control.organization_id`.
+- **Preview asíncrono:** la validación con `named-checkconf` la ejecuta el
+  agente, así que requiere un ciclo de heartbeat y un comando; no es síncrona.
+  El payload de validación está limitado a 512 KiB y 1000 zonas, y el agente
+  valida los nombres de zona antes de escribir el directorio temporal.
+- **Comandos at-least-once:** un comando que queda `running` se reintenta a los
+  10 minutos; rollback, reload y notify son idempotentes, pero el resultado
+  puede repetirse. Los comandos son por motor y no hay cola multi-agente.
+- **Un motor por despliegue:** el estado, el freeze y los comandos usan
+  `dns.engine`; varias réplicas o motores siguen necesitando una instancia por
+  motor.
 - **Sin cadena de hashes:** `audit_events` es append-only por trigger, pero no
   tiene todavía cadena SHA-256 verificable.
 - **Sin rotación de la clave de sesión:** cambiar `sessions.key` invalida todas

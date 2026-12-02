@@ -24,7 +24,7 @@
 - [ ] Importación y exportación de zonas en formato BIND.
 - Estado de publicación por zona: `pending`, `applied`, `failed`.
 - Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
-- Paginación y búsqueda en zonas, registros y auditoría.
+- [x] Paginación y búsqueda en zonas, registros y auditoría.
 - [x] Revalidación de sesión con UserInfo cada `sessions.revalidate_seconds`;
   un `401` revoca la sesión local.
 - [x] Rate limiting de login y API por IP, con `429` y `Retry-After`.
@@ -37,7 +37,7 @@ de operación de esta línea siguen pendientes.
 - Métricas Prometheus y trazas OpenTelemetry.
 - Rotación versionada de la clave de sesión.
 - Step-up para borrados y cambios de zona.
-- Historial de versiones de registros con diff y restauración.
+- [x] Historial de versiones de registros con diff y restauración.
 - Notificaciones de cambios por correo o webhook.
 
 ## 1.0 — Estable

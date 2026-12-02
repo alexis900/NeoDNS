@@ -17,10 +17,28 @@ Todas las versiones notables se documentan aquí. El formato sigue
   se reintenta en el siguiente intervalo sin revocar la sesión.
 - Producción exige `rate_limit.enabled = true` y
   `sessions.revalidate_seconds > 0`.
+- Nuevos controles del motor con permiso propio `neodns.publication.control`,
+  organización de control obligatoria y auditoría: freeze/resume, rollback,
+  reload y notify. El preview exige la organización de control y no escribe.
 
 ### Added
 
 - Migración `0010_session_revalidation.sql` con `auth_sessions.revalidated_at`.
+- Preview de publicación (`POST /v1/dns/preview`) con render de `named.conf` y
+  zonas, validación de ajustes y diff sin persistir.
+- Estado real del motor (`GET /v1/dns/engine/status`) con versión, uptime,
+  último reload, salida de `rndc status` y serial servido frente al deseado.
+- Freeze/resume de publicación; con el motor congelado el snapshot responde
+  `423`.
+- Cola de comandos `rollback`/`reload`/`notify`/`validate` entregada por
+  heartbeat y reportada con el token de servicio. `reload` admite una zona.
+- Validación del preview con `named-checkzone`/`named-checkconf` en el agente,
+  en un directorio temporal, con consulta asíncrona del resultado.
+- Zonas desactivables sin borrar registros: se excluyen de los snapshots.
+- Historial inmutable de registros con diff y restauración, y paginación
+  (`limit`/`offset`) con búsqueda en zonas, registros y auditoría.
+- Migraciones `0011_engine_status.sql`, `0012_zone_enabled.sql`,
+  `0013_agent_commands.sql` y `0014_record_revisions.sql`.
 
 ## [0.3.0] - 2026-12-02
 

@@ -63,6 +63,9 @@ pub(crate) struct AgentConfig {
     pub(crate) allow_insecure_http: bool,
     #[serde(default = "default_interval")]
     pub(crate) interval_seconds: u64,
+    /// Seconds between engine status collections.
+    #[serde(default = "default_status_interval")]
+    pub(crate) status_interval_seconds: u64,
     #[serde(default)]
     pub(crate) once: bool,
     #[serde(default = "default_engine")]
@@ -127,6 +130,10 @@ pub(crate) fn default_rndc_port() -> u16 {
 
 pub(crate) fn default_interval() -> u64 {
     DEFAULT_INTERVAL
+}
+
+fn default_status_interval() -> u64 {
+    300
 }
 
 pub(crate) fn default_engine() -> String {

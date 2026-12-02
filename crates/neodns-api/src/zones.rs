@@ -31,7 +31,12 @@ pub async fn list_zones(
     session.principal.require(Permission::ZoneRead)?;
     let zones = state
         .zones
-        .list(session.principal.organization_id, query.search.as_deref())
+        .list(
+            session.principal.organization_id,
+            query.search.as_deref(),
+            query.limit.unwrap_or(100),
+            query.offset.unwrap_or(0),
+        )
         .await?;
     Ok(Json(zones.into_iter().map(ZoneDto::from).collect()))
 }
@@ -129,6 +134,7 @@ pub async fn update_zone(
                 name: body.name,
                 description: body.description,
                 default_ttl: body.default_ttl,
+                enabled: body.enabled,
             },
         )
         .await?;

@@ -150,3 +150,57 @@ pub fn parse_record_type(value: &str) -> Result<RecordType, crate::error::ApiErr
         ))
     })
 }
+
+/// Query parameters for record listing.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct RecordQuery {
+    /// Case-insensitive filter on name or value.
+    pub search: Option<String>,
+    /// Maximum number of records (1-200).
+    pub limit: Option<i64>,
+    /// Offset for pagination.
+    pub offset: Option<i64>,
+}
+
+/// One field change in a record revision.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecordChangeDto {
+    /// Field name.
+    pub field: String,
+    /// Value before the change.
+    pub before: Option<String>,
+    /// Value after the change.
+    pub after: Option<String>,
+}
+
+/// Record revision with the diff against the previous revision.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecordRevisionDto {
+    /// Revision row id.
+    pub id: i64,
+    /// Record id, stable across updates and deletion.
+    pub record_id: Uuid,
+    /// Monotonic revision per record.
+    pub revision: i32,
+    /// `created`, `updated`, `deleted` or `restored`.
+    pub action: String,
+    /// Record state at this revision.
+    pub record: RecordDto,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// Revision timestamp.
+    pub occurred_at: DateTime<Utc>,
+    /// Changes against the previous revision.
+    pub changes: Vec<RecordChangeDto>,
+}
+
+/// Query for the record history.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct HistoryQuery {
+    /// Restrict to one record.
+    pub record_id: Option<Uuid>,
+    /// Maximum number of revisions (1-200).
+    pub limit: Option<i64>,
+    /// Offset for pagination.
+    pub offset: Option<i64>,
+}

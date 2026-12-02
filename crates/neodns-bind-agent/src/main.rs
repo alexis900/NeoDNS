@@ -12,12 +12,14 @@ use tracing::{info, warn};
 
 mod bind;
 mod cli;
+mod command;
 mod config;
 mod http;
 mod keys;
 mod publish;
 mod recover;
 mod report;
+mod status;
 mod validate;
 mod verify;
 
@@ -91,6 +93,7 @@ async fn main() -> Result<()> {
     let mut etag: Option<String> = None;
     let mut refresh_pending: Option<i64> = None;
     let mut refresh_ack: Option<i64> = None;
+    let mut last_status: Option<std::time::Instant> = None;
     let mut sync_failed;
     #[cfg(unix)]
     let reload_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -115,6 +118,15 @@ async fn main() -> Result<()> {
         }
         sync_failed = false;
         let confirmed = publisher.confirmed_release_state()?;
+        let status_due = last_status.is_none_or(|at| {
+            at.elapsed() >= Duration::from_secs(agent.status_interval_seconds.max(30))
+        });
+        let status = if status_due {
+            last_status = Some(std::time::Instant::now());
+            Some(status::collect(&publisher, &agent).await)
+        } else {
+            None
+        };
         match heartbeat(
             &client,
             &base,
@@ -122,6 +134,7 @@ async fn main() -> Result<()> {
             &agent,
             refresh_ack,
             confirmed.as_ref(),
+            status.as_ref(),
         )
         .await
         {
@@ -131,6 +144,12 @@ async fn main() -> Result<()> {
                         "server detected a restored publication store; required sequence {}",
                         response.required_sequence
                     );
+                }
+                if let Some(command) = response.command.as_ref()
+                    && let Err(error) =
+                        command::execute(&client, &base, &token, &agent, &publisher, command).await
+                {
+                    warn!(error = %error, "agent command failed");
                 }
                 refresh_ack = None;
                 if let Some(sequence) = response.refresh_request_seq {
@@ -174,9 +193,7 @@ mod tests {
     use crate::bind::{output_with_timeout, parse_file, parse_serial, reconfig};
     use crate::config::AgentConfig;
     use crate::http::{SyncOutcome, validate_base_url};
-    use crate::publish::{
-        apply_already_active, ensure_current_conf, publish, safe_value, write_named_conf,
-    };
+    use crate::publish::{apply_already_active, ensure_current_conf, publish, write_named_conf};
     use crate::report::{flush_pending_reports, report_path, report_zones, truncate_error};
     use crate::validate::validate_candidate;
     use crate::verify::{verify_axfr, verify_release, verify_removed_zones, verify_zone};
@@ -267,10 +284,10 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_settings_values() {
-        assert!(!safe_value("8.8.8.8; }; zone \"x\""));
-        assert!(!safe_value(""));
-        assert!(safe_value("10.0.0.0/8"));
-        assert!(safe_value("2001:db8::/32"));
+        assert!(!neodns_dns::safe_value("8.8.8.8; }; zone \"x\""));
+        assert!(!neodns_dns::safe_value(""));
+        assert!(neodns_dns::safe_value("10.0.0.0/8"));
+        assert!(neodns_dns::safe_value("2001:db8::/32"));
     }
 
     #[test]
@@ -329,6 +346,7 @@ mod tests {
             command_timeout_seconds: 1,
             allow_insecure_http: true,
             interval_seconds: 1,
+            status_interval_seconds: 300,
             once: true,
             engine: "bind".to_owned(),
         }

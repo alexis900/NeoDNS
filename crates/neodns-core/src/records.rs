@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::audit::{self, AuditEvent};
 use crate::dns::{RecordType, validate_record, validate_ttl};
 use crate::error::{DomainError, Result};
-use crate::model::{Actor, NewRecord, Record, RecordTypeInfo, RecordUpdate};
+use crate::model::{Actor, NewRecord, Record, RecordRevision, RecordTypeInfo, RecordUpdate};
 use crate::zones::duplicate;
 
 /// CRUD operations over records, scoped to one organization.
@@ -123,7 +123,14 @@ impl RecordService {
     }
 
     /// Lists the records of a zone, verifying the zone belongs to the tenant.
-    pub async fn list(&self, organization_id: Uuid, zone_id: Uuid) -> Result<Vec<Record>> {
+    pub async fn list(
+        &self,
+        organization_id: Uuid,
+        zone_id: Uuid,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Record>> {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM zones WHERE id = $1 AND organization_id = $2)",
         )
@@ -134,9 +141,16 @@ impl RecordService {
         if !exists {
             return Err(DomainError::NotFound);
         }
+        let term: Option<String> = search
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(200).collect());
         let rows = sqlx::query(SELECT_RECORD_BY_ORG_AND_ZONE)
             .bind(organization_id)
             .bind(zone_id)
+            .bind(term.as_deref())
+            .bind(limit.clamp(1, 200))
+            .bind(offset.clamp(0, 1_000_000))
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(map_record).collect()
@@ -215,6 +229,7 @@ impl RecordService {
         .map_err(|error| duplicate(error, "an identical record already exists".to_owned()))?;
         bump_zone_serial(&mut tx, organization_id, zone_id).await?;
         let record = map_record(&row)?;
+        insert_revision(&mut tx, organization_id, actor, "created", &record).await?;
         audit::insert(
             &mut tx,
             &AuditEvent::now(
@@ -306,6 +321,7 @@ impl RecordService {
         .map_err(|error| duplicate(error, "an identical record already exists".to_owned()))?;
         bump_zone_serial(&mut tx, organization_id, zone_id).await?;
         let record = map_record(&row)?;
+        insert_revision(&mut tx, organization_id, actor, "updated", &record).await?;
         audit::insert(
             &mut tx,
             &AuditEvent::now(
@@ -350,6 +366,7 @@ impl RecordService {
         .ok_or(DomainError::NotFound)?;
         let record = map_record(&row)?;
         bump_zone_serial(&mut tx, organization_id, record.zone_id).await?;
+        insert_revision(&mut tx, organization_id, actor, "deleted", &record).await?;
         audit::insert(
             &mut tx,
             &AuditEvent::now(
@@ -371,6 +388,244 @@ impl RecordService {
         tx.commit().await?;
         Ok(record)
     }
+
+    /// Lists the revision history of one zone, newest first.
+    pub async fn history(
+        &self,
+        organization_id: Uuid,
+        zone_id: Uuid,
+        record_id: Option<Uuid>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<RecordRevision>> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM zones WHERE id = $1 AND organization_id = $2)",
+        )
+        .bind(zone_id)
+        .bind(organization_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if !exists {
+            return Err(DomainError::NotFound);
+        }
+        let rows = sqlx::query(
+            "SELECT id, record_id, revision, action, snapshot,
+                    actor_id, actor_email, occurred_at
+               FROM record_revisions
+              WHERE zone_id = $1 AND organization_id = $2
+                AND ($3::uuid IS NULL OR record_id = $3)
+              ORDER BY occurred_at DESC, id DESC
+              LIMIT $4 OFFSET $5",
+        )
+        .bind(zone_id)
+        .bind(organization_id)
+        .bind(record_id)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.clamp(0, 1_000_000))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| revision_from_row(&row))
+            .collect()
+    }
+
+    /// Restores the record state stored in one revision.
+    ///
+    /// The revision must belong to the zone and organization. A deleted record
+    /// is recreated with its original id; an existing record is updated. Both
+    /// cases bump the zone serial and append a `restored` revision.
+    pub async fn restore(
+        &self,
+        organization_id: Uuid,
+        organization_slug: &str,
+        zone_id: Uuid,
+        revision_id: i64,
+        actor: &Actor,
+    ) -> Result<Record> {
+        let mut tx = self.pool.begin().await?;
+        let revision = sqlx::query(
+            "SELECT rr.snapshot, z.name AS zone_name
+               FROM record_revisions rr
+               JOIN zones z ON z.id = rr.zone_id
+              WHERE rr.id = $1 AND rr.zone_id = $2
+                AND rr.organization_id = $3 AND z.organization_id = $3
+                FOR UPDATE OF z",
+        )
+        .bind(revision_id)
+        .bind(zone_id)
+        .bind(organization_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+        let snapshot: serde_json::Value = revision.try_get("snapshot")?;
+        let previous: Record = serde_json::from_value(snapshot)
+            .map_err(|_| DomainError::validation("stored revision is invalid"))?;
+        if previous.organization_id != organization_id || previous.zone_id != zone_id {
+            return Err(DomainError::NotFound);
+        }
+        let zone_name: String = revision.try_get("zone_name")?;
+        validate_full_name(&previous.name, &zone_name)?;
+        let disabled: Option<bool> =
+            sqlx::query_scalar("SELECT NOT enabled FROM record_type_settings WHERE code = $1")
+                .bind(previous.record_type.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if disabled == Some(true) {
+            return Err(DomainError::validation(format!(
+                "record type {} is not enabled",
+                previous.record_type.as_str()
+            )));
+        }
+        ensure_cname_compatible(
+            &mut tx,
+            zone_id,
+            &previous.name,
+            previous.record_type,
+            Some(previous.id),
+        )
+        .await?;
+        let record =
+            write_restored_record(&mut tx, organization_id, zone_id, &previous, actor).await?;
+        insert_revision(&mut tx, organization_id, actor, "restored", &record).await?;
+        audit::insert(
+            &mut tx,
+            &AuditEvent::now(
+                organization_id,
+                organization_slug,
+                "record.restored",
+                "record",
+                Some(record.id.to_string()),
+            )
+            .with_actor(actor.id, actor.email.clone())
+            .with_details(json!({
+                "zone_id": zone_id,
+                "revision_id": revision_id,
+                "name": record.name,
+                "type": record.record_type.as_str(),
+                "value": record.value,
+            })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+}
+
+async fn write_restored_record(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: Uuid,
+    zone_id: Uuid,
+    previous: &Record,
+    actor: &Actor,
+) -> Result<Record> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM records
+             WHERE id = $1 AND zone_id = $2 AND organization_id = $3
+         )",
+    )
+    .bind(previous.id)
+    .bind(zone_id)
+    .bind(organization_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let row = if exists {
+        sqlx::query(
+            "UPDATE records
+                SET name = $3, type = $4, ttl = $5, value = $6,
+                    priority = $7, weight = $8, port = $9, updated_at = now()
+              WHERE id = $1 AND organization_id = $2
+          RETURNING id, zone_id, organization_id, name, type, ttl, value,
+                    priority, weight, port, created_by, created_at, updated_at",
+        )
+        .bind(previous.id)
+        .bind(organization_id)
+        .bind(&previous.name)
+        .bind(previous.record_type.as_str())
+        .bind(previous.ttl)
+        .bind(&previous.value)
+        .bind(previous.priority)
+        .bind(previous.weight)
+        .bind(previous.port)
+        .fetch_one(&mut **tx)
+        .await
+    } else {
+        sqlx::query(
+            "INSERT INTO records (
+                id, zone_id, organization_id, name, type, ttl, value,
+                priority, weight, port, created_by, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now())
+             RETURNING id, zone_id, organization_id, name, type, ttl, value,
+                       priority, weight, port, created_by, created_at, updated_at",
+        )
+        .bind(previous.id)
+        .bind(zone_id)
+        .bind(organization_id)
+        .bind(&previous.name)
+        .bind(previous.record_type.as_str())
+        .bind(previous.ttl)
+        .bind(&previous.value)
+        .bind(previous.priority)
+        .bind(previous.weight)
+        .bind(previous.port)
+        .bind(actor.id)
+        .fetch_one(&mut **tx)
+        .await
+    }
+    .map_err(|error| {
+        duplicate(
+            error,
+            "restoring the record conflicts with an existing one".to_owned(),
+        )
+    })?;
+    map_record(&row)
+}
+
+async fn insert_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: Uuid,
+    actor: &Actor,
+    action: &str,
+    record: &Record,
+) -> Result<()> {
+    let snapshot = serde_json::to_value(record)
+        .map_err(|_| DomainError::validation("cannot encode the record revision"))?;
+    sqlx::query(
+        "INSERT INTO record_revisions (
+            record_id, zone_id, organization_id, revision, action,
+            snapshot, actor_id, actor_email
+         ) VALUES (
+            $1, $2, $3,
+            COALESCE((SELECT MAX(revision) FROM record_revisions WHERE record_id = $1), 0) + 1,
+            $4, $5, $6, $7
+         )",
+    )
+    .bind(record.id)
+    .bind(record.zone_id)
+    .bind(organization_id)
+    .bind(action)
+    .bind(snapshot)
+    .bind(actor.id)
+    .bind(&actor.email)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+fn revision_from_row(row: &sqlx::postgres::PgRow) -> Result<RecordRevision> {
+    let snapshot: serde_json::Value = row.try_get("snapshot")?;
+    let record = serde_json::from_value(snapshot)
+        .map_err(|_| DomainError::validation("stored revision is invalid"))?;
+    Ok(RecordRevision {
+        id: row.try_get("id")?,
+        record_id: row.try_get("record_id")?,
+        revision: row.try_get("revision")?,
+        action: row.try_get("action")?,
+        record,
+        actor_id: row.try_get("actor_id")?,
+        actor_email: row.try_get("actor_email")?,
+        occurred_at: row.try_get("occurred_at")?,
+    })
 }
 
 const SELECT_RECORD_BY_ORG_AND_ZONE: &str =
@@ -378,7 +633,9 @@ const SELECT_RECORD_BY_ORG_AND_ZONE: &str =
             priority, weight, port, created_by, created_at, updated_at
        FROM records
       WHERE organization_id = $1 AND zone_id = $2
-      ORDER BY lower(name), type, value";
+        AND ($3::text IS NULL OR name ILIKE '%' || $3 || '%' OR value ILIKE '%' || $3 || '%')
+      ORDER BY lower(name), type, value
+      LIMIT $4 OFFSET $5";
 
 const SELECT_RECORD_BY_ID_AND_ORG: &str =
     "SELECT id, zone_id, organization_id, name, type, ttl, value,

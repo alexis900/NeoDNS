@@ -51,6 +51,19 @@
               ],
               "format": "int64"
             }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -200,6 +213,297 @@
         }
       }
     },
+    "/v1/dns/commands": {
+      "get": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`GET /v1/dns/commands`: recent commands and their results.",
+        "operationId": "list_commands",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of commands",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CommandRecordDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`POST /v1/dns/commands`: queues rollback, reload or notify for the agent.",
+        "operationId": "enqueue_command",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandAcceptedDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/commands/{id}": {
+      "get": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`GET /v1/dns/commands/{id}`: command state and result.",
+        "operationId": "get_command",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Command id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandRecordDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/commands/{id}/result": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`POST /v1/dns/commands/{id}/result`: agent reports a command result.",
+        "operationId": "command_result",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Command id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommandResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/engine/freeze": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`POST /v1/dns/engine/freeze`: stops snapshot delivery until resumed.",
+        "operationId": "freeze",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FreezeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/engine/resume": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`POST /v1/dns/engine/resume`: allows snapshot delivery again.",
+        "operationId": "resume",
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/engine/status": {
+      "get": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "`GET /v1/dns/engine/status`: real state reported by the agent.",
+        "operationId": "engine_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EngineStatusDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/dns/heartbeat": {
       "post": {
         "tags": [
@@ -237,6 +541,63 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dns/preview": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Renders the publication plan without applying it.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -340,6 +701,15 @@
             "description": "Snapshot unchanged"
           },
           "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "423": {
             "content": {
               "application/json": {
                 "schema": {
@@ -791,6 +1161,32 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of zones (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -1048,6 +1444,167 @@
         }
       }
     },
+    "/v1/zones/{zone_id}/history": {
+      "get": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Lists the revision history of a zone.",
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "record_id",
+            "in": "path",
+            "description": "Restrict to one record.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of revisions (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RecordRevisionDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones/{zone_id}/history/{revision_id}/restore": {
+      "post": {
+        "tags": [
+          "records"
+        ],
+        "summary": "Restores a record to a previous revision.",
+        "operationId": "restore",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "description": "Revision row id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/zones/{zone_id}/records": {
       "get": {
         "tags": [
@@ -1064,6 +1621,44 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "search",
+            "in": "path",
+            "description": "Case-insensitive filter on name or value.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of records (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
             }
           }
         ],
@@ -1180,6 +1775,29 @@
   },
   "components": {
     "schemas": {
+      "AgentCommandDto": {
+        "type": "object",
+        "description": "Command delivered to the agent.",
+        "required": [
+          "id",
+          "kind",
+          "payload"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Command id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`rollback`, `reload` or `notify`."
+          },
+          "payload": {
+            "description": "Command payload."
+          }
+        }
+      },
       "AgentStatusDto": {
         "type": "object",
         "description": "Agent heartbeat status.",
@@ -1302,6 +1920,114 @@
           }
         }
       },
+      "CommandAcceptedDto": {
+        "type": "object",
+        "description": "Command accepted for delivery.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Command id."
+          }
+        }
+      },
+      "CommandRecordDto": {
+        "type": "object",
+        "description": "Command lifecycle returned by the list endpoint.",
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "claimed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Claim time."
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Completion time."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Command id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Command kind."
+          },
+          "payload": {
+            "description": "Command payload."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Result detail."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `running`, `done` or `failed`."
+          }
+        }
+      },
+      "CommandRequest": {
+        "type": "object",
+        "description": "Body for enqueuing an agent command.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`rollback`, `reload` or `notify`."
+          },
+          "payload": {
+            "description": "Command payload. `rollback` accepts an optional `release`;\n`notify` requires `zone`."
+          }
+        }
+      },
+      "CommandResultRequest": {
+        "type": "object",
+        "description": "Result body sent by the agent.",
+        "required": [
+          "engine",
+          "success"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "result": {
+            "type": "string",
+            "description": "Human-readable result."
+          },
+          "success": {
+            "type": "boolean",
+            "description": "Whether the command succeeded."
+          }
+        }
+      },
       "CreateRecordRequest": {
         "type": "object",
         "description": "Record creation body.",
@@ -1383,6 +2109,240 @@
           }
         }
       },
+      "DiffLineDto": {
+        "type": "object",
+        "description": "One line of the `named.conf` diff.",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`equal`, `added` or `removed`."
+          },
+          "text": {
+            "type": "string",
+            "description": "Line content."
+          }
+        }
+      },
+      "EngineStatusDto": {
+        "type": "object",
+        "description": "Engine status returned to the console.",
+        "required": [
+          "engine",
+          "frozen",
+          "zones"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent version."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "freeze_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Freeze reason."
+          },
+          "frozen": {
+            "type": "boolean",
+            "description": "Whether publications are frozen."
+          },
+          "frozen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Freeze time."
+          },
+          "last_reload_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last reconfiguration reported by BIND."
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last heartbeat."
+          },
+          "raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw `rndc status` output."
+          },
+          "status_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the status was received."
+          },
+          "uptime_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Uptime in seconds.",
+            "minimum": 0
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Engine version."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EngineZoneStatusDto"
+            },
+            "description": "Per-zone serial comparison."
+          }
+        }
+      },
+      "EngineStatusRequest": {
+        "type": "object",
+        "description": "BIND status sent by the agent.",
+        "required": [
+          "collected_at"
+        ],
+        "properties": {
+          "collected_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Collection time."
+          },
+          "last_reload_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last reconfiguration reported by BIND."
+          },
+          "raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw `rndc status` output."
+          },
+          "uptime_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Uptime parsed from `rndc status`, in seconds.",
+            "minimum": 0
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Engine version."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EngineZoneStatusRequest"
+            },
+            "description": "Serial served per zone."
+          }
+        }
+      },
+      "EngineZoneStatusDto": {
+        "type": "object",
+        "description": "Zone state: desired serial against the serial served by the engine.",
+        "required": [
+          "name",
+          "desired_serial",
+          "in_sync"
+        ],
+        "properties": {
+          "desired_serial": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Serial stored in NeoDNS.",
+            "minimum": 0
+          },
+          "in_sync": {
+            "type": "boolean",
+            "description": "Whether the engine serves the desired serial."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          },
+          "served_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Serial served by the engine, when reported.",
+            "minimum": 0
+          }
+        }
+      },
+      "EngineZoneStatusRequest": {
+        "type": "object",
+        "description": "Serial served for one zone.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          },
+          "serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Serial reported by the engine.",
+            "minimum": 0
+          }
+        }
+      },
+      "FreezeRequest": {
+        "type": "object",
+        "description": "Body for freezing publication.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Operator-visible reason."
+          }
+        }
+      },
       "HealthDto": {
         "type": "object",
         "description": "Health response.",
@@ -1442,6 +2402,17 @@
           "engine": {
             "type": "string",
             "description": "Engine key."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EngineStatusRequest",
+                "description": "BIND status reported by the agent."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -1454,6 +2425,17 @@
           "required_sequence"
         ],
         "properties": {
+          "command": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentCommandDto",
+                "description": "One-shot command claimed for this agent."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "refresh_request_seq": {
             "type": [
               "integer",
@@ -1511,6 +2493,213 @@
               "null"
             ],
             "description": "RP-initiated logout URL at NeoID, when available."
+          }
+        }
+      },
+      "PreviewBind": {
+        "type": "object",
+        "description": "BIND paths and options used to render the preview.",
+        "properties": {
+          "admin_email": {
+            "type": "string",
+            "description": "Admin mailbox used in synthetic SOA records."
+          },
+          "allow_query": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`allow-query` ACL entries."
+          },
+          "bind_directory": {
+            "type": "string",
+            "description": "BIND working directory."
+          },
+          "bind_zones_dir": {
+            "type": "string",
+            "description": "Directory where BIND reads releases, without a trailing slash."
+          },
+          "listen_on_v6": {
+            "type": "boolean",
+            "description": "Whether BIND listens on IPv6."
+          },
+          "primary_ns": {
+            "type": "string",
+            "description": "Primary NS used in synthetic SOA/NS records."
+          },
+          "release": {
+            "type": "string",
+            "description": "Release name used in zone file paths. It does not create a release."
+          }
+        }
+      },
+      "PreviewCheckDto": {
+        "type": "object",
+        "description": "A semantic check performed without invoking BIND.",
+        "required": [
+          "name",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Human-readable detail."
+          },
+          "name": {
+            "type": "string",
+            "description": "Stable check name."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning` or `error`."
+          }
+        }
+      },
+      "PreviewDto": {
+        "type": "object",
+        "description": "Full publication plan for one engine.",
+        "required": [
+          "changed",
+          "settings",
+          "zones",
+          "named_conf",
+          "current_named_conf",
+          "diff",
+          "checks"
+        ],
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "Whether the effective settings differ from the stored ones."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreviewCheckDto"
+            },
+            "description": "Semantic checks."
+          },
+          "current_named_conf": {
+            "type": "string",
+            "description": "Catalog rendered with the stored settings."
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffLineDto"
+            },
+            "description": "Line diff between the current and the proposed catalog."
+          },
+          "named_conf": {
+            "type": "string",
+            "description": "Rendered BIND catalog."
+          },
+          "settings": {
+            "$ref": "#/components/schemas/SettingsDto",
+            "description": "Effective (normalized) settings."
+          },
+          "validation_command_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Command id to poll for agent-side validation, when requested."
+          },
+          "zone_files": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewZoneFileDto"
+            },
+            "description": "Rendered zone files, when requested."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreviewZoneDto"
+            },
+            "description": "Zones that would be published."
+          }
+        }
+      },
+      "PreviewRequest": {
+        "type": "object",
+        "description": "Preview body.",
+        "properties": {
+          "bind": {
+            "$ref": "#/components/schemas/PreviewBind",
+            "description": "Paths and options of the target agent."
+          },
+          "include_zone_files": {
+            "type": "boolean",
+            "description": "Include the full rendered zone files. Capped to a safe number of zones."
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SettingsUpdateRequest",
+                "description": "Proposed engine settings. Omit to preview the current ones."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "validate_with_agent": {
+            "type": "boolean",
+            "description": "Queue `named-checkconf`/`named-checkzone` on the agent for this plan."
+          }
+        }
+      },
+      "PreviewZoneDto": {
+        "type": "object",
+        "description": "One zone in the preview.",
+        "required": [
+          "id",
+          "name",
+          "records",
+          "sha256"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
+          },
+          "records": {
+            "type": "integer",
+            "description": "Records in the zone.",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 of the rendered zone file."
+          }
+        }
+      },
+      "PreviewZoneFileDto": {
+        "type": "object",
+        "description": "One rendered zone file.",
+        "required": [
+          "name",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Rendered BIND zone file."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absolute zone name."
           }
         }
       },
@@ -1673,6 +2862,33 @@
           }
         }
       },
+      "RecordChangeDto": {
+        "type": "object",
+        "description": "One field change in a record revision.",
+        "required": [
+          "field"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value after the change."
+          },
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value before the change."
+          },
+          "field": {
+            "type": "string",
+            "description": "Field name."
+          }
+        }
+      },
       "RecordDto": {
         "type": "object",
         "description": "Record representation.",
@@ -1753,6 +2969,63 @@
             "type": "string",
             "format": "uuid",
             "description": "Parent zone id."
+          }
+        }
+      },
+      "RecordRevisionDto": {
+        "type": "object",
+        "description": "Record revision with the diff against the previous revision.",
+        "required": [
+          "id",
+          "record_id",
+          "revision",
+          "action",
+          "record",
+          "occurred_at",
+          "changes"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`created`, `updated`, `deleted` or `restored`."
+          },
+          "actor_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor email."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordChangeDto"
+            },
+            "description": "Changes against the previous revision."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision row id."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Revision timestamp."
+          },
+          "record": {
+            "$ref": "#/components/schemas/RecordDto",
+            "description": "Record state at this revision."
+          },
+          "record_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Record id, stable across updates and deletion."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Monotonic revision per record."
           }
         }
       },
@@ -2285,6 +3558,10 @@
             "type": "string",
             "description": "Optional description."
           },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the zone is published."
+          },
           "name": {
             "type": "string",
             "description": "Absolute zone name."
@@ -2299,6 +3576,7 @@
           "name",
           "description",
           "default_ttl",
+          "enabled",
           "organization",
           "created_at",
           "updated_at"
@@ -2318,6 +3596,10 @@
           "description": {
             "type": "string",
             "description": "Description."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the zone is published."
           },
           "id": {
             "type": "string",

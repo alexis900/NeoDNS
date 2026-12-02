@@ -126,6 +126,37 @@ Son dos decisiones distintas y tienen configuración distinta:
 - Logout: revoca la fila local, revoca el refresh token en NeoID y devuelve la
   URL de `end_session` con `id_token_hint` para cerrar también la sesión del OP.
 
+## Plano de control DNS
+
+- **Preview** (`POST /v1/dns/preview`): valida los ajustes propuestos con el
+  mismo validador que `PUT /v1/settings/dns`, renderiza `named.conf` con la
+  función que usa el agente y devuelve el diff y las zonas afectadas. No escribe
+  en la base de datos ni crea releases. Exige `settings.read` más la
+  organización de control, porque el snapshot es global. Con
+  `validate_with_agent` encola un comando `validate` (requiere
+  `publication.control`); el agente renderiza en un directorio temporal, ejecuta
+  `named-checkzone` y `named-checkconf` y publica el resultado. El cliente
+  consulta `GET /v1/dns/commands/{id}`.
+- **Freeze/resume** (`/v1/dns/engine/freeze|resume`): mientras está congelado,
+  `GET /v1/dns/snapshot` responde `423`; el agente conserva la release activa y
+  reintenta en el siguiente ciclo. Exige `publication.control`, la organización
+  de control y deja evento de auditoría.
+- **Comandos** (`/v1/dns/commands`): el servidor encola `rollback`, `reload`
+  (global o por zona), `notify` o `validate`; el agente los reclama en el
+  heartbeat y reporta el resultado con el token de servicio. Un comando `running` de un agente caído vuelve a `pending`
+  a los 10 minutos. Un rollback congela primero la publicación para que el
+  siguiente sync no vuelva a publicar el estado actual de la base de datos.
+- **Estado del motor** (`/v1/dns/engine/status`): el agente envía cada
+  `status_interval_seconds` la versión de BIND, la salida de `rndc status` y el
+  serial de cada zona, además del uptime y el último `last configured`; el
+  servidor compara el serial servido con el deseado.
+- **Zonas desactivadas**: `zones.enabled = false` conserva registros e historial
+  pero excluye la zona de todos los snapshots.
+- **Historial**: cada mutación de registro escribe una revisión inmutable en
+  `record_revisions`. La restauración recrea registros borrados con su id
+  original o actualiza los existentes, incrementa el serial y deja una revisión
+  `restored`.
+
 ## Permisos
 
 | Permiso | Uso |
@@ -136,6 +167,7 @@ Son dos decisiones distintas y tienen configuración distinta:
 | `neodns.record.write` | Crear, actualizar y eliminar registros |
 | `neodns.settings.read` | Consultar configuración y auditoría |
 | `neodns.settings.write` | Modificar configuración (reservado) |
+| `neodns.publication.control` | Congelar/reanudar publicación y enviar comandos al agente |
 | `neodns.admin` | Administración avanzada (reservado) |
 
 Los permisos efectivos los calcula NeoID. NeoDNS no amplía permisos: un

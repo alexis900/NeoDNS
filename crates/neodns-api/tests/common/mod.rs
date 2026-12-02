@@ -181,6 +181,7 @@ pub const ALL: &[&str] = &[
     "neodns.services.read",
     "neodns.publication.read",
     "neodns.publication.retry",
+    "neodns.publication.control",
     "neodns.admin",
 ];
 

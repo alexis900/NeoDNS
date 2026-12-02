@@ -41,6 +41,7 @@ impl SnapshotService {
         let zone_rows = sqlx::query(
             "SELECT id, organization_id, organization_slug, name, default_ttl, soa_serial
                FROM zones
+              WHERE enabled
               ORDER BY lower(name), organization_id",
         )
         .fetch_all(&self.pool)

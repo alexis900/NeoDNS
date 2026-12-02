@@ -22,6 +22,8 @@ pub struct Zone {
     pub description: String,
     /// TTL used by records that do not override it, in seconds.
     pub default_ttl: i32,
+    /// Whether the zone is published. Disabled zones stay in the database.
+    pub enabled: bool,
     /// NeoID subject that created the zone.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -99,6 +101,29 @@ pub struct ZoneUpdate {
     pub description: String,
     /// Default TTL in seconds.
     pub default_ttl: u32,
+    /// Whether the zone is published.
+    pub enabled: bool,
+}
+
+/// One immutable record revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordRevision {
+    /// Revision row id.
+    pub id: i64,
+    /// Record id, kept after deletion.
+    pub record_id: Uuid,
+    /// Monotonic revision per record.
+    pub revision: i32,
+    /// `created`, `updated`, `deleted` or `restored`.
+    pub action: String,
+    /// Full record state at that revision.
+    pub record: Record,
+    /// Actor subject.
+    pub actor_id: Option<Uuid>,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// When the revision happened.
+    pub occurred_at: DateTime<Utc>,
 }
 
 /// Input for creating a record.

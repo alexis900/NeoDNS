@@ -4,6 +4,7 @@ pub mod auth;
 pub mod dto;
 pub mod error;
 pub mod openapi;
+pub mod preview;
 pub mod publications;
 pub mod rate_limit;
 pub mod records;

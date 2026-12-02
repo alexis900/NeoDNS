@@ -17,6 +17,8 @@ pub struct ZoneDto {
     pub description: String,
     /// Default TTL in seconds.
     pub default_ttl: u32,
+    /// Whether the zone is published.
+    pub enabled: bool,
     /// Organization slug.
     pub organization: String,
     /// Creation timestamp.
@@ -32,6 +34,7 @@ impl From<Zone> for ZoneDto {
             name: zone.name,
             description: zone.description,
             default_ttl: u32::try_from(zone.default_ttl).unwrap_or(0),
+            enabled: zone.enabled,
             organization: zone.organization_slug,
             created_at: zone.created_at,
             updated_at: zone.updated_at,
@@ -63,10 +66,17 @@ pub struct UpdateZoneRequest {
     /// Default TTL in seconds.
     #[serde(default = "default_ttl")]
     pub default_ttl: u32,
+    /// Whether the zone is published.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 fn default_ttl() -> u32 {
     3600
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 /// Query parameters for zone listing.
@@ -74,4 +84,8 @@ fn default_ttl() -> u32 {
 pub struct ZoneQuery {
     /// Case-insensitive substring filter.
     pub search: Option<String>,
+    /// Maximum number of zones (1-200).
+    pub limit: Option<i64>,
+    /// Offset for pagination.
+    pub offset: Option<i64>,
 }

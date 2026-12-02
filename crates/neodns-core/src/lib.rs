@@ -23,11 +23,13 @@ pub use dns::{
 };
 pub use error::{DomainError, Result};
 pub use model::{
-    Actor, NewRecord, NewZone, Record, RecordTypeInfo, RecordUpdate, Zone, ZoneUpdate,
+    Actor, NewRecord, NewZone, Record, RecordRevision, RecordTypeInfo, RecordUpdate, Zone,
+    ZoneUpdate,
 };
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use publications::{
-    AgentStatus, PublicationReport, PublicationService, PublicationState, PublicationSummary,
+    AgentCommand, AgentCommandRecord, AgentStatus, EngineState, EngineStatusReport,
+    EngineZoneStatus, PublicationReport, PublicationService, PublicationState, PublicationSummary,
     PublicationZone, ZonePublication,
 };
 pub use records::RecordService;

@@ -297,6 +297,62 @@ trust_forwarded_for = false
   sesión sigue viva un intervalo más y se reintenta; un `401`/`403` la revoca.
 - Varias réplicas necesitan un limitador compartido: este es en proceso.
 
+## Plano de control
+
+```bash
+# Render + diff sin publicar
+curl -fsS -X POST https://neodns.example/v1/dns/preview \
+  -H 'content-type: application/json' -H "x-csrf-token: $CSRF" \
+  -b "neodns_session=$SESSION" \
+  -d '{"settings":{"recursion":true,"forwarders":["192.0.2.53"]}}'
+
+# Congelar y reanudar la publicación
+curl -fsS -X POST https://neodns.example/v1/dns/engine/freeze \
+  -H 'content-type: application/json' -H "x-csrf-token: $CSRF" \
+  -b "neodns_session=$SESSION" -d '{"reason":"mantenimiento"}'
+curl -fsS -X POST https://neodns.example/v1/dns/engine/resume \
+  -H "x-csrf-token: $CSRF" -b "neodns_session=$SESSION"
+
+# Preview con validación real de BIND (asíncrona)
+curl -fsS -X POST https://neodns.example/v1/dns/preview \
+  -H 'content-type: application/json' -H "x-csrf-token: $CSRF" \
+  -b "neodns_session=$SESSION" -d '{"validate_with_agent":true}'
+# respuesta: validation_command_id; consulta el resultado con:
+curl -fsS https://neodns.example/v1/dns/commands/<id> \
+  -b "neodns_session=$SESSION"
+
+# Estado real del motor (uptime y último reload incluidos)
+curl -fsS https://neodns.example/v1/dns/engine/status \
+  -b "neodns_session=$SESSION"
+
+# Rollback (congela primero), reload global o por zona y notify
+curl -fsS -X POST https://neodns.example/v1/dns/commands \
+  -H 'content-type: application/json' -H "x-csrf-token: $CSRF" \
+  -b "neodns_session=$SESSION" -d '{"kind":"rollback"}'
+curl -fsS -X POST https://neodns.example/v1/dns/commands \
+  -H 'content-type: application/json' -H "x-csrf-token: $CSRF" \
+  -b "neodns_session=$SESSION" -d '{"kind":"reload","payload":{"zone":"example.arpa"}}'
+curl -fsS https://neodns.example/v1/dns/commands?limit=20 \
+  -b "neodns_session=$SESSION"
+```
+
+- `freeze` detiene la entrega de snapshots con `423`; el agente mantiene la
+  release activa. `resume` reanuda y el siguiente ciclo publica el estado actual.
+- `rollback` sin `release` elige la release confirmada anterior; con `release`
+  exige un nombre de directorio simple. Siempre congela antes para que el sync
+  no deshaga la restauración.
+- `reload` y `notify` se ejecutan con `rndc`; `reload` sin `zone` es global y
+  con `zone` afecta solo a esa zona. El resultado queda en el historial de
+  comandos y en la auditoría.
+- La validación del preview ejecuta `named-checkzone` por zona y
+  `named-checkconf` sobre el catálogo en un directorio temporal; no activa ni
+  guarda nada.
+- El agente envía versión y seriales cada `status_interval_seconds` (300 por
+  defecto). Un serial servido distinto del deseado se marca `in_sync: false`.
+- El historial de registros está en `GET /v1/zones/{id}/history` y la
+  restauración en `POST /v1/zones/{id}/history/{revision}/restore`. Las listas
+  aceptan `search`, `limit` y `offset` (máximo 200).
+
 ## Healthcheck
 
 ```bash
@@ -325,6 +381,8 @@ Devuelve `200 {"status":"ok","version":"0.3.0"}` cuando PostgreSQL responde.
 | `missing permission neodns.zone.write` | El rol asignado en NeoID no concede el permiso |
 | La sesión caduca al instante | `sessions.key` cambió o el refresh token fue revocado |
 | `429 rate limit exceeded` | Se agotó el presupuesto por IP; espera `Retry-After` o revisa `rate_limit` y `trust_forwarded_for` |
+| `423 publication is frozen` | Un operador congeló el motor; revisa `GET /v1/dns/engine/status` y usa `POST /v1/dns/engine/resume` |
+| `command failed` en el historial | El agente no pudo ejecutar `rollback`, `reload` o `notify`; revisa `rndc` y el resultado del comando |
 
 ## Rotación de secretos
 
