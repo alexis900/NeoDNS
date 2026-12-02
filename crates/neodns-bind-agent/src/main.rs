@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use neodns_core::{EngineSettings, Snapshot};
-use neodns_dns::{Activation, FilePublisher, PendingRelease, Recovery};
+use neodns_dns::{Activation, FilePublisher, PendingRelease, Recovery, SigningKey};
+use rand::RngCore as _;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -61,6 +62,12 @@ struct AgentConfig {
     #[serde(default = "default_rndc_port")]
     rndc_port: u16,
     rndc_key_file: String,
+    /// Ed25519 private key for release manifests. It must live outside
+    /// `zones_dir`; release recovery rejects unsigned or tampered manifests.
+    manifest_key_file: String,
+    /// Optional public key; when set it must match the private key.
+    #[serde(default)]
+    manifest_public_key_file: Option<String>,
     #[serde(default = "default_content_verification")]
     content_verification: String,
     #[serde(default = "default_dig")]
@@ -204,8 +211,69 @@ impl AgentConfig {
     }
 }
 
+fn load_manifest_key(agent: &AgentConfig) -> Result<SigningKey> {
+    let raw = std::fs::read_to_string(&agent.manifest_key_file)
+        .with_context(|| format!("cannot read manifest key at {}", agent.manifest_key_file))?;
+    let mut bytes = hex::decode(raw.trim()).context("manifest key must be hex encoded")?;
+    let secret: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("manifest key must be exactly 32 bytes"))?;
+    bytes.fill(0);
+    let key = SigningKey::from_bytes(&secret);
+    if let Some(public_path) = &agent.manifest_public_key_file {
+        let expected = std::fs::read_to_string(public_path)
+            .with_context(|| format!("cannot read manifest public key at {public_path}"))?;
+        let derived = hex::encode(key.verifying_key().to_bytes());
+        if expected.trim() != derived {
+            anyhow::bail!("manifest public key at {public_path} does not match the private key");
+        }
+    }
+    Ok(key)
+}
+
+fn keygen() -> Result<()> {
+    let mut private = None;
+    let mut public = None;
+    let mut arguments = std::env::args().skip(2);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--private" => private = arguments.next(),
+            "--public" => public = arguments.next(),
+            other => anyhow::bail!("unknown keygen argument {other:?}"),
+        }
+    }
+    let (Some(private), Some(public)) = (private, public) else {
+        anyhow::bail!("usage: neodns-bind-agent keygen --private <path> --public <path>");
+    };
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    let key = SigningKey::from_bytes(&secret);
+    secret.fill(0);
+    write_key_file(&private, &hex::encode(key.to_bytes()), 0o600)?;
+    write_key_file(&public, &hex::encode(key.verifying_key().to_bytes()), 0o644)?;
+    println!("{}", hex::encode(key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+fn write_key_file(path: &str, contents: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(mode)
+        .open(path)
+        .with_context(|| format!("cannot create key file at {path}"))?;
+    writeln!(file, "{contents}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("keygen") {
+        return keygen();
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -243,7 +311,8 @@ async fn main() -> Result<()> {
         agent.zones_dir.as_str(),
         agent.primary_ns.as_str(),
         agent.admin_email.as_str(),
-    );
+    )
+    .with_manifest_signing_key(load_manifest_key(&agent)?);
     let client = reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -1731,6 +1800,8 @@ mod tests {
             rndc_server: "127.0.0.1".to_owned(),
             rndc_port: 953,
             rndc_key_file: "/tmp/rndc.key".to_owned(),
+            manifest_key_file: "/tmp/manifest.key".to_owned(),
+            manifest_public_key_file: None,
             content_verification: "rndc".to_owned(),
             dig_binary: "/usr/bin/dig".to_owned(),
             dns_server: "127.0.0.1".to_owned(),

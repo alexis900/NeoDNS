@@ -12,6 +12,7 @@ neodns-core.workspace = true
 neodns-dns.workspace = true
 anyhow.workspace = true
 hex.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

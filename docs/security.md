@@ -122,9 +122,14 @@
   las releases antiguas sin secuencia usan `mtime` como fallback. Un contador
   raíz corrupto o desbordado falla de forma explícita; una secuencia de release
   inválida excluye esa release y se registra.
-- **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero; una
-  release truncada, modificada, con rutas inseguras, symlinks o ficheros no
-  listados se detecta antes de usarla para recuperación, rollback o pruning.
+- **Integridad del manifiesto:** el manifiesto incluye SHA-256 por fichero y una
+  firma Ed25519 sobre el documento sin el campo `signature`. La clave privada
+  vive fuera de `zones_dir` y la pública se configura como ancla externa; una
+  release truncada, modificada, sin firma, con firma inválida, rutas inseguras,
+  symlinks o ficheros no listados se rechaza antes de recuperar, revertir o
+  podar. Las releases antiguas sin firma se firman una sola vez al recuperar,
+  solo si sus hashes ya cuadran; esa migración es la única ventana de confianza
+  y debe hacerse con el almacén en mantenimiento.
 - **Bloqueo:** `flock` protege al agente y las operaciones que mutan el almacén
   exigen un `LockedPublisher`. El lock se abre con `O_NOFOLLOW` y el agente
   rechaza NFS, CIFS/SMB, AFS, 9P y FUSE, donde `flock` no es coherente entre

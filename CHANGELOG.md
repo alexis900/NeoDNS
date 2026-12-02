@@ -6,6 +6,16 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-02
+
+### Security
+
+- Los manifiestos de release se firman con Ed25519. La clave privada vive fuera
+  del almacén y la pública se configura como ancla; recuperación, rollback y
+  poda rechazan manifiestos sin firma, con firma inválida o manipulados.
+- El agente incluye `keygen` para generar el par de claves sin dependencias
+  externas.
+
 ## [0.2.5] - 2026-12-02
 
 ### Added
