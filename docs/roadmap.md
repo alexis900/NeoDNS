@@ -9,7 +9,8 @@
 
 ## 0.2 — Motor DNS
 
-- [x] Contrato de snapshot versionado y endpoint de servicio.- [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
+- [x] Contrato de snapshot versionado y endpoint de servicio.
+- [x] Puerto `DnsPublisher`, capacidades y publicador de ficheros.
 - [x] Agente BIND 9: snapshot -> ficheros -> `rndc reconfig`, con servidor de
   pruebas en `:5354`.
 - [x] Estado de publicación por zona y drift en la vista Servicios.
@@ -29,7 +30,7 @@
   un `401` revoca la sesión local.
 - [x] Rate limiting de login y API por IP, con `429` y `Retry-After`.
 
-## 0.3 — Operación (actual)
+## 0.3 — Operación
 
 0.3.0 fue una release de refactorización sin cambios funcionales; las funciones
 de operación de esta línea siguen pendientes.
@@ -39,6 +40,19 @@ de operación de esta línea siguen pendientes.
 - Step-up para borrados y cambios de zona.
 - [x] Historial de versiones de registros con diff y restauración.
 - Notificaciones de cambios por correo o webhook.
+
+## 0.4 — Plano de control (actual)
+
+- [x] Preview de publicación con render, diff y validación opcional con
+  `named-checkzone`/`named-checkconf` en el agente.
+- [x] Estado real del motor: versión, uptime, último reload y serial servido
+  frente al deseado.
+- [x] Freeze/resume, reload global o por zona, notify, rollback y validación
+  mediante comandos entregados por heartbeat.
+- [x] Zonas desactivables sin borrar registros.
+- [x] Historial de registros con diff y restauración.
+- [x] Paginación y búsqueda en zonas, registros y auditoría.
+- [ ] Consola del plano de control (estado, comandos, preview e historial).
 
 ## 1.0 — Estable
 

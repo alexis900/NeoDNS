@@ -1,8 +1,8 @@
 # NeoDNS
 
-- **Versión:** 0.3.0
-- **Novedades:** [CHANGELOG de la 0.2.3](CHANGELOG.md#023---2026-12-02) · [historial completo](CHANGELOG.md)
-- **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat y configuración del motor
+- **Versión:** 0.4.0
+- **Novedades:** [CHANGELOG de la 0.4.0](CHANGELOG.md#040---2026-12-03) · [historial completo](CHANGELOG.md)
+- **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat, configuración del motor y plano de control (preview, freeze, comandos, estado real e historial de registros)
 - **Aplicación NeoID:** `neodns` en la organización `homelab`
 - **Licencia:** Apache-2.0
 
@@ -22,9 +22,9 @@ tu host, IP y certificados reales. El acceso por IP requiere que el certificado
 incluya el SAN correspondiente. El despliegue vive en `deploy/compose.lan.yaml`
 con PostgreSQL propio, Caddy y la consola compilada.
 
-La 0.2 publica zonas en BIND 9 mediante un snapshot versionado y un agente que escribe los ficheros, valida, recarga y verifica el serial cargado. NeoDNS sigue siendo el plano de control: el motor DNS es un adaptador, y PowerDNS o un servidor propio pueden añadirse sin cambiar el modelo ni la API.
+NeoDNS publica zonas en BIND 9 mediante un snapshot versionado y un agente que escribe los ficheros, valida, recarga y verifica el serial cargado. NeoDNS sigue siendo el plano de control: el motor DNS es un adaptador, y PowerDNS o un servidor propio pueden añadirse sin cambiar el modelo ni la API.
 
-## Qué incluye la 0.2
+## Qué incluye la 0.4
 
 - Login OIDC Authorization Code + PKCE contra NeoID, con `state`, `nonce`, validación del ID token y sesiones opacas en servidor.
 - Tokens de acceso y refresco cifrados con AES-256-GCM en la base de datos; el navegador solo recibe una cookie de sesión HttpOnly.
@@ -43,6 +43,9 @@ La 0.2 publica zonas en BIND 9 mediante un snapshot versionado y un agente que e
 - Vista **Servicios** con estado del snapshot, publicación por zona, drift,
   heartbeat y reintento, además de la configuración del motor (forwarders,
   recursión, DNSSEC, escucha y transferencia).
+- Plano de control: preview con diff y validación en el agente, estado real del
+  motor, freeze/resume, comandos de rollback/reload/notify y historial de
+  registros con restauración.
 - Agente BIND con HTTPS obligatorio, reportes con reintento y timeout en
   `rndc`, `named-checkzone` y `named-checkconf`.
 - Publicación transaccional: releases versionados, validación completa antes de

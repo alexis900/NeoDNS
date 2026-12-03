@@ -6,6 +6,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
 ### Security
 
 - Rate limiting por IP en login, callback y resto de `/v1/`: ventana fija de
@@ -38,7 +40,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
 - Historial inmutable de registros con diff y restauración, y paginación
   (`limit`/`offset`) con búsqueda en zonas, registros y auditoría.
 - Migraciones `0011_engine_status.sql`, `0012_zone_enabled.sql`,
-  `0013_agent_commands.sql` y `0014_record_revisions.sql`.
+  `0013_agent_commands.sql`, `0014_record_revisions.sql` y
+  `0015_validate_command.sql`.
 
 ## [0.3.0] - 2026-12-02
 
