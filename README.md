@@ -1,8 +1,8 @@
 # NeoDNS
 
-- **Versión:** 0.4.0
-- **Novedades:** [CHANGELOG de la 0.4.0](CHANGELOG.md#040---2026-12-03) · [historial completo](CHANGELOG.md)
-- **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat, configuración del motor y plano de control (preview, freeze, comandos, estado real e historial de registros)
+- **Versión:** 0.5.0
+- **Novedades:** [CHANGELOG de la 0.5.0](CHANGELOG.md#050---2026-12-04) · [historial completo](CHANGELOG.md)
+- **Estado:** publica zonas en BIND 9 mediante snapshot y agente, con estado aplicado, drift, historial, heartbeat, configuración del motor, plano de control y auditoría verificable
 - **Aplicación NeoID:** `neodns` en la organización `homelab`
 - **Licencia:** Apache-2.0
 
