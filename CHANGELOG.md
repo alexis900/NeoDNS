@@ -6,6 +6,8 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 ### Added
 
 - Consola del plano de control: estado real del motor, freeze/resume,
