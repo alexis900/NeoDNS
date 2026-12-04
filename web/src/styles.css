@@ -140,3 +140,59 @@ body {
 .neodns-theme {
   width: min(20rem, 100%);
 }
+
+.neodns-actions--between {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.neodns-pre {
+  margin: 0;
+  padding: var(--neo-space-3);
+  overflow: auto;
+  border-radius: var(--neo-radius-md);
+  background: var(--neo-color-surface-sunken);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.neodns-diff {
+  max-height: 24rem;
+  overflow: auto;
+  border: 1px solid var(--neo-color-border-subtle, rgba(127, 127, 127, 0.3));
+  border-radius: var(--neo-radius-md);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.neodns-diff__line {
+  padding: 0 var(--neo-space-2);
+  white-space: pre-wrap;
+}
+
+.neodns-diff__line--added {
+  background: rgba(46, 160, 67, 0.12);
+}
+
+.neodns-diff__line--removed {
+  background: rgba(248, 81, 73, 0.12);
+}
+
+.neodns-history__changes {
+  display: grid;
+  gap: 0.15rem;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.neodns-history__changes strong {
+  font-weight: 600;
+}
+
+.neodns-history__changes .neodns-diff__line--added,
+.neodns-history__changes .neodns-diff__line--removed {
+  border-radius: 0.2rem;
+  padding: 0 0.2rem;
+}

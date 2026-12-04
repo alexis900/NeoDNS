@@ -15,6 +15,7 @@ import {
 import type { ApiClient, ServicesStatus } from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
+import { EngineControlCard } from './EngineControlCard.js';
 import { EngineSettingsCard } from './EngineSettingsCard.js';
 
 export function ServicesView({
@@ -183,6 +184,14 @@ export function ServicesView({
         </Grid>
       ) : null}
 
+      {canPublication ? (
+        <EngineControlCard
+          client={client}
+          permissions={permissions}
+          onSessionExpired={onSessionExpired}
+        />
+      ) : null}
+
       {status?.publication ? (
         <Card>
           <Stack gap={3}>
@@ -242,7 +251,11 @@ export function ServicesView({
       ) : null}
 
       {canSettings ? (
-        <EngineSettingsCard client={client} onSessionExpired={onSessionExpired} />
+        <EngineSettingsCard
+          client={client}
+          permissions={permissions}
+          onSessionExpired={onSessionExpired}
+        />
       ) : null}
 
       <Alert tone="info">{t('services.note')}</Alert>

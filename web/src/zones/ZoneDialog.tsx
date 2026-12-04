@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Dialog, FormActions, Stack, TextAreaField, TextField } from '@neoui/react';
+import {
+  Alert,
+  Button,
+  Dialog,
+  FormActions,
+  Stack,
+  Switch,
+  TextAreaField,
+  TextField,
+} from '@neoui/react';
 import type { Zone, ZoneInput } from '../api/types.js';
 import { useI18n } from '../i18n.js';
 
@@ -22,12 +31,14 @@ export function ZoneDialog({
   const [name, setName] = useState(() => zone?.name ?? '');
   const [description, setDescription] = useState(() => zone?.description ?? '');
   const [ttl, setTtl] = useState(() => String(zone?.default_ttl ?? 3600));
+  const [enabled, setEnabled] = useState(() => zone?.enabled ?? true);
 
   useEffect(() => {
     if (!open) return;
     setName(zone?.name ?? '');
     setDescription(zone?.description ?? '');
     setTtl(String(zone?.default_ttl ?? 3600));
+    setEnabled(zone?.enabled ?? true);
   }, [open, zone]);
 
   const parsedTtl = Number.parseInt(ttl, 10);
@@ -54,6 +65,7 @@ export function ZoneDialog({
                 name: name.trim(),
                 description: description.trim(),
                 default_ttl: parsedTtl,
+                enabled: zone ? enabled : true,
               })
             }
           >
@@ -88,6 +100,14 @@ export function ZoneDialog({
           error={ttlValid ? undefined : t('zones.ttl.hint')}
           required
         />
+        {zone ? (
+          <Switch
+            label={t('zones.enabled')}
+            hint={t('zones.enabledHint')}
+            checked={enabled}
+            onCheckedChange={setEnabled}
+          />
+        ) : null}
         {error ? (
           <Alert tone="error" className="neodns-dialog-error">
             {error}

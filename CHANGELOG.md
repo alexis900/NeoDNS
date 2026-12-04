@@ -6,6 +6,20 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Added
+
+- Consola del plano de control: estado real del motor, freeze/resume,
+  historial de comandos, reload/notify por zona, rollback, preview de
+  `named.conf` con diff y validación en el agente, e historial de registros con
+  restauración.
+
+### Fixed
+
+- El aviso de zona desactivada solo aparece con `enabled === false`; ya no se
+  muestra si una API anterior no envía el campo.
+- Editar y reactivar una zona depende de `neodns.zone.write`, no de
+  `neodns.record.write`, y el aviso incluye un botón directo de reactivación.
+
 ## [0.4.0] - 2026-12-03
 
 ### Security

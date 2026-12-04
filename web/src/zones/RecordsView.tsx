@@ -7,6 +7,8 @@ import {
   EmptyState,
   LoadingState,
   PageHeader,
+  Pagination,
+  SearchField,
   Stack,
   Table,
   useToast,
@@ -23,11 +25,15 @@ import type {
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { RecordDialog } from './RecordDialog.js';
+import { RecordHistoryCard } from './RecordHistoryCard.js';
+
+const PAGE_SIZE = 50;
 
 export function RecordsView({
   client,
   zone,
   canWrite,
+  canWriteZone,
   onSessionExpired,
   onEditZone,
   onDeleteZone,
@@ -35,6 +41,7 @@ export function RecordsView({
   client: ApiClient;
   zone: Zone;
   canWrite: boolean;
+  canWriteZone: boolean;
   onSessionExpired: () => void;
   onEditZone: () => void;
   onDeleteZone: () => void;
@@ -50,6 +57,9 @@ export function RecordsView({
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DnsRecord | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
 
   const handleError = useCallback(
     (error: unknown, fallback: string) => {
@@ -72,7 +82,16 @@ export function RecordsView({
   const load = useCallback(async () => {
     setLoadError(null);
     try {
-      setRecords(await client.listRecords(zone.id));
+      const result = await client.listRecords(zone.id, {
+        search: search.trim() || undefined,
+        limit: PAGE_SIZE,
+        offset: (page - 1) * PAGE_SIZE,
+      });
+      if (result.length === 0 && page > 1) {
+        setPage((current) => Math.max(1, current - 1));
+        return;
+      }
+      setRecords(result);
     } catch (error) {
       if (error instanceof ApiRequestError && error.status === 401) {
         onSessionExpired();
@@ -80,11 +99,14 @@ export function RecordsView({
       }
       setLoadError(t('error.load'));
     }
-  }, [client, onSessionExpired, t, zone.id]);
+  }, [client, onSessionExpired, page, search, t, zone.id]);
 
   useEffect(() => {
-    setRecords(null);
-    void load();
+    const timer = setTimeout(() => {
+      setRecords(null);
+      void load();
+    }, 250);
+    return () => clearTimeout(timer);
   }, [load]);
 
   useEffect(() => {
@@ -206,20 +228,55 @@ export function RecordsView({
         }
         actions={
           <div className="neodns-actions">
+            <Button variant="secondary" onClick={() => setShowHistory((value) => !value)}>
+              {showHistory ? t('history.hide') : t('history.show')}
+            </Button>
             {canWrite ? (
               <Button onClick={openCreate}>{t('records.new')}</Button>
             ) : null}
-            <Button variant="secondary" onClick={onEditZone} disabled={!canWrite}>
+            <Button
+              variant="secondary"
+              onClick={onEditZone}
+              disabled={!canWriteZone}
+            >
               {t('zones.editor.edit')}
             </Button>
-            <Button variant="tertiary" onClick={onDeleteZone} disabled={!canWrite}>
+            <Button
+              variant="tertiary"
+              onClick={onDeleteZone}
+              disabled={!canWriteZone}
+            >
               {t('common.delete')}
             </Button>
           </div>
         }
       />
 
+      <div className="neodns-toolbar">
+        <SearchField
+          label={t('records.search')}
+          value={search}
+          onChange={(event) => {
+            setSearch(event.target.value);
+            setPage(1);
+          }}
+        />
+      </div>
+
       {!canWrite ? <Alert tone="info">{t('permissions.readonly')}</Alert> : null}
+      {zone.enabled === false ? (
+        <Alert tone="warning" title={t('zones.disabled')}>
+          <p>{t('zones.disabledNotice')}</p>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!canWriteZone}
+            onClick={onEditZone}
+          >
+            {t('zones.reactivate')}
+          </Button>
+        </Alert>
+      ) : null}
       {typesError ? <Alert tone="error" title={t('records.types.error')} /> : null}
 
       {loadError ? (
@@ -236,13 +293,35 @@ export function RecordsView({
           description={t('records.empty.body')}
         />
       ) : (
-        <Table
-          rows={records}
-          columns={columns}
-          getRowId={(row) => row.id}
-          caption={t('records.title', { zone: zone.name })}
-        />
+        <>
+          <Table
+            rows={records}
+            columns={columns}
+            getRowId={(row) => row.id}
+            caption={t('records.title', { zone: zone.name })}
+          />
+          {records.length === PAGE_SIZE ? (
+            <Pagination
+              page={page}
+              pageCount={page + 1}
+              onPageChange={setPage}
+              previousLabel={t('history.previous')}
+              nextLabel={t('history.next')}
+              pageLabel={(current, total) => t('history.page', { current, total })}
+            />
+          ) : null}
+        </>
       )}
+
+      {showHistory ? (
+        <RecordHistoryCard
+          client={client}
+          zone={zone}
+          canWrite={canWrite}
+          onSessionExpired={onSessionExpired}
+          onRestored={() => void load()}
+        />
+      ) : null}
 
       {canWrite ? (
         <Stack>
