@@ -33,7 +33,7 @@
 | Historial | Revisiones por tenant; restaurar exige `record.write` |
 | Logout | Revoca sesión local y refresh token; `end_session` con `id_token_hint` |
 | Aislamiento | Toda consulta filtra por `organization_id` de la sesión |
-| Auditoría | Append-only por trigger; escritura en la misma transacción |
+| Auditoría | Append-only por trigger, cadena SHA-256 y `audit verify` |
 | Cabeceras | `nosniff`, `DENY`, `no-referrer`, CSP restrictiva, `no-store` en `/v1/` |
 | Cuerpo | Límite de 256 KiB y timeout de 30 s |
 
@@ -242,8 +242,9 @@
 - **Un motor por despliegue:** el estado, el freeze y los comandos usan
   `dns.engine`; varias réplicas o motores siguen necesitando una instancia por
   motor.
-- **Sin cadena de hashes:** `audit_events` es append-only por trigger, pero no
-  tiene todavía cadena SHA-256 verificable.
+- **Verificación bajo demanda:** la cadena SHA-256 se comprueba con
+  `neodns-server audit verify`; `serve` no la recorre en cada arranque para no
+  añadir latencia. Un fallo de verificación no reescribe la cadena.
 - **Sin rotación de la clave de sesión:** cambiar `sessions.key` invalida todas
   las sesiones. No hay versionado de clave.
 - **Sin step-up:** NeoDNS no exige un segundo factor reciente para operaciones

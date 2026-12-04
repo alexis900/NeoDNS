@@ -12,6 +12,10 @@ Todas las versiones notables se documentan aquí. El formato sigue
   historial de comandos, reload/notify por zona, rollback, preview de
   `named.conf` con diff y validación en el agente, e historial de registros con
   restauración.
+- Cadena SHA-256 en `audit_events` con cabecera de cadena, backfill inicial y
+  comando `neodns-server audit verify`.
+- Uptime del motor calculado desde `boot time` cuando `rndc status` no imprime
+  `uptime:`.
 
 ### Fixed
 

@@ -24,7 +24,7 @@
   reconciliación de zonas.
 - [ ] Importación y exportación de zonas en formato BIND.
 - Estado de publicación por zona: `pending`, `applied`, `failed`.
-- Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
+- [x] Cadena de hashes SHA-256 de auditoría y comando `audit verify`.
 - [x] Paginación y búsqueda en zonas, registros y auditoría.
 - [x] Revalidación de sesión con UserInfo cada `sessions.revalidate_seconds`;
   un `401` revoca la sesión local.

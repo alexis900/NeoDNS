@@ -27,6 +27,9 @@ pub async fn pool() -> PgPool {
         .run(&pool)
         .await
         .expect("cannot migrate test database");
+    neodns_core::audit::ensure_chain(&pool)
+        .await
+        .expect("cannot ensure the audit chain");
     pool
 }
 

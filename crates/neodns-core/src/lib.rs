@@ -16,7 +16,7 @@ pub mod settings;
 pub mod snapshot;
 pub mod zones;
 
-pub use audit::{AuditEvent, AuditLog};
+pub use audit::{AuditEvent, AuditLog, AuditVerification, ensure_chain, verify};
 pub use dns::{
     RecordData, RecordType, ValidatedRecord, normalize_record_name, normalize_zone_name,
     validate_record,
