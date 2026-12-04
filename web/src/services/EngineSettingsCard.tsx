@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Alert,
+  Badge,
   Button,
   Card,
   FormActions,
@@ -9,7 +10,13 @@ import {
   TextField,
   useToast,
 } from '@neoui/react';
-import type { ApiClient, DnsSettings, DnsSettingsInput } from '../api/types.js';
+import type {
+  AgentCommand,
+  ApiClient,
+  DnsSettings,
+  DnsSettingsInput,
+  Preview,
+} from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 
@@ -26,9 +33,11 @@ function formatList(values: string[]): string {
 
 export function EngineSettingsCard({
   client,
+  permissions,
   onSessionExpired,
 }: {
   client: ApiClient;
+  permissions: string[];
   onSessionExpired: () => void;
 }) {
   const { t } = useI18n();
@@ -41,6 +50,12 @@ export function EngineSettingsCard({
   const [dnssec, setDnssec] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [validation, setValidation] = useState<AgentCommand | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const canControl = permissions.includes('neodns.publication.control');
 
   function apply(next: DnsSettings) {
     setSettings(next);
@@ -71,16 +86,20 @@ export function EngineSettingsCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
-  async function save() {
-    setSaving(true);
-    setError(null);
-    const input: DnsSettingsInput = {
+  function currentInput(): DnsSettingsInput {
+    return {
       forwarders: parseList(forwarders),
       recursion,
       dnssec_validation: dnssec,
       listen_addresses: parseList(listenAddresses),
       allow_transfer: parseList(allowTransfer),
     };
+  }
+
+  async function save() {
+    setSaving(true);
+    setError(null);
+    const input = currentInput();
     try {
       apply(await client.updateDnsSettings(input));
       notify({ tone: 'success', title: t('settings.saved') });
@@ -96,6 +115,40 @@ export function EngineSettingsCard({
       );
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function requestPreview(validateWithAgent: boolean) {
+    if (validateWithAgent) setValidating(true);
+    else setPreviewing(true);
+    setPreviewError(null);
+    setValidation(null);
+    try {
+      const next = await client.previewDnsSettings(currentInput(), {
+        validate_with_agent: validateWithAgent,
+      });
+      setPreview(next);
+      if (next.validation_command_id) {
+        let command = await client.getCommand(next.validation_command_id);
+        for (let attempt = 0; attempt < 20 && ['pending', 'running'].includes(command.state); attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1_500));
+          command = await client.getCommand(next.validation_command_id);
+        }
+        setValidation(command);
+      }
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      setPreviewError(
+        cause instanceof ApiRequestError && cause.status === 403
+          ? t('common.permissionDenied')
+          : t('settings.previewError'),
+      );
+    } finally {
+      setPreviewing(false);
+      setValidating(false);
     }
   }
 
@@ -144,7 +197,84 @@ export function EngineSettingsCard({
           <Button loading={saving} onClick={() => void save()} disabled={!settings}>
             {t('settings.save')}
           </Button>
+          <Button
+            variant="secondary"
+            loading={previewing}
+            disabled={!settings || validating}
+            onClick={() => void requestPreview(false)}
+          >
+            {t('settings.preview')}
+          </Button>
+          {canControl ? (
+            <Button
+              variant="tertiary"
+              loading={validating}
+              disabled={!settings || previewing}
+              onClick={() => void requestPreview(true)}
+            >
+              {t('settings.validate')}
+            </Button>
+          ) : null}
         </FormActions>
+
+        {previewError ? <Alert tone="error">{previewError}</Alert> : null}
+
+        {preview ? (
+          <Stack gap={3}>
+            <h3 className="neodns-account__heading">{t('settings.previewTitle')}</h3>
+            <Badge tone={preview.changed ? 'warning' : 'success'}>
+              {preview.changed ? t('settings.changed') : t('settings.unchanged')}
+            </Badge>
+            <p className="neodns-account__note">
+              {t('settings.previewZones', {
+                zones: preview.zones.length,
+                records: preview.zones.reduce((sum, zone) => sum + zone.records, 0),
+              })}
+            </p>
+            <Stack gap={1}>
+              {preview.checks.map((check) => (
+                <div key={check.name} className="neodns-actions">
+                  <Badge
+                    tone={
+                      check.status === 'ok'
+                        ? 'success'
+                        : check.status === 'warning'
+                          ? 'warning'
+                          : 'danger'
+                    }
+                  >
+                    {check.name}
+                  </Badge>
+                  <span className="neodns-account__note">{check.detail}</span>
+                </div>
+              ))}
+            </Stack>
+            {validation ? (
+              <Alert
+                tone={
+                  validation.state === 'done'
+                    ? 'success'
+                    : validation.state === 'failed'
+                      ? 'error'
+                      : 'info'
+                }
+                title={t('settings.validationState', { state: validation.state })}
+              >
+                {validation.result ?? t('settings.validationPending')}
+              </Alert>
+            ) : null}
+            <div className="neodns-diff" role="region" aria-label={t('settings.diff')}>
+              {preview.diff.map((line, index) => (
+                <div
+                  key={`${line.kind}-${index}`}
+                  className={`neodns-diff__line neodns-diff__line--${line.kind}`}
+                >
+                  {line.text === '' ? ' ' : line.text}
+                </div>
+              ))}
+            </div>
+          </Stack>
+        ) : null}
       </Stack>
     </Card>
   );

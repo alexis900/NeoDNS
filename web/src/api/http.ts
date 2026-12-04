@@ -1,10 +1,16 @@
 import type {
+  AgentCommand,
   ApiClient,
   Changelog,
+  CommandInput,
   DnsRecord,
   DnsSettings,
   DnsSettingsInput,
+  EngineStatus,
+  Preview,
+  PreviewRequest,
   RecordInput,
+  RecordRevision,
   RecordTypeInfo,
   RecordUpdate,
   Session,
@@ -122,8 +128,48 @@ export const httpClient: ApiClient = {
     });
   },
 
+  previewDnsSettings(
+    input: DnsSettingsInput,
+    request: Omit<PreviewRequest, 'settings'> = {},
+  ): Promise<Preview> {
+    return json<Preview>('/v1/dns/preview', {
+      method: 'POST',
+      body: JSON.stringify({ ...request, settings: input }),
+    });
+  },
+
   retryPublications(): Promise<void> {
     return empty('/v1/dns/publications/retry', { method: 'POST' });
+  },
+
+  getEngineStatus(): Promise<EngineStatus> {
+    return json<EngineStatus>('/v1/dns/engine/status');
+  },
+
+  freezeEngine(reason: string): Promise<void> {
+    return empty('/v1/dns/engine/freeze', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+
+  resumeEngine(): Promise<void> {
+    return empty('/v1/dns/engine/resume', { method: 'POST' });
+  },
+
+  listCommands(limit = 20): Promise<AgentCommand[]> {
+    return json<AgentCommand[]>(`/v1/dns/commands?limit=${limit}`);
+  },
+
+  getCommand(id: string): Promise<AgentCommand> {
+    return json<AgentCommand>(`/v1/dns/commands/${id}`);
+  },
+
+  enqueueCommand(input: CommandInput): Promise<{ id: string }> {
+    return json<{ id: string }>('/v1/dns/commands', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   },
 
   async logout(): Promise<string | null> {
@@ -141,14 +187,23 @@ export const httpClient: ApiClient = {
   createZone(input: ZoneInput): Promise<Zone> {
     return json<Zone>('/v1/zones', {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        name: input.name,
+        description: input.description,
+        default_ttl: input.default_ttl,
+      }),
     });
   },
 
   updateZone(id: string, input: ZoneInput): Promise<Zone> {
     return json<Zone>(`/v1/zones/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        name: input.name,
+        description: input.description,
+        default_ttl: input.default_ttl,
+        enabled: input.enabled ?? true,
+      }),
     });
   },
 
@@ -160,8 +215,16 @@ export const httpClient: ApiClient = {
     return json<RecordTypeInfo[]>('/v1/record-types');
   },
 
-  listRecords(zoneId: string): Promise<DnsRecord[]> {
-    return json<DnsRecord[]>(`/v1/zones/${zoneId}/records`);
+  listRecords(
+    zoneId: string,
+    params: { search?: string; limit?: number; offset?: number } = {},
+  ): Promise<DnsRecord[]> {
+    const query = new URLSearchParams();
+    if (params.search) query.set('search', params.search);
+    if (params.limit) query.set('limit', String(params.limit));
+    if (params.offset) query.set('offset', String(params.offset));
+    const suffix = query.toString() ? `?${query}` : '';
+    return json<DnsRecord[]>(`/v1/zones/${zoneId}/records${suffix}`);
   },
 
   createRecord(zoneId: string, input: RecordInput): Promise<DnsRecord> {
@@ -180,5 +243,24 @@ export const httpClient: ApiClient = {
 
   deleteRecord(id: string): Promise<void> {
     return empty(`/v1/records/${id}`, { method: 'DELETE' });
+  },
+
+  listRecordHistory(
+    zoneId: string,
+    params: { recordId?: string; limit?: number; offset?: number } = {},
+  ): Promise<RecordRevision[]> {
+    const query = new URLSearchParams();
+    if (params.recordId) query.set('record_id', params.recordId);
+    if (params.limit) query.set('limit', String(params.limit));
+    if (params.offset) query.set('offset', String(params.offset));
+    const suffix = query.toString() ? `?${query}` : '';
+    return json<RecordRevision[]>(`/v1/zones/${zoneId}/history${suffix}`);
+  },
+
+  restoreRecord(zoneId: string, revisionId: number): Promise<DnsRecord> {
+    return json<DnsRecord>(
+      `/v1/zones/${zoneId}/history/${revisionId}/restore`,
+      { method: 'POST' },
+    );
   },
 };

@@ -234,6 +234,7 @@ export function Workspace({
           client={client}
           zone={selected}
           canWrite={canWriteRecords}
+          canWriteZone={canWriteZones}
           onSessionExpired={onSessionExpired}
           onEditZone={() => openEditZone(selected)}
           onDeleteZone={() => setDeleteTarget(selected)}

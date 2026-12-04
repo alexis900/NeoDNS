@@ -89,6 +89,7 @@ export type Zone = {
   name: string;
   description: string;
   default_ttl: number;
+  enabled: boolean;
   organization: string;
   created_at: string;
   updated_at: string;
@@ -98,6 +99,7 @@ export type ZoneInput = {
   name: string;
   description: string;
   default_ttl: number;
+  enabled?: boolean;
 };
 
 export type RecordType = string;
@@ -144,15 +146,116 @@ export type ApiClient = {
   getServices(): Promise<ServicesStatus>;
   getDnsSettings(): Promise<DnsSettings>;
   updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings>;
+  previewDnsSettings(input: DnsSettingsInput, request?: Omit<PreviewRequest, 'settings'>): Promise<Preview>;
   retryPublications(): Promise<void>;
+  getEngineStatus(): Promise<EngineStatus>;
+  freezeEngine(reason: string): Promise<void>;
+  resumeEngine(): Promise<void>;
+  listCommands(limit?: number): Promise<AgentCommand[]>;
+  getCommand(id: string): Promise<AgentCommand>;
+  enqueueCommand(input: CommandInput): Promise<{ id: string }>;
   logout(): Promise<string | null>;
   listZones(search?: string): Promise<Zone[]>;
   createZone(input: ZoneInput): Promise<Zone>;
   updateZone(id: string, input: ZoneInput): Promise<Zone>;
   deleteZone(id: string): Promise<void>;
   listRecordTypes(): Promise<RecordTypeInfo[]>;
-  listRecords(zoneId: string): Promise<DnsRecord[]>;
+  listRecords(
+    zoneId: string,
+    params?: { search?: string; limit?: number; offset?: number },
+  ): Promise<DnsRecord[]>;
   createRecord(zoneId: string, input: RecordInput): Promise<DnsRecord>;
   updateRecord(id: string, input: RecordUpdate): Promise<DnsRecord>;
   deleteRecord(id: string): Promise<void>;
+  listRecordHistory(zoneId: string, params?: { recordId?: string; limit?: number; offset?: number }): Promise<RecordRevision[]>;
+  restoreRecord(zoneId: string, revisionId: number): Promise<DnsRecord>;
+};
+
+export type EngineZoneStatus = {
+  name: string;
+  desired_serial: number;
+  served_serial: number | null;
+  in_sync: boolean;
+};
+
+export type EngineStatus = {
+  engine: string;
+  agent_version: string | null;
+  last_seen_at: string | null;
+  status_updated_at: string | null;
+  version: string | null;
+  raw: string | null;
+  uptime_seconds: number | null;
+  last_reload_at: string | null;
+  frozen: boolean;
+  freeze_reason: string | null;
+  frozen_at: string | null;
+  zones: EngineZoneStatus[];
+};
+
+export type CommandKind = 'rollback' | 'reload' | 'notify' | 'validate';
+
+export type AgentCommand = {
+  id: string;
+  kind: CommandKind;
+  payload?: unknown;
+  state: 'pending' | 'running' | 'done' | 'failed';
+  created_at: string;
+  claimed_at: string | null;
+  completed_at: string | null;
+  result: string | null;
+};
+
+export type CommandInput = {
+  kind: CommandKind;
+  payload?: Record<string, unknown>;
+};
+
+export type PreviewBind = {
+  bind_zones_dir?: string;
+  bind_directory?: string;
+  primary_ns?: string;
+  admin_email?: string;
+  allow_query?: string[];
+  listen_on_v6?: boolean;
+};
+
+export type PreviewRequest = {
+  settings?: DnsSettingsInput;
+  bind?: PreviewBind;
+  include_zone_files?: boolean;
+  validate_with_agent?: boolean;
+};
+
+export type PreviewDiffLine = { kind: 'equal' | 'added' | 'removed'; text: string };
+export type PreviewCheck = { name: string; status: 'ok' | 'warning' | 'error'; detail: string };
+export type PreviewZone = { id: string; name: string; records: number; sha256: string };
+
+export type Preview = {
+  changed: boolean;
+  settings: DnsSettings;
+  zones: PreviewZone[];
+  named_conf: string;
+  current_named_conf: string;
+  diff: PreviewDiffLine[];
+  checks: PreviewCheck[];
+  zone_files?: Array<{ name: string; content: string }>;
+  validation_command_id?: string;
+};
+
+export type RecordChange = {
+  field: string;
+  before: string | null;
+  after: string | null;
+};
+
+export type RecordRevision = {
+  id: number;
+  record_id: string;
+  revision: number;
+  action: 'created' | 'updated' | 'deleted' | 'restored';
+  record: DnsRecord;
+  actor_email: string | null;
+  occurred_at: string;
+  changes: RecordChange[];
 };

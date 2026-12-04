@@ -41,7 +41,7 @@ de operación de esta línea siguen pendientes.
 - [x] Historial de versiones de registros con diff y restauración.
 - Notificaciones de cambios por correo o webhook.
 
-## 0.4 — Plano de control (actual)
+## 0.4 — Plano de control
 
 - [x] Preview de publicación con render, diff y validación opcional con
   `named-checkzone`/`named-checkconf` en el agente.
@@ -52,7 +52,13 @@ de operación de esta línea siguen pendientes.
 - [x] Zonas desactivables sin borrar registros.
 - [x] Historial de registros con diff y restauración.
 - [x] Paginación y búsqueda en zonas, registros y auditoría.
-- [ ] Consola del plano de control (estado, comandos, preview e historial).
+
+## 0.5 — Consola del plano de control (actual)
+
+- [x] Estado real del motor, freeze/resume, comandos e historial en Servicios.
+- [x] Preview del motor con diff y validación en el agente.
+- [x] Historial de registros con diff y restauración.
+- [x] Búsqueda y paginación de registros en la zona.
 
 ## 1.0 — Estable
 

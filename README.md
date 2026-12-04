@@ -46,6 +46,8 @@ NeoDNS publica zonas en BIND 9 mediante un snapshot versionado y un agente que e
 - Plano de control: preview con diff y validación en el agente, estado real del
   motor, freeze/resume, comandos de rollback/reload/notify y historial de
   registros con restauración.
+- Consola del plano de control: estado del motor, freeze/resume, comandos,
+  preview con diff, validación en el agente e historial con restauración.
 - Agente BIND con HTTPS obligatorio, reportes con reintento y timeout en
   `rndc`, `named-checkzone` y `named-checkconf`.
 - Publicación transaccional: releases versionados, validación completa antes de

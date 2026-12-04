@@ -18,6 +18,10 @@ let I18nProvider;
 let ThemeProvider;
 let AccountView;
 let Workspace;
+let EngineControlCard;
+let EngineSettingsCard;
+let RecordHistoryCard;
+let RecordsView;
 let ToastProvider;
 let es;
 let en;
@@ -36,6 +40,10 @@ before(async () => {
   ({ ThemeProvider } = await server.ssrLoadModule('./src/theme.tsx'));
   ({ AccountView } = await server.ssrLoadModule('./src/account/AccountView.tsx'));
   ({ Workspace } = await server.ssrLoadModule('./src/layout/Workspace.tsx'));
+  ({ EngineControlCard } = await server.ssrLoadModule('./src/services/EngineControlCard.tsx'));
+  ({ EngineSettingsCard } = await server.ssrLoadModule('./src/services/EngineSettingsCard.tsx'));
+  ({ RecordHistoryCard } = await server.ssrLoadModule('./src/zones/RecordHistoryCard.tsx'));
+  ({ RecordsView } = await server.ssrLoadModule('./src/zones/RecordsView.tsx'));
   ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
   ({ es } = await server.ssrLoadModule('./src/locales/es.ts'));
   ({ en } = await server.ssrLoadModule('./src/locales/en.ts'));
@@ -254,6 +262,7 @@ const zone = {
   name: 'homelab.arpa',
   description: 'Zona del homelab',
   default_ttl: 3600,
+  enabled: true,
   organization: 'homelab',
   created_at: '',
   updated_at: '',
@@ -326,5 +335,291 @@ describe('workspace', () => {
       });
       globalThis.IS_REACT_ACT_ENVIRONMENT = false;
     }
+  });
+});
+
+
+function withDom(callback) {
+  const dom = new JSDOM('<!doctype html><html lang="es"><body><div id="root"></div></body></html>', {
+    url: 'https://neodns.example/',
+  });
+  const previous = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: globalThis.navigator,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, 'navigator', {
+    value: dom.window.navigator,
+    configurable: true,
+    writable: true,
+  });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  return callback(dom).finally(() => {
+    dom.window.close();
+    globalThis.window = previous.window;
+    globalThis.document = previous.document;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: previous.navigator,
+      configurable: true,
+      writable: true,
+    });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  });
+}
+
+describe('control plane frontend', () => {
+  it('renders live engine status, serials and commands', async () => {
+    await withDom(async (dom) => {
+      const client = {
+        getEngineStatus: async () => ({
+          engine: 'bind',
+          agent_version: '0.4.0',
+          last_seen_at: '2026-12-03T10:00:00Z',
+          status_updated_at: '2026-12-03T10:00:00Z',
+          version: 'BIND 9.20.0',
+          raw: 'server is up and running',
+          uptime_seconds: 93784,
+          last_reload_at: '2026-12-03T09:00:00Z',
+          frozen: false,
+          freeze_reason: null,
+          frozen_at: null,
+          zones: [
+            {
+              name: 'homelab.arpa',
+              desired_serial: 10,
+              served_serial: 10,
+              in_sync: true,
+            },
+          ],
+        }),
+        listCommands: async () => [
+          {
+            id: 'cmd-1',
+            kind: 'reload',
+            state: 'done',
+            created_at: '2026-12-03T10:00:00Z',
+            claimed_at: null,
+            completed_at: null,
+            result: 'reload requested',
+          },
+        ],
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(EngineControlCard, {
+                client,
+                permissions: ['neodns.publication.read', 'neodns.publication.control'],
+                onSessionExpired: () => {},
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        const html = container.innerHTML;
+        assert.match(html, /Estado real del motor/);
+        assert.match(html, /1 \/ 1/);
+        assert.match(html, /reload requested/);
+        assert.match(html, /Recargar todo/);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  });
+
+  it('renders record history with the diff of each revision', async () => {
+    await withDom(async (dom) => {
+      const client = {
+        listRecordHistory: async () => [
+          {
+            id: 2,
+            record_id: 'rec-1',
+            revision: 2,
+            action: 'updated',
+            record: {
+              id: 'rec-1',
+              zone_id: 'zone-1',
+              name: 'www',
+              type: 'A',
+              ttl: null,
+              value: '192.0.2.2',
+              priority: null,
+              weight: null,
+              port: null,
+              created_at: '',
+              updated_at: '',
+            },
+            actor_email: 'tester@example',
+            occurred_at: '2026-12-03T10:00:00Z',
+            changes: [
+              { field: 'value', before: '192.0.2.1', after: '192.0.2.2' },
+            ],
+          },
+        ],
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(RecordHistoryCard, {
+                client,
+                zone,
+                canWrite: true,
+                onSessionExpired: () => {},
+                onRestored: () => {},
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        const html = container.innerHTML;
+        assert.match(html, /Historial de cambios/);
+        assert.match(html, /Actualizado/);
+        assert.match(html, /192\.0\.2\.1/);
+        assert.match(html, /192\.0\.2\.2/);
+        assert.match(html, /Restaurar/);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  });
+});
+
+
+describe('settings preview', () => {
+  it('renders the diff returned by the preview endpoint', async () => {
+    await withDom(async (dom) => {
+      const client = {
+        getDnsSettings: async () => ({
+          engine: 'bind',
+          forwarders: [],
+          recursion: false,
+          dnssec_validation: true,
+          listen_addresses: [],
+          allow_transfer: [],
+          updated_at: null,
+        }),
+        previewDnsSettings: async () => ({
+          changed: true,
+          settings: {
+            engine: 'bind',
+            forwarders: ['192.0.2.53'],
+            recursion: true,
+            dnssec_validation: true,
+            listen_addresses: [],
+            allow_transfer: [],
+            updated_at: null,
+          },
+          zones: [{ id: 'zone-1', name: 'homelab.arpa', records: 2, sha256: 'a'.repeat(64) }],
+          named_conf: 'options { recursion yes; };',
+          current_named_conf: 'options { recursion no; };',
+          diff: [
+            { kind: 'equal', text: 'options {' },
+            { kind: 'removed', text: '    recursion no;' },
+            { kind: 'added', text: '    recursion yes;' },
+          ],
+          checks: [
+            { name: 'bind_paths', status: 'ok', detail: 'rutas válidas' },
+            { name: 'named_checkconf', status: 'warning', detail: 'pendiente' },
+          ],
+        }),
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(EngineSettingsCard, {
+                client,
+                permissions: ['neodns.settings.read'],
+                onSessionExpired: () => {},
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        const button = [...container.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Previsualizar'),
+        );
+        assert.ok(button, 'preview button');
+        await act(async () => {
+          button.click();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        const html = container.innerHTML;
+        assert.match(html, /Plan de publicación/);
+        assert.match(html, /Cambios pendientes/);
+        assert.match(html, /recursion yes/);
+        assert.match(html, /1 zonas y 2 registros/);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  });
+});
+
+
+describe('zone enabled state', () => {
+  it('does not mark a zone as disabled when the field is absent', () => {
+    const legacyZone = { ...zone };
+    delete legacyZone.enabled;
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(RecordsView, {
+          client: fakeClient(),
+          zone: legacyZone,
+          canWrite: true,
+          canWriteZone: true,
+          onSessionExpired: () => {},
+          onEditZone: () => {},
+          onDeleteZone: () => {},
+        }),
+      ),
+    );
+    assert.doesNotMatch(html, /Zona desactivada/);
+  });
+
+  it('offers a reactivation action for a disabled zone', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(RecordsView, {
+          client: fakeClient(),
+          zone: { ...zone, enabled: false },
+          canWrite: true,
+          canWriteZone: true,
+          onSessionExpired: () => {},
+          onEditZone: () => {},
+          onDeleteZone: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /Zona desactivada/);
+    assert.match(html, /Reactivar zona/);
+  });
+
+  it('keeps zone editing disabled without zone.write', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(RecordsView, {
+          client: fakeClient(),
+          zone: { ...zone, enabled: false },
+          canWrite: true,
+          canWriteZone: false,
+          onSessionExpired: () => {},
+          onEditZone: () => {},
+          onDeleteZone: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /Reactivar zona/);
+    assert.match(html, /disabled/);
   });
 });
