@@ -33,7 +33,7 @@ pub(crate) async fn collect(publisher: &FilePublisher, agent: &AgentConfig) -> E
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         });
-        report.uptime_seconds = parse_uptime(&text);
+        report.uptime_seconds = parse_uptime(&text, Utc::now());
         report.last_reload_at = parse_last_configured(&text);
         report.raw = Some(truncate(&text, MAX_RAW));
     }
@@ -52,7 +52,20 @@ pub(crate) async fn collect(publisher: &FilePublisher, agent: &AgentConfig) -> E
     report
 }
 
-fn parse_uptime(text: &str) -> Option<u64> {
+fn parse_uptime(text: &str, now: DateTime<Utc>) -> Option<u64> {
+    if let Some(total) = parse_uptime_line(text) {
+        return Some(total);
+    }
+    let boot = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("boot time:"))?
+        .trim();
+    let boot = parse_timestamp(boot)?;
+    let seconds = now.signed_duration_since(boot).num_seconds();
+    u64::try_from(seconds).ok()
+}
+
+fn parse_uptime_line(text: &str) -> Option<u64> {
     let value = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("uptime:"))?
@@ -87,6 +100,10 @@ fn parse_last_configured(text: &str) -> Option<DateTime<Utc>> {
         .lines()
         .find_map(|line| line.trim().strip_prefix("last configured:"))?
         .trim();
+    parse_timestamp(value)
+}
+
+fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc2822(value)
         .ok()
         .map(|date| date.with_timezone(&Utc))
@@ -113,14 +130,28 @@ mod tests {
     #[test]
     fn parses_uptime_and_last_reload() {
         let text = "version: BIND 9.20.0\nuptime: 1 day 2 hours 3 minutes 4 seconds\nlast configured: Wed, 02 Dec 2026 12:34:56 GMT\n";
-        assert_eq!(parse_uptime(text), Some(93_784));
+        assert_eq!(parse_uptime(text, Utc::now()), Some(93_784));
         let last = parse_last_configured(text).expect("last configured");
         assert_eq!(last.to_rfc3339(), "2026-12-02T12:34:56+00:00");
     }
 
     #[test]
+    fn computes_uptime_from_boot_time_when_absent() {
+        let text = "version: BIND 9.20.0\nboot time: Wed, 02 Dec 2026 11:00:00 GMT\n";
+        let now = DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_uptime(text, now), Some(3_600));
+        assert_eq!(parse_uptime("version: BIND\n", now), None);
+        let before = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_uptime(text, before), None);
+    }
+
+    #[test]
     fn missing_status_fields_are_none() {
-        assert_eq!(parse_uptime("version: BIND\n"), None);
+        assert_eq!(parse_uptime("version: BIND\n", Utc::now()), None);
         assert_eq!(parse_last_configured("version: BIND\n"), None);
     }
 
