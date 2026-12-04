@@ -39,6 +39,7 @@ async fn run() -> Result<()> {
         "serve" => serve().await,
         "migrate" => migrate().await,
         "cleanup" => cleanup().await,
+        "audit" => audit_command().await,
         "keygen" => {
             keygen();
             Ok(())
@@ -51,7 +52,7 @@ async fn run() -> Result<()> {
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown command {other:?}; expected serve, migrate, cleanup, keygen or openapi"
+            "unknown command {other:?}; expected serve, migrate, cleanup, audit, keygen or openapi"
         ),
     }
 }
@@ -83,6 +84,9 @@ async fn serve() -> Result<()> {
     init_tracing(&config.logging.filter);
     let pool = connect(&config).await?;
     ensure_migrated(&pool).await?;
+    neodns_core::audit::ensure_chain(&pool)
+        .await
+        .context("cannot ensure the audit hash chain")?;
     let cipher =
         SecretCipher::new(&config.session_key()?).context("invalid session encryption key")?;
     let oidc = Arc::new(
@@ -160,8 +164,34 @@ async fn migrate() -> Result<()> {
     init_tracing(&config.logging.filter);
     let pool = connect(&config).await?;
     MIGRATOR.run(&pool).await.context("migration failed")?;
+    neodns_core::audit::ensure_chain(&pool)
+        .await
+        .context("cannot ensure the audit hash chain")?;
     tracing::info!("migrations applied");
     Ok(())
+}
+
+async fn audit_command() -> Result<()> {
+    let subcommand = std::env::args().nth(2).unwrap_or_default();
+    if subcommand != "verify" {
+        anyhow::bail!("usage: neodns-server audit verify");
+    }
+    let config = load_config()?;
+    let pool = connect(&config).await?;
+    ensure_migrated(&pool).await?;
+    let report = neodns_core::audit::verify(&pool)
+        .await
+        .context("cannot verify the audit chain")?;
+    if report.valid {
+        println!("audit chain valid: {} events", report.events);
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "audit chain INVALID at event {:?} after {} verified events",
+            report.first_invalid,
+            report.events
+        )
+    }
 }
 
 async fn ensure_migrated(pool: &sqlx::PgPool) -> Result<()> {

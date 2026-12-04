@@ -124,6 +124,20 @@ cargo run -p neodns-server -- cleanup
 Purga `login_requests` caducados y sesiones caducadas o revocadas con más de
 7 días. No purga auditoría. Programar a diario.
 
+## Auditoría
+
+```bash
+cargo run -p neodns-server -- audit verify
+# audit chain valid: N events
+```
+
+Recorre `audit_events` en orden, recalcula cada hash y comprueba la cabecera.
+Sale con código distinto de cero si detecta una fila alterada, borrada o
+reordenada. `migrate` rellena la cadena de una instalación anterior solo la
+primera vez; después no la reescribe. Si `audit verify` falla, no ejecutes
+`migrate` esperando repararlo: investiga la fila indicada y restaura desde una
+copia verificada.
+
 ## Publicación DNS
 
 ### Vista Servicios

@@ -309,4 +309,10 @@ DnsPublisher
 
 Cada escritura y cada login/logout inserta en `audit_events` dentro de la misma
 transacción que el cambio. La tabla tiene un trigger que rechaza `UPDATE` y
-`DELETE`. La cadena de hashes SHA-256 y la verificación offline llegan en 0.2.
+`DELETE`. Cada fila guarda `prev_hash` y `hash`: SHA-256 sobre el evento
+canónico y el hash anterior. La cabecera `audit_chain_head` serializa las
+inserciones y detecta truncaciones. `neodns-server audit verify` recorre la
+cadena y falla con código distinto de cero ante una alteración, un borrado o una
+reordenación. `migrate` rellena la cadena solo la primera vez, cuando la
+cabecera aún está a cero; una cadena ya inicializada nunca se reescribe
+automáticamente.
