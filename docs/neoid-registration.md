@@ -1,6 +1,6 @@
 # Registro en NeoID
 
-NeoDNS 0.2 no modifica NeoID. El alta de la aplicación, los permisos, los roles
+NeoDNS 0.5 no modifica NeoID. El alta de la aplicación, los permisos, los roles
 y el cliente OAuth se hace en NeoID siguiendo su consola y su documentación. El
 diseño de referencia vive en `NeoID/docs/applications/neodns.md`.
 
@@ -12,7 +12,7 @@ diseño de referencia vive en `NeoID/docs/applications/neodns.md`.
 | `name` | `NeoDNS` |
 | `organization` | `homelab` |
 | `access_policy` | `roles` |
-| `client_type` | `public` + PKCE |
+| `client_type` | `confidential` (`client_secret_basic`) con PKCE `S256` |
 | `client_id` | `neodns` |
 | `redirect_uri` | `https://neodns.example:8444/v1/auth/callback` |
 | `post_logout_redirect_uri` | `https://neodns.example:8444/` |
@@ -21,9 +21,10 @@ En desarrollo, usa `http://localhost:8081/v1/auth/callback` y
 `http://localhost:8081/` y arranca NeoID con un issuer HTTP local. No se admiten
 comodines ni coincidencias parciales.
 
-El despliegue LAN usa un cliente **público con PKCE obligatorio**: NeoDNS no
-guarda ningún secreto y el token endpoint acepta `client_id` sin secreto. Un
-cliente confidencial puede sustituirlo más adelante sin cambiar permisos.
+El backend guarda el secreto en `deploy/secrets/oidc_client_secret` (o
+`NEO_DNS_OIDC_CLIENT_SECRET_FILE`) y lo envía con `client_secret_basic`; PKCE
+sigue siendo obligatorio. Con `NEO_DNS_ENV=production`, NeoDNS se niega a
+arrancar sin secreto. Un cliente público solo sirve para desarrollo local.
 
 ## Scopes
 
@@ -44,6 +45,7 @@ neodns.settings.write
 neodns.services.read
 neodns.publication.read
 neodns.publication.retry
+neodns.publication.control
 neodns.admin
 ```
 
@@ -63,6 +65,7 @@ neodns.admin
 | `neodns.services.read` | Abrir la pestaña Servicios y su estado básico |
 | `neodns.publication.read` | Ver publicación, drift, agente y estado por zona |
 | `neodns.publication.retry` | Forzar la reaplicación del snapshot |
+| `neodns.publication.control` | Congelar, reanudar y controlar el agente |
 | `neodns.admin` | Administración avanzada |
 
 ## Roles de la organización
@@ -71,7 +74,7 @@ neodns.admin
 |---|---|
 | `neodns-viewer` | `zone.read`, `record.read`, `settings.read`, `services.read`, `publication.read` |
 | `neodns-editor` | viewer + `zone.write`, `record.write` |
-| `neodns-admin` | editor + `settings.write`, `publication.retry`, `admin` |
+| `neodns-admin` | editor + `settings.write`, `publication.retry`, `publication.control`, `admin` |
 
 Con `access_policy = roles`, solo un miembro con al menos uno de estos roles
 puede completar la autorización. Asigna los roles desde la consola de NeoID.
@@ -79,7 +82,7 @@ puede completar la autorización. Asigna los roles desde la consola de NeoID.
 ## Verificación
 
 1. `GET https://<neoid>/.well-known/openid-configuration` responde.
-2. El cliente `neodns` existe, está activo y es público con PKCE.
+2. El cliente `neodns` existe, está activo, es confidencial y tiene un secreto configurado; PKCE sigue siendo obligatorio.
 3. La redirect URI coincide carácter a carácter con `oidc.redirect_uri`.
 4. Los scopes del cliente incluyen `neoid.permissions` y todos los `neodns.*`
    que aparecen en `neodns.toml`.
@@ -95,10 +98,9 @@ despliegue; ambos deben coincidir con el certificado y con `public_url`.
 
 ## Rotación del secreto
 
-1. Genera un secreto nuevo en NeoID para el cliente.
-2. Actualiza `deploy/secrets/oidc_client_secret` o `NEO_DNS_OIDC_CLIENT_SECRET_FILE`.
-3. Reinicia NeoDNS.
-4. Revoca el secreto anterior en NeoID.
-
-Las sesiones existentes siguen siendo válidas hasta su caducidad o hasta que
-falle la renovación con el secreto anterior.
+NeoID 0.5 no permite rotar el secreto ni desactivar un cliente: solo se muestra
+una vez, al registrarlo. Rotar exige un cliente nuevo (por ejemplo `neodns-2`)
+con las mismas URIs y scopes, actualizar `oidc.client_id` y
+`oidc.client_secret_file` en NeoDNS y dejar de usar el anterior. Las sesiones
+existentes siguen siendo válidas hasta su caducidad o hasta que falle la
+renovación con el secreto anterior.
