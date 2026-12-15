@@ -279,6 +279,14 @@ async fn settings_revisions_are_listed_diffed_and_restored() {
         current.expect("current")["allow_query"],
         json!(["192.0.2.0/24"])
     );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+          WHERE action = 'dns.settings.restored' AND resource_id = 'bind'",
+    )
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert!(audited >= 1);
 
     let config = ApiConfig {
         snapshot_token: Some("test-snapshot-token".to_owned()),
