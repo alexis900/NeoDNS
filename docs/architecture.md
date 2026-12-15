@@ -41,6 +41,15 @@ auth_sessions
 login_requests
   state_hash (PK), nonce, verifier_ciphertext, verifier_nonce, created_at, expires_at
 
+dns_settings
+  engine (PK), forwarders, recursion, dnssec_validation, listen_addresses,
+  allow_transfer, allow_query, listen_on_v6, port, options_configured,
+  created_at, updated_at
+
+dns_settings_revisions
+  id, engine, action, restored_from -> dns_settings_revisions(id),
+  config, config_hash, actor_id, actor_email, created_at
+
 audit_events
   id, occurred_at, organization_id, organization_slug, actor_id, actor_email,
   action, resource_type, resource_id, details
@@ -150,12 +159,19 @@ Son dos decisiones distintas y tienen configuración distinta:
   `status_interval_seconds` la versión de BIND, la salida de `rndc status` y el
   serial de cada zona, además del uptime y el último `last configured`; el
   servidor compara el serial servido con el deseado.
+- **Historial de configuración** (`GET /v1/settings/dns/revisions`): cada
+  guardado de ajustes escribe una revisión inmutable con el JSON canónico y su
+  SHA-256. `GET .../{id}` devuelve el diff contra la configuración actual y
+  `POST .../{id}/restore` crea una revisión nueva con la configuración
+  seleccionada; no reescribe la historia. `options_configured` distingue una
+  instalación que aún usa el fallback de `agent.toml` de una que ya guardó los
+  ajustes desde la consola.
 - **Zonas desactivadas**: `zones.enabled = false` conserva registros e historial
   pero excluye la zona de todos los snapshots.
-- **Historial**: cada mutación de registro escribe una revisión inmutable en
-  `record_revisions`. La restauración recrea registros borrados con su id
-  original o actualiza los existentes, incrementa el serial y deja una revisión
-  `restored`.
+- **Historial de registros**: cada mutación de registro escribe una revisión
+  inmutable en `record_revisions`. La restauración recrea registros borrados con
+  su id original o actualiza los existentes, incrementa el serial y deja una
+  revisión `restored`.
 
 ## Permisos
 

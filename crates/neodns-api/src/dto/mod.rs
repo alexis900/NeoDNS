@@ -18,6 +18,9 @@ pub use records::{
     CreateRecordRequest, HistoryQuery, RecordChangeDto, RecordDto, RecordQuery, RecordRevisionDto,
     RecordTypeDto, UpdateRecordRequest, UpdateRecordTypeRequest, parse_record_type,
 };
-pub use settings::{SettingsDto, SettingsUpdateRequest};
+pub use settings::{
+    SettingsChangeDto, SettingsDto, SettingsRevisionDto, SettingsRevisionQuery,
+    SettingsRevisionSummaryDto, SettingsUpdateRequest,
+};
 pub use system::{AuditDto, AuditQuery};
 pub use zones::{CreateZoneRequest, UpdateZoneRequest, ZoneDto, ZoneQuery};

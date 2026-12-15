@@ -90,6 +90,28 @@ export type DnsSettingsInput = {
   port: number;
 };
 
+export type SettingsChange = {
+  field: string;
+  before: unknown;
+  after: unknown;
+};
+
+export type SettingsRevisionSummary = {
+  id: number;
+  engine: string;
+  action: 'created' | 'updated' | 'restored';
+  restored_from: number | null;
+  config_hash: string;
+  actor_id: string | null;
+  actor_email: string | null;
+  created_at: string;
+};
+
+export type SettingsRevision = SettingsRevisionSummary & {
+  config: DnsSettings;
+  changes: SettingsChange[];
+};
+
 export type Zone = {
   id: string;
   name: string;
@@ -152,6 +174,9 @@ export type ApiClient = {
   getServices(): Promise<ServicesStatus>;
   getDnsSettings(): Promise<DnsSettings>;
   updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings>;
+  listDnsSettingsRevisions(params?: { limit?: number; offset?: number }): Promise<SettingsRevisionSummary[]>;
+  getDnsSettingsRevision(id: number): Promise<SettingsRevision>;
+  restoreDnsSettingsRevision(id: number): Promise<DnsSettings>;
   previewDnsSettings(input: DnsSettingsInput, request?: Omit<PreviewRequest, 'settings'>): Promise<Preview>;
   retryPublications(): Promise<void>;
   getEngineStatus(): Promise<EngineStatus>;

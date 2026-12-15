@@ -1,7 +1,7 @@
 //! Engine settings request and response bodies.
 
 use chrono::{DateTime, Utc};
-use neodns_core::{EngineSettings, SettingsUpdate};
+use neodns_core::{EngineSettings, SettingsChange, SettingsRevision, SettingsUpdate};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -97,4 +97,95 @@ impl From<SettingsUpdateRequest> for SettingsUpdate {
             port: request.port,
         }
     }
+}
+
+/// One settings revision summary.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SettingsRevisionSummaryDto {
+    /// Revision row id.
+    pub id: i64,
+    /// Engine key.
+    pub engine: String,
+    /// `created`, `updated` or `restored`.
+    pub action: String,
+    /// Source revision for a restore.
+    pub restored_from: Option<i64>,
+    /// SHA-256 of the canonical config.
+    pub config_hash: String,
+    /// Actor subject.
+    pub actor_id: Option<uuid::Uuid>,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// When the revision was created.
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<SettingsRevision> for SettingsRevisionSummaryDto {
+    fn from(revision: SettingsRevision) -> Self {
+        Self {
+            id: revision.id,
+            engine: revision.engine,
+            action: revision.action,
+            restored_from: revision.restored_from,
+            config_hash: revision.config_hash,
+            actor_id: revision.actor_id,
+            actor_email: revision.actor_email,
+            created_at: revision.created_at,
+        }
+    }
+}
+
+/// One changed setting.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SettingsChangeDto {
+    /// Field name.
+    pub field: String,
+    /// Value before the change.
+    pub before: serde_json::Value,
+    /// Value after the change.
+    pub after: serde_json::Value,
+}
+
+impl From<SettingsChange> for SettingsChangeDto {
+    fn from(change: SettingsChange) -> Self {
+        Self {
+            field: change.field,
+            before: change.before,
+            after: change.after,
+        }
+    }
+}
+
+/// Full settings revision with the diff against the current settings.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SettingsRevisionDto {
+    /// Revision row id.
+    pub id: i64,
+    /// Engine key.
+    pub engine: String,
+    /// `created`, `updated` or `restored`.
+    pub action: String,
+    /// Source revision for a restore.
+    pub restored_from: Option<i64>,
+    /// Full settings snapshot.
+    pub config: SettingsDto,
+    /// SHA-256 of the canonical config.
+    pub config_hash: String,
+    /// Actor subject.
+    pub actor_id: Option<uuid::Uuid>,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// When the revision was created.
+    pub created_at: DateTime<Utc>,
+    /// Changes that restoring this revision would apply.
+    pub changes: Vec<SettingsChangeDto>,
+}
+
+/// Query for the settings revision list.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct SettingsRevisionQuery {
+    /// Maximum number of revisions (1-200).
+    pub limit: Option<i64>,
+    /// Offset for pagination.
+    pub offset: Option<i64>,
 }

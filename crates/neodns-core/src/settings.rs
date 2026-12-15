@@ -9,7 +9,8 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgPool, Row};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::audit::{self, AuditEvent};
 use crate::error::{DomainError, Result};
@@ -79,6 +80,41 @@ impl EngineSettings {
 }
 
 /// Input for updating settings.
+/// One immutable engine settings revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsRevision {
+    /// Revision row id.
+    pub id: i64,
+    /// Engine key.
+    pub engine: String,
+    /// `created`, `updated` or `restored`.
+    pub action: String,
+    /// Source revision for a restore.
+    pub restored_from: Option<i64>,
+    /// Full settings snapshot.
+    pub config: EngineSettings,
+    /// SHA-256 of the canonical config.
+    pub config_hash: String,
+    /// Actor subject.
+    pub actor_id: Option<uuid::Uuid>,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// When the revision was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One changed engine setting between two revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsChange {
+    /// Field name.
+    pub field: String,
+    /// Value before the change.
+    pub before: serde_json::Value,
+    /// Value after the change.
+    pub after: serde_json::Value,
+}
+
+/// Input for updating settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettingsUpdate {
     /// Upstream resolvers.
@@ -141,29 +177,10 @@ impl SettingsService {
         .bind(engine)
         .fetch_optional(&self.pool)
         .await?;
-        row.map_or_else(
-            || Ok(EngineSettings::defaults(engine)),
-            |row| {
-                let options_configured: bool = row.try_get("options_configured")?;
-                Ok(EngineSettings {
-                    engine: row.try_get("engine")?,
-                    forwarders: row.try_get("forwarders")?,
-                    recursion: row.try_get("recursion")?,
-                    dnssec_validation: row.try_get("dnssec_validation")?,
-                    listen_addresses: row.try_get("listen_addresses")?,
-                    allow_transfer: row.try_get("allow_transfer")?,
-                    allow_query: row.try_get("allow_query")?,
-                    listen_on_v6: row.try_get("listen_on_v6")?,
-                    port: row
-                        .try_get::<i32, _>("port")
-                        .ok()
-                        .and_then(|value| u16::try_from(value).ok())
-                        .unwrap_or(DEFAULT_PORT),
-                    schema_version: options_configured.then_some(SETTINGS_SCHEMA_VERSION),
-                    updated_at: row.try_get("updated_at")?,
-                })
-            },
-        )
+        match row {
+            Some(row) => settings_from_row(&row),
+            None => Ok(EngineSettings::defaults(engine)),
+        }
     }
 
     /// Validates settings without storing them.
@@ -215,80 +232,345 @@ impl SettingsService {
     ) -> Result<EngineSettings> {
         let validated = Self::validate(engine, input)?;
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            "INSERT INTO dns_settings (
-                engine, forwarders, recursion, dnssec_validation,
-                listen_addresses, allow_transfer, allow_query,
-                listen_on_v6, port, options_configured, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now(), now())
-             ON CONFLICT (engine) DO UPDATE
-                SET forwarders = EXCLUDED.forwarders,
-                    recursion = EXCLUDED.recursion,
-                    dnssec_validation = EXCLUDED.dnssec_validation,
-                    listen_addresses = EXCLUDED.listen_addresses,
-                    allow_transfer = EXCLUDED.allow_transfer,
-                    allow_query = EXCLUDED.allow_query,
-                    listen_on_v6 = EXCLUDED.listen_on_v6,
-                    port = EXCLUDED.port,
-                    options_configured = true,
-                    updated_at = now()
-             RETURNING engine, forwarders, recursion, dnssec_validation,
-                       listen_addresses, allow_transfer, allow_query,
-                       listen_on_v6, port, updated_at",
-        )
-        .bind(engine)
-        .bind(&validated.forwarders)
-        .bind(validated.recursion)
-        .bind(validated.dnssec_validation)
-        .bind(&validated.listen_addresses)
-        .bind(&validated.allow_transfer)
-        .bind(&validated.allow_query)
-        .bind(validated.listen_on_v6)
-        .bind(i32::from(validated.port))
-        .fetch_one(&mut *tx)
-        .await?;
-        let settings = EngineSettings {
-            engine: row.try_get("engine")?,
-            forwarders: row.try_get("forwarders")?,
-            recursion: row.try_get("recursion")?,
-            dnssec_validation: row.try_get("dnssec_validation")?,
-            listen_addresses: row.try_get("listen_addresses")?,
-            allow_transfer: row.try_get("allow_transfer")?,
-            allow_query: row.try_get("allow_query")?,
-            listen_on_v6: row.try_get("listen_on_v6")?,
-            port: row
-                .try_get::<i32, _>("port")
-                .ok()
-                .and_then(|value| u16::try_from(value).ok())
-                .unwrap_or(DEFAULT_PORT),
-            schema_version: Some(SETTINGS_SCHEMA_VERSION),
-            updated_at: row.try_get("updated_at")?,
+        let action = if settings_revisions_exist(&mut tx, engine).await? {
+            "updated"
+        } else {
+            "created"
         };
-        audit::insert(
+        let settings = write_settings(
             &mut tx,
-            &AuditEvent::now(
-                organization_id,
-                organization_slug,
-                "dns.settings.updated",
-                "dns_settings",
-                Some(engine.to_owned()),
-            )
-            .with_actor(actor.id, actor.email.clone())
-            .with_details(json!({
-                "forwarders": settings.forwarders,
-                "recursion": settings.recursion,
-                "dnssec_validation": settings.dnssec_validation,
-                "listen_addresses": settings.listen_addresses,
-                "allow_transfer": settings.allow_transfer,
-                "allow_query": settings.allow_query,
-                "listen_on_v6": settings.listen_on_v6,
-                "port": settings.port,
-            })),
+            engine,
+            &validated,
+            action,
+            None,
+            organization_id,
+            organization_slug,
+            actor,
         )
         .await?;
         tx.commit().await?;
         Ok(settings)
     }
+
+    /// Restores one settings revision as a new revision.
+    pub async fn restore(
+        &self,
+        engine: &str,
+        revision_id: i64,
+        organization_id: uuid::Uuid,
+        organization_slug: &str,
+        actor: &Actor,
+    ) -> Result<EngineSettings> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT config
+               FROM dns_settings_revisions
+              WHERE id = $1 AND engine = $2
+              FOR UPDATE",
+        )
+        .bind(revision_id)
+        .bind(engine)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+        let config: serde_json::Value = row.try_get("config")?;
+        let previous: EngineSettings = serde_json::from_value(config)
+            .map_err(|_| DomainError::validation("stored settings revision is invalid"))?;
+        let update = SettingsUpdate {
+            forwarders: previous.forwarders,
+            recursion: previous.recursion,
+            dnssec_validation: previous.dnssec_validation,
+            listen_addresses: previous.listen_addresses,
+            allow_transfer: previous.allow_transfer,
+            allow_query: Some(previous.allow_query),
+            listen_on_v6: previous.listen_on_v6,
+            port: previous.port,
+        };
+        let validated = Self::validate(engine, &update)?;
+        let settings = write_settings(
+            &mut tx,
+            engine,
+            &validated,
+            "restored",
+            Some(revision_id),
+            organization_id,
+            organization_slug,
+            actor,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(settings)
+    }
+
+    /// Lists settings revisions, newest first.
+    pub async fn revisions(
+        &self,
+        engine: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SettingsRevision>> {
+        let rows = sqlx::query(
+            "SELECT id, engine, action, restored_from, config, config_hash,
+                    actor_id, actor_email, created_at
+               FROM dns_settings_revisions
+              WHERE engine = $1
+              ORDER BY created_at DESC, id DESC
+              LIMIT $2 OFFSET $3",
+        )
+        .bind(engine)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.clamp(0, 1_000_000))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(revision_from_row).collect()
+    }
+
+    /// Loads one settings revision.
+    pub async fn revision(
+        &self,
+        engine: &str,
+        revision_id: i64,
+    ) -> Result<Option<SettingsRevision>> {
+        let row = sqlx::query(
+            "SELECT id, engine, action, restored_from, config, config_hash,
+                    actor_id, actor_email, created_at
+               FROM dns_settings_revisions
+              WHERE id = $1 AND engine = $2",
+        )
+        .bind(revision_id)
+        .bind(engine)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(revision_from_row).transpose()
+    }
+}
+
+async fn settings_revisions_exist(
+    tx: &mut Transaction<'_, Postgres>,
+    engine: &str,
+) -> Result<bool> {
+    let exists = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM dns_settings_revisions WHERE engine = $1)",
+    )
+    .bind(engine)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_settings(
+    tx: &mut Transaction<'_, Postgres>,
+    engine: &str,
+    settings: &EngineSettings,
+    action: &str,
+    restored_from: Option<i64>,
+    organization_id: uuid::Uuid,
+    organization_slug: &str,
+    actor: &Actor,
+) -> Result<EngineSettings> {
+    let row = sqlx::query(
+        "INSERT INTO dns_settings (
+            engine, forwarders, recursion, dnssec_validation,
+            listen_addresses, allow_transfer, allow_query,
+            listen_on_v6, port, options_configured, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now(), now())
+         ON CONFLICT (engine) DO UPDATE
+            SET forwarders = EXCLUDED.forwarders,
+                recursion = EXCLUDED.recursion,
+                dnssec_validation = EXCLUDED.dnssec_validation,
+                listen_addresses = EXCLUDED.listen_addresses,
+                allow_transfer = EXCLUDED.allow_transfer,
+                allow_query = EXCLUDED.allow_query,
+                listen_on_v6 = EXCLUDED.listen_on_v6,
+                port = EXCLUDED.port,
+                options_configured = true,
+                updated_at = now()
+         RETURNING engine, forwarders, recursion, dnssec_validation,
+                   listen_addresses, allow_transfer, allow_query,
+                   listen_on_v6, port, options_configured, updated_at",
+    )
+    .bind(engine)
+    .bind(&settings.forwarders)
+    .bind(settings.recursion)
+    .bind(settings.dnssec_validation)
+    .bind(&settings.listen_addresses)
+    .bind(&settings.allow_transfer)
+    .bind(&settings.allow_query)
+    .bind(settings.listen_on_v6)
+    .bind(i32::from(settings.port))
+    .fetch_one(&mut **tx)
+    .await?;
+    let stored = settings_from_row(&row)?;
+    insert_revision(tx, engine, action, restored_from, &stored, actor).await?;
+
+    let audit_action = if action == "restored" {
+        "dns.settings.restored"
+    } else {
+        "dns.settings.updated"
+    };
+    let details = match restored_from {
+        Some(revision_id) => json!({
+            "forwarders": stored.forwarders,
+            "recursion": stored.recursion,
+            "dnssec_validation": stored.dnssec_validation,
+            "listen_addresses": stored.listen_addresses,
+            "allow_transfer": stored.allow_transfer,
+            "allow_query": stored.allow_query,
+            "listen_on_v6": stored.listen_on_v6,
+            "port": stored.port,
+            "revision_id": revision_id,
+        }),
+        None => json!({
+            "forwarders": stored.forwarders,
+            "recursion": stored.recursion,
+            "dnssec_validation": stored.dnssec_validation,
+            "listen_addresses": stored.listen_addresses,
+            "allow_transfer": stored.allow_transfer,
+            "allow_query": stored.allow_query,
+            "listen_on_v6": stored.listen_on_v6,
+            "port": stored.port,
+        }),
+    };
+    audit::insert(
+        tx,
+        &AuditEvent::now(
+            organization_id,
+            organization_slug,
+            audit_action,
+            "dns_settings",
+            Some(engine.to_owned()),
+        )
+        .with_actor(actor.id, actor.email.clone())
+        .with_details(details),
+    )
+    .await?;
+    Ok(stored)
+}
+
+async fn insert_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    engine: &str,
+    action: &str,
+    restored_from: Option<i64>,
+    settings: &EngineSettings,
+    actor: &Actor,
+) -> Result<()> {
+    let (config, config_hash) = revision_json(settings)?;
+    sqlx::query(
+        "INSERT INTO dns_settings_revisions (
+            engine, action, restored_from, config, config_hash, actor_id, actor_email
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(engine)
+    .bind(action)
+    .bind(restored_from)
+    .bind(config)
+    .bind(config_hash)
+    .bind(actor.id)
+    .bind(&actor.email)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+fn revision_json(settings: &EngineSettings) -> Result<(serde_json::Value, String)> {
+    let mut canonical = settings.clone();
+    canonical.updated_at = None;
+    canonical.schema_version = Some(SETTINGS_SCHEMA_VERSION);
+    let config = serde_json::to_value(&canonical)
+        .map_err(|error| DomainError::validation(format!("cannot serialize settings: {error}")))?;
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|error| DomainError::validation(format!("cannot serialize settings: {error}")))?;
+    Ok((config, hex::encode(Sha256::digest(bytes))))
+}
+
+fn settings_from_row(row: &sqlx::postgres::PgRow) -> Result<EngineSettings> {
+    let options_configured: bool = row.try_get("options_configured")?;
+    Ok(EngineSettings {
+        engine: row.try_get("engine")?,
+        forwarders: row.try_get("forwarders")?,
+        recursion: row.try_get("recursion")?,
+        dnssec_validation: row.try_get("dnssec_validation")?,
+        listen_addresses: row.try_get("listen_addresses")?,
+        allow_transfer: row.try_get("allow_transfer")?,
+        allow_query: row.try_get("allow_query")?,
+        listen_on_v6: row.try_get("listen_on_v6")?,
+        port: row
+            .try_get::<i32, _>("port")
+            .ok()
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(DEFAULT_PORT),
+        schema_version: options_configured.then_some(SETTINGS_SCHEMA_VERSION),
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn revision_from_row(row: &sqlx::postgres::PgRow) -> Result<SettingsRevision> {
+    let config: serde_json::Value = row.try_get("config")?;
+    let config: EngineSettings = serde_json::from_value(config)
+        .map_err(|_| DomainError::validation("stored settings revision is invalid"))?;
+    Ok(SettingsRevision {
+        id: row.try_get("id")?,
+        engine: row.try_get("engine")?,
+        action: row.try_get("action")?,
+        restored_from: row.try_get("restored_from")?,
+        config,
+        config_hash: row.try_get("config_hash")?,
+        actor_id: row.try_get("actor_id")?,
+        actor_email: row.try_get("actor_email")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Returns the fields that differ between two engine settings snapshots.
+#[must_use]
+pub fn settings_changes(before: &EngineSettings, after: &EngineSettings) -> Vec<SettingsChange> {
+    let fields = [
+        (
+            "forwarders",
+            json!(&before.forwarders),
+            json!(&after.forwarders),
+        ),
+        ("recursion", json!(before.recursion), json!(after.recursion)),
+        (
+            "dnssec_validation",
+            json!(before.dnssec_validation),
+            json!(after.dnssec_validation),
+        ),
+        (
+            "listen_addresses",
+            json!(&before.listen_addresses),
+            json!(&after.listen_addresses),
+        ),
+        (
+            "allow_transfer",
+            json!(&before.allow_transfer),
+            json!(&after.allow_transfer),
+        ),
+        (
+            "allow_query",
+            json!(&before.allow_query),
+            json!(&after.allow_query),
+        ),
+        (
+            "listen_on_v6",
+            json!(before.listen_on_v6),
+            json!(after.listen_on_v6),
+        ),
+        ("port", json!(before.port), json!(after.port)),
+    ];
+    let mut changes = Vec::new();
+    for (field, before, after) in fields {
+        if before != after {
+            changes.push(SettingsChange {
+                field: field.to_owned(),
+                before,
+                after,
+            });
+        }
+    }
+    changes
 }
 
 fn normalize_list(

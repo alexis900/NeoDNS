@@ -186,6 +186,12 @@ siguen mandando hasta que se guarde la configuración desde la consola. A partir
 de ese guardado, el snapshot es la fuente de verdad y el agente solo usa
 `agent.toml` como fallback para snapshots anteriores a 0.6.
 
+Cada guardado crea una revisión inmutable en `dns_settings_revisions`. La
+tarjeta **Historial de configuración** permite ver el diff contra la
+configuración actual y restaurar una revisión; restaurar crea una revisión
+nueva y no reescribe las anteriores. Solo la organización de control puede
+listar, leer o restaurar este historial.
+
 El agente escribe el bloque `options` y todas las zonas en un único
 `current.conf` versionado y lo valida con `named-checkconf` antes de activarlo.
 BIND solo incluye el conmutador:

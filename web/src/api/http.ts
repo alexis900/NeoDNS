@@ -15,6 +15,8 @@ import type {
   RecordUpdate,
   Session,
   ServicesStatus,
+  SettingsRevision,
+  SettingsRevisionSummary,
   SystemInfo,
   Zone,
   ZoneInput,
@@ -125,6 +127,25 @@ export const httpClient: ApiClient = {
     return json<DnsSettings>('/v1/settings/dns', {
       method: 'PUT',
       body: JSON.stringify(input),
+    });
+  },
+
+  listDnsSettingsRevisions(params: { limit?: number; offset?: number } = {}): Promise<SettingsRevisionSummary[]> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    const encoded = query.toString();
+    const suffix = encoded.length > 0 ? `?${encoded}` : '';
+    return json<SettingsRevisionSummary[]>(`/v1/settings/dns/revisions${suffix}`);
+  },
+
+  getDnsSettingsRevision(id: number): Promise<SettingsRevision> {
+    return json<SettingsRevision>(`/v1/settings/dns/revisions/${id}`);
+  },
+
+  restoreDnsSettingsRevision(id: number): Promise<DnsSettings> {
+    return json<DnsSettings>(`/v1/settings/dns/revisions/${id}/restore`, {
+      method: 'POST',
     });
   },
 
