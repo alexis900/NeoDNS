@@ -683,6 +683,22 @@ mod tests {
     }
 
     #[test]
+    fn settings_changes_reports_only_changed_fields() {
+        let before = EngineSettings::defaults("bind");
+        assert!(settings_changes(&before, &before).is_empty());
+
+        let mut after = before.clone();
+        after.allow_query = vec!["192.0.2.0/24".to_owned()];
+        after.listen_on_v6 = true;
+        after.port = 5353;
+        let changes = settings_changes(&before, &after);
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().any(|change| change.field == "allow_query"));
+        assert!(changes.iter().any(|change| change.field == "listen_on_v6"));
+        assert!(changes.iter().any(|change| change.field == "port"));
+    }
+
+    #[test]
     fn validates_forwarders_and_networks() {
         assert!(valid_endpoint("1.1.1.1"));
         assert!(valid_endpoint("2606:4700:4700::1111"));
