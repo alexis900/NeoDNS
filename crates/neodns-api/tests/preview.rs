@@ -5,6 +5,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{ALL, control_harness, harness};
 use serde_json::json;
+use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
@@ -67,6 +68,7 @@ async fn preview_renders_the_plan_without_writing() {
     let body = body.expect("preview body");
     assert_eq!(body["changed"], true);
     assert_eq!(body["settings"]["recursion"], proposed_recursion);
+    assert_eq!(body["settings"]["allow_query"], json!(["192.0.2.0/24"]));
     let zones = body["zones"].as_array().unwrap();
     assert!(zones.iter().any(|zone| zone["name"] == "preview.arpa"));
     assert!(zones.iter().any(|zone| zone["name"] == "ignored.arpa"));
@@ -144,6 +146,7 @@ async fn preview_rejects_unsafe_bind_options() {
         json!({ "admin_email": "hostmaster; zone \"x\"" }),
         json!({ "release": "../escape" }),
         json!({ "allow_query": ["any; }; zone \"x\""] }),
+        json!({ "port": 0 }),
         json!({ "bind_zones_dir": "/srv/\"escape" }),
     ] {
         let (status, body) = harness
@@ -218,4 +221,46 @@ async fn preview_can_request_agent_validation() {
     assert_eq!(command["state"], "done");
     assert_eq!(command["result"], "named-checkconf accepted 1 zone");
     assert!(command.get("payload").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn preview_validation_uses_the_proposed_settings() {
+    let admin = control_harness(ALL).await;
+    sqlx::query("DELETE FROM dns_agent_commands")
+        .execute(&admin.pool)
+        .await
+        .unwrap();
+    let (status, body) = admin
+        .call(
+            "POST",
+            "/v1/dns/preview",
+            true,
+            Some(json!({
+                "settings": {
+                    "allow_query": ["192.0.2.0/24"],
+                    "listen_on_v6": true,
+                    "port": 5353
+                },
+                "validate_with_agent": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let id = body.expect("preview")["validation_command_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let payload: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM dns_agent_commands WHERE id = $1")
+            .bind(Uuid::parse_str(&id).unwrap())
+            .fetch_one(&admin.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        payload["snapshot"]["settings"]["allow_query"],
+        json!(["192.0.2.0/24"])
+    );
+    assert_eq!(payload["snapshot"]["settings"]["listen_on_v6"], true);
+    assert_eq!(payload["snapshot"]["settings"]["port"], 5353);
 }

@@ -46,6 +46,9 @@ export function EngineSettingsCard({
   const [forwarders, setForwarders] = useState('');
   const [listenAddresses, setListenAddresses] = useState('');
   const [allowTransfer, setAllowTransfer] = useState('');
+  const [allowQuery, setAllowQuery] = useState('');
+  const [listenOnV6, setListenOnV6] = useState(false);
+  const [port, setPort] = useState('53');
   const [recursion, setRecursion] = useState(false);
   const [dnssec, setDnssec] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -62,6 +65,9 @@ export function EngineSettingsCard({
     setForwarders(formatList(next.forwarders));
     setListenAddresses(formatList(next.listen_addresses));
     setAllowTransfer(formatList(next.allow_transfer));
+    setAllowQuery(formatList(next.allow_query ?? ['any']));
+    setListenOnV6(next.listen_on_v6 ?? false);
+    setPort(String(next.port ?? 53));
     setRecursion(next.recursion);
     setDnssec(next.dnssec_validation);
   }
@@ -93,6 +99,9 @@ export function EngineSettingsCard({
       dnssec_validation: dnssec,
       listen_addresses: parseList(listenAddresses),
       allow_transfer: parseList(allowTransfer),
+      allow_query: parseList(allowQuery),
+      listen_on_v6: listenOnV6,
+      port: Number.parseInt(port, 10) || 0,
     };
   }
 
@@ -185,6 +194,28 @@ export function EngineSettingsCard({
           placeholder="192.0.2.53"
           value={listenAddresses}
           onChange={(event) => setListenAddresses(event.target.value)}
+        />
+        <TextField
+          label={t('settings.allowQuery')}
+          hint={t('settings.allowQueryHint')}
+          placeholder="any"
+          value={allowQuery}
+          onChange={(event) => setAllowQuery(event.target.value)}
+        />
+        <Switch
+          label={t('settings.listenOnV6')}
+          hint={t('settings.listenOnV6Hint')}
+          checked={listenOnV6}
+          onCheckedChange={setListenOnV6}
+        />
+        <TextField
+          label={t('settings.port')}
+          hint={t('settings.portHint')}
+          type="number"
+          min={1}
+          max={65535}
+          value={port}
+          onChange={(event) => setPort(event.target.value)}
         />
         <TextField
           label={t('settings.transfer')}

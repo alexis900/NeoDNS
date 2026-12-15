@@ -175,7 +175,16 @@ La tarjeta **Configuración del motor DNS** publica estos ajustes en el snapshot
 - **Recursión**: por defecto, desactivada.
 - **Validación DNSSEC**: activa por defecto.
 - **Direcciones de escucha**: vacío usa el valor por defecto del motor.
+- **ACL de consulta**: IP, CIDR o palabras clave (`any`, `localhost`, `none`);
+  vacío deniega todas.
+- **Escuchar en IPv6**: desactivado por defecto.
+- **Puerto**: puerto UDP/TCP del motor; 53 por defecto.
 - **Transferencia de zona**: IP o CIDR; vacío deniega todas.
+
+En una instalación existente, `allow_query` y `listen_on_v6` de `agent.toml`
+siguen mandando hasta que se guarde la configuración desde la consola. A partir
+de ese guardado, el snapshot es la fuente de verdad y el agente solo usa
+`agent.toml` como fallback para snapshots anteriores a 0.6.
 
 El agente escribe el bloque `options` y todas las zonas en un único
 `current.conf` versionado y lo valida con `named-checkconf` antes de activarlo.

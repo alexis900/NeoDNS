@@ -2505,11 +2505,14 @@
             "description": "Admin mailbox used in synthetic SOA records."
           },
           "allow_query": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "string"
             },
-            "description": "`allow-query` ACL entries."
+            "description": "Deprecated: `allow-query` ACL entries. Use `settings.allow_query`."
           },
           "bind_directory": {
             "type": "string",
@@ -2520,8 +2523,20 @@
             "description": "Directory where BIND reads releases, without a trailing slash."
           },
           "listen_on_v6": {
-            "type": "boolean",
-            "description": "Whether BIND listens on IPv6."
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Deprecated: whether BIND listens on IPv6. Use `settings.listen_on_v6`."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Deprecated: listening port. Use `settings.port`.",
+            "minimum": 0
           },
           "primary_ns": {
             "type": "string",
@@ -3204,9 +3219,19 @@
           "recursion",
           "dnssec_validation",
           "listen_addresses",
-          "allow_transfer"
+          "allow_transfer",
+          "allow_query",
+          "listen_on_v6",
+          "port"
         ],
         "properties": {
+          "allow_query": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Query ACL entries. Empty means queries are denied."
+          },
           "allow_transfer": {
             "type": "array",
             "items": {
@@ -3236,6 +3261,16 @@
             },
             "description": "Listen addresses."
           },
+          "listen_on_v6": {
+            "type": "boolean",
+            "description": "Whether BIND listens on IPv6."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "UDP/TCP listening port.",
+            "minimum": 0
+          },
           "recursion": {
             "type": "boolean",
             "description": "Whether recursion is enabled."
@@ -3254,6 +3289,16 @@
         "type": "object",
         "description": "Settings update body.",
         "properties": {
+          "allow_query": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Query ACL. Omit for `any`; send `[]` to deny all queries."
+          },
           "allow_transfer": {
             "type": "array",
             "items": {
@@ -3278,6 +3323,16 @@
               "type": "string"
             },
             "description": "Listen addresses."
+          },
+          "listen_on_v6": {
+            "type": "boolean",
+            "description": "Whether BIND listens on IPv6."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "UDP/TCP listening port.",
+            "minimum": 0
           },
           "recursion": {
             "type": "boolean",

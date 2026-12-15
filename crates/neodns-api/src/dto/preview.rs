@@ -20,12 +20,15 @@ pub struct PreviewBind {
     /// Admin mailbox used in synthetic SOA records.
     #[serde(default = "default_admin_email")]
     pub admin_email: String,
-    /// `allow-query` ACL entries.
-    #[serde(default = "default_allow_query")]
-    pub allow_query: Vec<String>,
-    /// Whether BIND listens on IPv6.
+    /// Deprecated: `allow-query` ACL entries. Use `settings.allow_query`.
     #[serde(default)]
-    pub listen_on_v6: bool,
+    pub allow_query: Option<Vec<String>>,
+    /// Deprecated: whether BIND listens on IPv6. Use `settings.listen_on_v6`.
+    #[serde(default)]
+    pub listen_on_v6: Option<bool>,
+    /// Deprecated: listening port. Use `settings.port`.
+    #[serde(default)]
+    pub port: Option<u16>,
     /// Release name used in zone file paths. It does not create a release.
     #[serde(default = "default_release")]
     pub release: String,
@@ -38,8 +41,9 @@ impl Default for PreviewBind {
             bind_directory: default_bind_directory(),
             primary_ns: default_primary_ns(),
             admin_email: default_admin_email(),
-            allow_query: default_allow_query(),
-            listen_on_v6: false,
+            allow_query: None,
+            listen_on_v6: None,
+            port: None,
             release: default_release(),
         }
     }
@@ -59,10 +63,6 @@ fn default_primary_ns() -> String {
 
 fn default_admin_email() -> String {
     "hostmaster.example.arpa".to_owned()
-}
-
-fn default_allow_query() -> Vec<String> {
-    vec!["any".to_owned()]
 }
 
 fn default_release() -> String {

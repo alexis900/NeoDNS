@@ -504,6 +504,9 @@ describe('settings preview', () => {
           dnssec_validation: true,
           listen_addresses: [],
           allow_transfer: [],
+          allow_query: ['any'],
+          listen_on_v6: false,
+          port: 53,
           updated_at: null,
         }),
         previewDnsSettings: async () => ({
@@ -515,6 +518,9 @@ describe('settings preview', () => {
             dnssec_validation: true,
             listen_addresses: [],
             allow_transfer: [],
+            allow_query: ['any'],
+            listen_on_v6: false,
+            port: 53,
             updated_at: null,
           },
           zones: [{ id: 'zone-1', name: 'homelab.arpa', records: 2, sha256: 'a'.repeat(64) }],
@@ -546,6 +552,8 @@ describe('settings preview', () => {
           );
           await new Promise((resolve) => setTimeout(resolve, 0));
         });
+        assert.match(container.innerHTML, /ACL de consulta/);
+        assert.match(container.innerHTML, /Puerto/);
         const button = [...container.querySelectorAll('button')].find((item) =>
           item.textContent?.includes('Previsualizar'),
         );

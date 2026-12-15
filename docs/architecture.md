@@ -217,7 +217,10 @@ DnsPublisher
   y sus registros.
   `organization_id` es la identidad de aislamiento; el slug es solo
   presentación. `settings` lleva forwarders, recursión, validación DNSSEC,
-  direcciones de escucha y ACL de transferencia del motor configurado.
+  direcciones de escucha, puerto, `allow-query` y ACL de transferencia del motor
+  configurado. Las opciones de comportamiento del agente viajan en el snapshot;
+  `agent.toml` solo actúa como fallback para snapshots anteriores a 0.6 o hasta
+  el primer guardado de la configuración desde la consola.
 - `version` es un SHA-256 del contenido, incluidos los ajustes del motor y el
   serial SOA; se usa como `ETag` y token de reconciliación. El slug no participa
   en el hash: un cambio de nombre visible no altera la versión ni el aislamiento.

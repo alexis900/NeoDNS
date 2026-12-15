@@ -73,6 +73,9 @@ export type DnsSettings = {
   dnssec_validation: boolean;
   listen_addresses: string[];
   allow_transfer: string[];
+  allow_query: string[];
+  listen_on_v6: boolean;
+  port: number;
   updated_at: string | null;
 };
 
@@ -82,6 +85,9 @@ export type DnsSettingsInput = {
   dnssec_validation: boolean;
   listen_addresses: string[];
   allow_transfer: string[];
+  allow_query: string[];
+  listen_on_v6: boolean;
+  port: number;
 };
 
 export type Zone = {
@@ -218,6 +224,7 @@ export type PreviewBind = {
   admin_email?: string;
   allow_query?: string[];
   listen_on_v6?: boolean;
+  port?: number;
 };
 
 export type PreviewRequest = {

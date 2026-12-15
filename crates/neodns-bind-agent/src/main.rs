@@ -251,6 +251,8 @@ mod tests {
         assert!(body.contains("recursion no;"));
         assert!(body.contains("dnssec-validation auto;"));
         assert!(body.contains("allow-transfer { none; };"));
+        assert!(body.contains("allow-query { any; };"));
+        assert!(body.contains("listen-on-v6 { none; };"));
         assert!(!body.contains("forwarders"));
         drop(locked);
 
@@ -261,6 +263,10 @@ mod tests {
             dnssec_validation: false,
             listen_addresses: vec!["192.0.2.10".to_owned()],
             allow_transfer: vec!["10.0.0.0/8".to_owned()],
+            allow_query: vec!["192.0.2.0/24".to_owned()],
+            listen_on_v6: true,
+            port: 5353,
+            schema_version: Some(neodns_core::SETTINGS_SCHEMA_VERSION),
             updated_at: None,
         });
         let locked = publisher.locked().unwrap();
@@ -274,6 +280,9 @@ mod tests {
         assert!(body.contains("forwarders { 8.8.8.8; 1.1.1.1:53; };"));
         assert!(body.contains("listen-on { 192.0.2.10; };"));
         assert!(body.contains("allow-transfer { 10.0.0.0/8; };"));
+        assert!(body.contains("allow-query { 192.0.2.0/24; };"));
+        assert!(body.contains("listen-on-v6 { any; };"));
+        assert!(body.contains("port 5353;"));
     }
 
     fn snapshot_with_version(snapshot: &Snapshot, version: &str) -> Snapshot {

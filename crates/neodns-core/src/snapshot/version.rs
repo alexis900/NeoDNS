@@ -17,7 +17,7 @@ pub(super) fn snapshot_version_with(
     settings: Option<&EngineSettings>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"neodns-snapshot-v5");
+    hasher.update(b"neodns-snapshot-v6");
     hash_len(&mut hasher, zones.len());
     for zone in zones {
         hasher.update(zone.id.as_bytes());
@@ -53,6 +53,16 @@ pub(super) fn snapshot_version_with(
             hash_list(&mut hasher, &settings.forwarders);
             hash_list(&mut hasher, &settings.listen_addresses);
             hash_list(&mut hasher, &settings.allow_transfer);
+            hash_list(&mut hasher, &settings.allow_query);
+            hasher.update([u8::from(settings.listen_on_v6)]);
+            hasher.update(settings.port.to_be_bytes());
+            match settings.schema_version {
+                Some(version) => {
+                    hasher.update([1]);
+                    hasher.update(version.to_be_bytes());
+                }
+                None => hasher.update([0]),
+            }
         }
         None => hasher.update([0]),
     }
@@ -191,6 +201,10 @@ mod tests {
             dnssec_validation: true,
             listen_addresses: Vec::new(),
             allow_transfer: Vec::new(),
+            allow_query: vec!["any".to_owned()],
+            listen_on_v6: false,
+            port: crate::settings::DEFAULT_PORT,
+            schema_version: Some(crate::settings::SETTINGS_SCHEMA_VERSION),
             updated_at: None,
         };
         let first = snapshot_version_with(&zones, Some(&settings(vec!["8.8.8.8".to_owned()])));
@@ -200,6 +214,17 @@ mod tests {
             snapshot_version_with(&zones, None),
             snapshot_version_with(&zones, Some(&settings(Vec::new())))
         );
+
+        let mut closed = settings(Vec::new());
+        let base = snapshot_version_with(&zones, Some(&closed));
+        closed.allow_query = Vec::new();
+        assert_ne!(base, snapshot_version_with(&zones, Some(&closed)));
+        closed.allow_query = vec!["any".to_owned()];
+        closed.listen_on_v6 = true;
+        assert_ne!(base, snapshot_version_with(&zones, Some(&closed)));
+        closed.listen_on_v6 = false;
+        closed.port = 5353;
+        assert_ne!(base, snapshot_version_with(&zones, Some(&closed)));
     }
 
     #[test]

@@ -13,6 +13,7 @@ zones_dir = "/zones"
 bind_zones_dir = "/zones"
 # Base options written into the generated current.conf.
 bind_directory = "/var/cache/bind"
+# Fallback for pre-0.6 snapshots; the console settings take precedence.
 listen_on_v6 = false
 allow_query = ["any"]
 # rndc = serial + loaded file + manifest hashes (default).
