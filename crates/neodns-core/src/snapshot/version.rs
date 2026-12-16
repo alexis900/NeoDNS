@@ -27,6 +27,19 @@ pub(super) fn snapshot_version_with(
         hash_str(&mut hasher, &zone.name);
         hasher.update(zone.default_ttl.to_be_bytes());
         hasher.update(zone.soa_serial.to_be_bytes());
+        hash_option_str(&mut hasher, zone.primary_ns.as_deref());
+        hash_option_str(&mut hasher, zone.admin_email.as_deref());
+        hash_option_u32(&mut hasher, zone.soa_refresh);
+        hash_option_u32(&mut hasher, zone.soa_retry);
+        hash_option_u32(&mut hasher, zone.soa_expire);
+        hash_option_u32(&mut hasher, zone.soa_minimum);
+        match &zone.ns {
+            Some(values) => {
+                hasher.update([1]);
+                hash_list(&mut hasher, values);
+            }
+            None => hasher.update([0]),
+        }
         hash_len(&mut hasher, zone.records.len());
         for record in &zone.records {
             hasher.update(record.id.as_bytes());
@@ -89,6 +102,26 @@ fn hash_list(hasher: &mut Sha256, values: &[String]) {
     }
 }
 
+fn hash_option_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hash_str(hasher, value);
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn hash_option_u32(hasher: &mut Sha256, value: Option<u32>) {
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hasher.update(value.to_be_bytes());
+        }
+        None => hasher.update([0]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -107,6 +140,13 @@ mod tests {
             name: name.to_owned(),
             default_ttl: 300,
             soa_serial: 1,
+            primary_ns: None,
+            admin_email: None,
+            soa_refresh: None,
+            soa_retry: None,
+            soa_expire: None,
+            soa_minimum: None,
+            ns: None,
             records: vec![SnapshotRecord {
                 id: Uuid::now_v7(),
                 name: "www".to_owned(),
@@ -146,6 +186,13 @@ mod tests {
             name: "bc".to_owned(),
             default_ttl: 300,
             soa_serial: 1,
+            primary_ns: None,
+            admin_email: None,
+            soa_refresh: None,
+            soa_retry: None,
+            soa_expire: None,
+            soa_minimum: None,
+            ns: None,
             records: Vec::new(),
         };
         let mut other = base.clone();

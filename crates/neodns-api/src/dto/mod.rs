@@ -25,4 +25,7 @@ pub use settings::{
     SettingsRevisionSummaryDto, SettingsUpdateRequest,
 };
 pub use system::{AuditDto, AuditQuery};
-pub use zones::{CreateZoneRequest, UpdateZoneRequest, ZoneDto, ZoneQuery};
+pub use zones::{
+    CreateZoneRequest, UpdateZoneRequest, ZoneConfigChangeDto, ZoneConfigHistoryQuery,
+    ZoneConfigRevisionDto, ZoneDto, ZoneQuery, ZoneWarningDto,
+};

@@ -24,6 +24,20 @@ pub struct Zone {
     pub default_ttl: i32,
     /// Whether the zone is published. Disabled zones stay in the database.
     pub enabled: bool,
+    /// Per-zone SOA primary NS; `None` inherits the installation value.
+    pub primary_ns: Option<String>,
+    /// Per-zone SOA RNAME; `None` inherits the installation value.
+    pub admin_email: Option<String>,
+    /// SOA refresh timer in seconds.
+    pub soa_refresh: Option<i32>,
+    /// SOA retry timer in seconds.
+    pub soa_retry: Option<i32>,
+    /// SOA expire timer in seconds.
+    pub soa_expire: Option<i32>,
+    /// SOA minimum / negative TTL in seconds.
+    pub soa_minimum: Option<i32>,
+    /// Explicit apex NS list; `None` inherits the installation NS.
+    pub ns: Option<Vec<String>>,
     /// NeoID subject that created the zone.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -81,6 +95,104 @@ pub struct RecordTypeInfo {
     pub enabled: bool,
 }
 
+/// Per-zone SOA, NS and glue options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ZoneOptions {
+    /// SOA primary NS; `None` inherits the installation value.
+    pub primary_ns: Option<String>,
+    /// SOA RNAME; `None` inherits the installation value.
+    pub admin_email: Option<String>,
+    /// SOA refresh timer in seconds.
+    pub soa_refresh: Option<u32>,
+    /// SOA retry timer in seconds.
+    pub soa_retry: Option<u32>,
+    /// SOA expire timer in seconds.
+    pub soa_expire: Option<u32>,
+    /// SOA minimum / negative TTL in seconds.
+    pub soa_minimum: Option<u32>,
+    /// Explicit apex NS list; `None` inherits the installation NS.
+    pub ns: Option<Vec<String>>,
+}
+
+/// Snapshot of all mutable zone configuration fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneConfig {
+    /// Normalized zone name.
+    pub name: String,
+    /// Free-form description.
+    pub description: String,
+    /// Default TTL in seconds.
+    pub default_ttl: u32,
+    /// Whether the zone is published.
+    pub enabled: bool,
+    /// SOA primary NS.
+    pub primary_ns: Option<String>,
+    /// SOA RNAME.
+    pub admin_email: Option<String>,
+    /// SOA refresh timer.
+    pub soa_refresh: Option<u32>,
+    /// SOA retry timer.
+    pub soa_retry: Option<u32>,
+    /// SOA expire timer.
+    pub soa_expire: Option<u32>,
+    /// SOA minimum / negative TTL.
+    pub soa_minimum: Option<u32>,
+    /// Explicit apex NS list.
+    pub ns: Option<Vec<String>>,
+}
+
+impl From<&Zone> for ZoneConfig {
+    fn from(zone: &Zone) -> Self {
+        Self {
+            name: zone.name.clone(),
+            description: zone.description.clone(),
+            default_ttl: u32::try_from(zone.default_ttl).unwrap_or(0),
+            enabled: zone.enabled,
+            primary_ns: zone.primary_ns.clone(),
+            admin_email: zone.admin_email.clone(),
+            soa_refresh: zone.soa_refresh.and_then(|value| u32::try_from(value).ok()),
+            soa_retry: zone.soa_retry.and_then(|value| u32::try_from(value).ok()),
+            soa_expire: zone.soa_expire.and_then(|value| u32::try_from(value).ok()),
+            soa_minimum: zone.soa_minimum.and_then(|value| u32::try_from(value).ok()),
+            ns: zone.ns.clone(),
+        }
+    }
+}
+
+/// One immutable zone configuration revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoneConfigRevision {
+    /// Revision row id.
+    pub id: i64,
+    /// Zone id.
+    pub zone_id: Uuid,
+    /// `created`, `updated` or `restored`.
+    pub action: String,
+    /// Source revision for a restore.
+    pub restored_from: Option<i64>,
+    /// Full zone configuration snapshot.
+    pub config: ZoneConfig,
+    /// SHA-256 of the canonical config.
+    pub config_hash: String,
+    /// Actor subject.
+    pub actor_id: Option<Uuid>,
+    /// Actor email.
+    pub actor_email: Option<String>,
+    /// When the revision was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One changed zone configuration field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneConfigChange {
+    /// Field name.
+    pub field: String,
+    /// Value before the change, formatted for display.
+    pub before: Option<String>,
+    /// Value after the change, formatted for display.
+    pub after: Option<String>,
+}
+
 /// Input for creating a zone.
 #[derive(Debug, Clone)]
 pub struct NewZone {
@@ -90,6 +202,8 @@ pub struct NewZone {
     pub description: String,
     /// Default TTL in seconds.
     pub default_ttl: u32,
+    /// Per-zone SOA/NS options.
+    pub options: ZoneOptions,
 }
 
 /// Input for updating a zone.
@@ -103,6 +217,8 @@ pub struct ZoneUpdate {
     pub default_ttl: u32,
     /// Whether the zone is published.
     pub enabled: bool,
+    /// Per-zone SOA/NS options.
+    pub options: ZoneOptions,
 }
 
 /// One immutable record revision.

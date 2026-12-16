@@ -87,7 +87,7 @@ async fn preview_renders_the_plan_without_writing() {
         .find(|zone| zone["name"] == "preview.arpa")
         .expect("preview zone");
     assert_eq!(preview_zone["sha256"].as_str().unwrap().len(), 64);
-    assert_eq!(body["checks"].as_array().unwrap().len(), 4);
+    assert_eq!(body["checks"].as_array().unwrap().len(), 5);
 
     // The preview must not persist settings or write audit events.
     let (status, after_settings) = harness.call("GET", "/v1/settings/dns", false, None).await;

@@ -20,7 +20,9 @@ import type {
   SettingsRevisionSummary,
   SystemInfo,
   Zone,
+  ZoneConfigRevision,
   ZoneInput,
+  ZoneWarning,
 } from './types.js';
 
 function readCookie(name: string): string | null {
@@ -86,6 +88,18 @@ async function empty(path: string, init?: RequestInit): Promise<void> {
     }
     throw new ApiRequestError(response.status, detail);
   }
+}
+
+function zoneOptionsBody(input: ZoneInput): Record<string, unknown> {
+  return {
+    primary_ns: input.primary_ns ?? null,
+    admin_email: input.admin_email ?? null,
+    soa_refresh: input.soa_refresh ?? null,
+    soa_retry: input.soa_retry ?? null,
+    soa_expire: input.soa_expire ?? null,
+    soa_minimum: input.soa_minimum ?? null,
+    ns: input.ns ?? null,
+  };
 }
 
 function recordBody(input: RecordInput | RecordUpdate): string {
@@ -217,6 +231,7 @@ export const httpClient: ApiClient = {
         name: input.name,
         description: input.description,
         default_ttl: input.default_ttl,
+        ...zoneOptionsBody(input),
       }),
     });
   },
@@ -229,7 +244,31 @@ export const httpClient: ApiClient = {
         description: input.description,
         default_ttl: input.default_ttl,
         enabled: input.enabled ?? true,
+        ...zoneOptionsBody(input),
       }),
+    });
+  },
+
+  getZoneWarnings(zoneId: string): Promise<ZoneWarning[]> {
+    return json<ZoneWarning[]>(`/v1/zones/${zoneId}/warnings`);
+  },
+
+  listZoneConfigHistory(
+    zoneId: string,
+    params: { limit?: number; offset?: number } = {},
+  ): Promise<ZoneConfigRevision[]> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    const encoded = query.toString();
+    return json<ZoneConfigRevision[]>(
+      `/v1/zones/${zoneId}/config-history${encoded ? `?${encoded}` : ''}`,
+    );
+  },
+
+  restoreZoneConfig(zoneId: string, revisionId: number): Promise<Zone> {
+    return json<Zone>(`/v1/zones/${zoneId}/config-history/${revisionId}/restore`, {
+      method: 'POST',
     });
   },
 

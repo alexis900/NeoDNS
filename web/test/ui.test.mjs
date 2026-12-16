@@ -22,6 +22,7 @@ let EngineControlCard;
 let EngineSettingsCard;
 let SettingsHistoryCard;
 let RecordHistoryCard;
+let ZoneConfigHistoryCard;
 let RecordsView;
 let ToastProvider;
 let es;
@@ -45,6 +46,7 @@ before(async () => {
   ({ EngineSettingsCard } = await server.ssrLoadModule('./src/services/EngineSettingsCard.tsx'));
   ({ SettingsHistoryCard } = await server.ssrLoadModule('./src/services/SettingsHistoryCard.tsx'));
   ({ RecordHistoryCard } = await server.ssrLoadModule('./src/zones/RecordHistoryCard.tsx'));
+  ({ ZoneConfigHistoryCard } = await server.ssrLoadModule('./src/zones/ZoneConfigHistoryCard.tsx'));
   ({ RecordsView } = await server.ssrLoadModule('./src/zones/RecordsView.tsx'));
   ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
   ({ es } = await server.ssrLoadModule('./src/locales/es.ts'));
@@ -114,6 +116,31 @@ describe('dialogs', () => {
     );
     assert.match(html, /Nueva zona/);
     assert.match(html, /Nombre absoluto/);
+    assert.match(html, /SOA y NS de la zona/);
+  });
+
+  it('renders glue warnings in the zone editor', () => {
+    const html = renderToStaticMarkup(
+      wrap(
+        React.createElement(ZoneDialog, {
+          open: true,
+          zone,
+          warnings: [
+            {
+              code: 'ns_no_glue',
+              subject: 'ns1.homelab.arpa',
+              message: 'NS without glue',
+            },
+          ],
+          pending: false,
+          error: null,
+          onClose: () => {},
+          onSubmit: () => {},
+        }),
+      ),
+    );
+    assert.match(html, /Avisos de glue y delegación/);
+    assert.match(html, /ns1\.homelab\.arpa/);
   });
 
   it('renders SRV fields only for SRV', () => {
@@ -265,6 +292,13 @@ const zone = {
   description: 'Zona del homelab',
   default_ttl: 3600,
   enabled: true,
+  primary_ns: null,
+  admin_email: null,
+  soa_refresh: null,
+  soa_retry: null,
+  soa_expire: null,
+  soa_minimum: null,
+  ns: null,
   organization: 'homelab',
   created_at: '',
   updated_at: '',
@@ -846,6 +880,78 @@ describe('settings history', () => {
         });
         assert.deepEqual(restored[0], 2);
         assert.ok(restored[1], 'settings callback');
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  });
+});
+
+describe('zone config history', () => {
+  it('renders configuration changes and restores a revision', async () => {
+    await withDom(async (dom) => {
+      const restored = [];
+      const client = {
+        listZoneConfigHistory: async () => [
+          {
+            id: 2,
+            zone_id: 'zone-1',
+            action: 'updated',
+            restored_from: null,
+            config_hash: 'b'.repeat(64),
+            actor_id: null,
+            actor_email: 'admin@example.com',
+            created_at: '2026-12-16T10:00:00Z',
+            changes: [
+              { field: 'primary_ns', before: null, after: 'ns1.homelab.arpa' },
+            ],
+          },
+        ],
+        restoreZoneConfig: async (zoneId, revisionId) => {
+          restored.push([zoneId, revisionId]);
+          return { ...zone, primary_ns: 'ns1.homelab.arpa' };
+        },
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(ZoneConfigHistoryCard, {
+                client,
+                zone,
+                canWrite: true,
+                onSessionExpired: () => {},
+                onRestored: (next) => restored.push(next),
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        assert.match(container.innerHTML, /Historial de configuración de la zona/);
+        assert.match(container.innerHTML, /primary_ns/);
+        assert.match(container.innerHTML, /ns1\.homelab\.arpa/);
+        const open = [...container.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Restaurar'),
+        );
+        assert.ok(open, 'restore button');
+        await act(async () => {
+          open.click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        const dialog = container.querySelector('dialog[open]');
+        assert.ok(dialog, 'confirmation dialog');
+        const confirm = [...dialog.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Restaurar'),
+        );
+        assert.ok(confirm, 'confirm restore button');
+        await act(async () => {
+          confirm.click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        assert.deepEqual(restored[0], ['zone-1', 2]);
+        assert.ok(restored[1], 'onRestored callback');
       } finally {
         await act(async () => root.unmount());
       }

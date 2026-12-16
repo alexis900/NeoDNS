@@ -18,6 +18,7 @@ use crate::{
 };
 
 /// Builds the complete router.
+#[allow(clippy::too_many_lines)]
 pub fn router(state: AppState) -> Router {
     let body_limit = state.config.body_limit;
     Router::new()
@@ -39,6 +40,15 @@ pub fn router(state: AppState) -> Router {
             get(records::list_records).post(records::create_record),
         )
         .route("/v1/zones/{zone_id}/history", get(records::history))
+        .route("/v1/zones/{zone_id}/warnings", get(zones::zone_warnings))
+        .route(
+            "/v1/zones/{zone_id}/config-history",
+            get(zones::zone_config_history),
+        )
+        .route(
+            "/v1/zones/{zone_id}/config-history/{revision_id}/restore",
+            post(zones::restore_zone_config),
+        )
         .route(
             "/v1/zones/{zone_id}/history/{revision_id}/restore",
             post(records::restore),

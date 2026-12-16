@@ -200,6 +200,17 @@ incompatible, el formulario y las acciones de guardado/preview se desactivan
 hasta actualizar el agente. Las opciones estructuradas viven en
 `bind_options`; la API rechaza claves y secciones desconocidas.
 
+En el editor de zona se configuran, por zona, el **NS primario**, el **RNAME**
+del SOA, la **lista de NS del ápice**, los temporizadores del SOA y el
+**minimum** (TTL negativo). Si un campo se deja vacío hereda el valor de
+instalación del agente. Los avisos de glue y delegación (NS internos sin A/AAAA,
+NS externos, duplicados, CNAME en el ápice y DS sin delegación) no bloquean el
+guardado ni el preview; se muestran en el diálogo y en el preview.
+`named-checkzone` sigue siendo la validación final y puede rechazar la
+publicación si falta glue obligatorio. El **Historial de
+configuración de la zona** guarda cada cambio con diff y permite restaurar una
+revisión creando una nueva e incrementando el serial.
+
 El agente escribe el bloque `options` y todas las zonas en un único
 `current.conf` versionado y lo valida con `named-checkconf` antes de activarlo.
 BIND solo incluye el conmutador:

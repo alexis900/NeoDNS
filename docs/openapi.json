@@ -1633,6 +1633,145 @@
         }
       }
     },
+    "/v1/zones/{zone_id}/config-history": {
+      "get": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Lists the configuration revisions of one zone, newest first.",
+        "operationId": "zone_config_history",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of revisions (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ZoneConfigRevisionDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones/{zone_id}/config-history/{revision_id}/restore": {
+      "post": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Restores one zone configuration revision as a new revision.",
+        "operationId": "restore_zone_config",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "description": "Revision row id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/zones/{zone_id}/history": {
       "get": {
         "tags": [
@@ -1950,6 +2089,59 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/zones/{zone_id}/warnings": {
+      "get": {
+        "tags": [
+          "zones"
+        ],
+        "summary": "Returns non-blocking glue and delegation warnings for one zone.",
+        "operationId": "zone_warnings",
+        "parameters": [
+          {
+            "name": "zone_id",
+            "in": "path",
+            "description": "Zone id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ZoneWarningDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2370,6 +2562,13 @@
           "name"
         ],
         "properties": {
+          "admin_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA RNAME; omit to inherit."
+          },
           "default_ttl": {
             "type": "integer",
             "format": "int32",
@@ -2383,6 +2582,59 @@
           "name": {
             "type": "string",
             "description": "Absolute zone name, for example `example.arpa`."
+          },
+          "ns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit apex NS list; omit to inherit."
+          },
+          "primary_ns": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA primary NS; omit to inherit."
+          },
+          "soa_expire": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA expire timer; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_minimum": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA minimum / negative TTL; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_refresh": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA refresh timer; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_retry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA retry timer; omit to inherit.",
+            "minimum": 0
           }
         }
       },
@@ -3981,6 +4233,13 @@
           "records"
         ],
         "properties": {
+          "admin_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA RNAME, when set."
+          },
           "default_ttl": {
             "type": "integer",
             "format": "int32",
@@ -3996,6 +4255,16 @@
             "type": "string",
             "description": "Absolute zone name."
           },
+          "ns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit apex NS list, when set."
+          },
           "organization_id": {
             "type": "string",
             "format": "uuid",
@@ -4005,12 +4274,55 @@
             "type": "string",
             "description": "Owning organization slug."
           },
+          "primary_ns": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA primary NS, when set."
+          },
           "records": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SnapshotRecordDto"
             },
             "description": "Records."
+          },
+          "soa_expire": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA expire timer, when set.",
+            "minimum": 0
+          },
+          "soa_minimum": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA minimum / negative TTL, when set.",
+            "minimum": 0
+          },
+          "soa_refresh": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA refresh timer, when set.",
+            "minimum": 0
+          },
+          "soa_retry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA retry timer, when set.",
+            "minimum": 0
           },
           "soa_serial": {
             "type": "integer",
@@ -4093,6 +4405,13 @@
           "name"
         ],
         "properties": {
+          "admin_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA RNAME; omit to inherit."
+          },
           "default_ttl": {
             "type": "integer",
             "format": "int32",
@@ -4110,6 +4429,153 @@
           "name": {
             "type": "string",
             "description": "Absolute zone name."
+          },
+          "ns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit apex NS list; omit to inherit."
+          },
+          "primary_ns": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA primary NS; omit to inherit."
+          },
+          "soa_expire": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA expire timer; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_minimum": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA minimum / negative TTL; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_refresh": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA refresh timer; omit to inherit.",
+            "minimum": 0
+          },
+          "soa_retry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA retry timer; omit to inherit.",
+            "minimum": 0
+          }
+        }
+      },
+      "ZoneConfigChangeDto": {
+        "type": "object",
+        "description": "One changed zone configuration field.",
+        "required": [
+          "field"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value after the change."
+          },
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value before the change."
+          },
+          "field": {
+            "type": "string",
+            "description": "Field name."
+          }
+        }
+      },
+      "ZoneConfigRevisionDto": {
+        "type": "object",
+        "description": "One zone configuration revision with its diff.",
+        "required": [
+          "id",
+          "zone_id",
+          "action",
+          "config_hash",
+          "created_at",
+          "changes"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`created`, `updated` or `restored`."
+          },
+          "actor_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor email."
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Actor subject."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZoneConfigChangeDto"
+            },
+            "description": "Fields changed by this revision."
+          },
+          "config_hash": {
+            "type": "string",
+            "description": "SHA-256 of the canonical config."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the revision was created."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision row id."
+          },
+          "restored_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Source revision for a restore."
+          },
+          "zone_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Zone id."
           }
         }
       },
@@ -4127,6 +4593,13 @@
           "updated_at"
         ],
         "properties": {
+          "admin_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA RNAME; null inherits the installation value."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -4155,9 +4628,62 @@
             "type": "string",
             "description": "Absolute zone name."
           },
+          "ns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit apex NS list; null inherits the installation NS."
+          },
           "organization": {
             "type": "string",
             "description": "Organization slug."
+          },
+          "primary_ns": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Per-zone SOA primary NS; null inherits the installation value."
+          },
+          "soa_expire": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA expire timer in seconds.",
+            "minimum": 0
+          },
+          "soa_minimum": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA minimum / negative TTL in seconds.",
+            "minimum": 0
+          },
+          "soa_refresh": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA refresh timer in seconds.",
+            "minimum": 0
+          },
+          "soa_retry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "SOA retry timer in seconds.",
+            "minimum": 0
           },
           "updated_at": {
             "type": "string",
@@ -4213,6 +4739,29 @@
           "zone_name": {
             "type": "string",
             "description": "Zone name."
+          }
+        }
+      },
+      "ZoneWarningDto": {
+        "type": "object",
+        "description": "One zone warning.",
+        "required": [
+          "code",
+          "subject",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable warning code."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable detail."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Name or record that triggered the warning."
           }
         }
       }

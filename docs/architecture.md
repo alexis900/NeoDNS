@@ -24,8 +24,15 @@ crate escribe tablas de otro.
 ```text
 zones
   id, organization_id, organization_slug, name, description,
-  default_ttl, soa_serial, created_by, created_at, updated_at
+  default_ttl, enabled, soa_serial, primary_ns, admin_email,
+  soa_refresh, soa_retry, soa_expire, soa_minimum, ns,
+  created_by, created_at, updated_at
   unique (organization_id, lower(name))
+
+zone_config_revisions
+  id, zone_id -> zones(id) ON DELETE CASCADE, organization_id, action,
+  restored_from -> zone_config_revisions(id), config, config_hash,
+  actor_id, actor_email, created_at
 
 records
   id, zone_id -> zones(id) ON DELETE CASCADE,
@@ -173,6 +180,17 @@ Son dos decisiones distintas y tienen configuración distinta:
   seleccionada; no reescribe la historia. `options_configured` distingue una
   instalación que aún usa el fallback de `agent.toml` de una que ya guardó los
   ajustes desde la consola.
+- **SOA, NS y glue por zona**: las columnas opcionales `primary_ns`,
+  `admin_email`, `soa_refresh`, `soa_retry`, `soa_expire`, `soa_minimum` y `ns`
+  viajan en el snapshot. Si son nulas, el agente usa sus valores de instalación.
+  `soa_minimum` es el TTL negativo. `GET /v1/zones/{id}/warnings` y el preview
+  devuelven avisos no bloqueantes de glue, NS externos, duplicados, CNAME en el
+  ápice y DS sin delegación; no impiden guardar, pero `named-checkzone` sigue
+  siendo la validación final de la publicación.
+- **Historial de configuración de zona** (`GET
+  /v1/zones/{id}/config-history`): cada alta o cambio de zona escribe una
+  revisión inmutable con hash SHA-256 y diff; `POST .../{revision_id}/restore`
+  crea una revisión nueva, incrementa el serial y queda auditado.
 - **Zonas desactivadas**: `zones.enabled = false` conserva registros e historial
   pero excluye la zona de todos los snapshots.
 - **Historial de registros**: cada mutación de registro escribe una revisión

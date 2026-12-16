@@ -24,7 +24,7 @@ pub use dns::{
 pub use error::{DomainError, Result};
 pub use model::{
     Actor, NewRecord, NewZone, Record, RecordRevision, RecordTypeInfo, RecordUpdate, Zone,
-    ZoneUpdate,
+    ZoneConfig, ZoneConfigChange, ZoneConfigRevision, ZoneOptions, ZoneUpdate,
 };
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use publications::{
@@ -35,9 +35,10 @@ pub use publications::{
 pub use records::RecordService;
 pub use settings::{
     BIND_SECTIONS, BindDnssecSection, BindLoggingSection, BindOptions, BindOptionsSection,
-    BindSecuritySection, BindStatisticsSection, BindViewsSection, DEFAULT_PORT, EngineSettings,
+    BindSecuritySection, BindStatisticsSection, BindViewsSection, DEFAULT_PORT, DEFAULT_SOA_EXPIRE,
+    DEFAULT_SOA_MINIMUM, DEFAULT_SOA_REFRESH, DEFAULT_SOA_RETRY, EngineSettings,
     SETTINGS_SCHEMA_VERSION, SettingsChange, SettingsRevision, SettingsService, SettingsUpdate,
     settings_changes,
 };
 pub use snapshot::{Snapshot, SnapshotRecord, SnapshotService, SnapshotZone, snapshot_version};
-pub use zones::ZoneService;
+pub use zones::{ZoneService, ZoneWarning, zone_config_changes, zone_warnings};

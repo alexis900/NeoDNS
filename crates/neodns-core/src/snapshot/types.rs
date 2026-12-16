@@ -36,6 +36,27 @@ pub struct SnapshotZone {
     pub default_ttl: u32,
     /// Persistent SOA serial, incremented on every zone mutation.
     pub soa_serial: u32,
+    /// Per-zone SOA primary NS; `None` inherits the installation value.
+    #[serde(default)]
+    pub primary_ns: Option<String>,
+    /// Per-zone SOA RNAME; `None` inherits the installation value.
+    #[serde(default)]
+    pub admin_email: Option<String>,
+    /// SOA refresh timer.
+    #[serde(default)]
+    pub soa_refresh: Option<u32>,
+    /// SOA retry timer.
+    #[serde(default)]
+    pub soa_retry: Option<u32>,
+    /// SOA expire timer.
+    #[serde(default)]
+    pub soa_expire: Option<u32>,
+    /// SOA minimum / negative TTL.
+    #[serde(default)]
+    pub soa_minimum: Option<u32>,
+    /// Explicit apex NS list; `None` inherits the installation NS.
+    #[serde(default)]
+    pub ns: Option<Vec<String>>,
     /// Records, ordered by name, type and value.
     pub records: Vec<SnapshotRecord>,
 }

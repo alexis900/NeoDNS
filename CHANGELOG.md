@@ -23,6 +23,13 @@ Todas las versiones notables se documentan aquí. El formato sigue
   esquema y secciones soportadas. Nuevo endpoint
   `GET /v1/settings/dns/capabilities`; la consola muestra las capacidades y
   desactiva el formulario si el agente es incompatible.
+- SOA, NS por zona y avisos de glue: columnas opcionales en `zones`, render
+  por zona con herencia de los valores de instalación, avisos no bloqueantes en
+  `GET /v1/zones/{id}/warnings` y en el preview, e historial inmutable
+  `zone_config_revisions` con diff y restauración auditada (`GET
+  /v1/zones/{id}/config-history` y `POST .../{revision_id}/restore`). La consola
+  añade el editor SOA/NS, los avisos y la tarjeta de historial de configuración
+  de zona.
 
 ## [0.5.0] - 2026-12-04
 
