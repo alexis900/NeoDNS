@@ -30,6 +30,7 @@ async fn snapshot_requires_service_token_and_is_engine_neutral() {
                 name: "alpha.arpa".to_owned(),
                 description: String::new(),
                 default_ttl: 300,
+                options: neodns_core::ZoneOptions::default(),
             },
         )
         .await
@@ -43,6 +44,7 @@ async fn snapshot_requires_service_token_and_is_engine_neutral() {
                 name: "beta.arpa".to_owned(),
                 description: String::new(),
                 default_ttl: 600,
+                options: neodns_core::ZoneOptions::default(),
             },
         )
         .await

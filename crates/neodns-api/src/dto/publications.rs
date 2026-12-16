@@ -36,6 +36,20 @@ pub struct SnapshotZoneDto {
     pub default_ttl: u32,
     /// Persistent SOA serial.
     pub soa_serial: u32,
+    /// Per-zone SOA primary NS, when set.
+    pub primary_ns: Option<String>,
+    /// Per-zone SOA RNAME, when set.
+    pub admin_email: Option<String>,
+    /// SOA refresh timer, when set.
+    pub soa_refresh: Option<u32>,
+    /// SOA retry timer, when set.
+    pub soa_retry: Option<u32>,
+    /// SOA expire timer, when set.
+    pub soa_expire: Option<u32>,
+    /// SOA minimum / negative TTL, when set.
+    pub soa_minimum: Option<u32>,
+    /// Explicit apex NS list, when set.
+    pub ns: Option<Vec<String>>,
     /// Records.
     pub records: Vec<SnapshotRecordDto>,
 }
@@ -86,6 +100,13 @@ impl From<SnapshotZone> for SnapshotZoneDto {
             name: zone.name,
             default_ttl: zone.default_ttl,
             soa_serial: zone.soa_serial,
+            primary_ns: zone.primary_ns,
+            admin_email: zone.admin_email,
+            soa_refresh: zone.soa_refresh,
+            soa_retry: zone.soa_retry,
+            soa_expire: zone.soa_expire,
+            soa_minimum: zone.soa_minimum,
+            ns: zone.ns,
             records: zone
                 .records
                 .into_iter()

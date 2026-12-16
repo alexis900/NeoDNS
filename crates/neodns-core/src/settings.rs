@@ -23,6 +23,14 @@ const MAX_ALLOW_QUERY: usize = 50;
 
 /// Default UDP/TCP port used by BIND.
 pub const DEFAULT_PORT: u16 = 53;
+/// Default SOA refresh timer in seconds.
+pub const DEFAULT_SOA_REFRESH: u32 = 3600;
+/// Default SOA retry timer in seconds.
+pub const DEFAULT_SOA_RETRY: u32 = 600;
+/// Default SOA expire timer in seconds.
+pub const DEFAULT_SOA_EXPIRE: u32 = 86_400;
+/// Default SOA minimum / negative TTL in seconds.
+pub const DEFAULT_SOA_MINIMUM: u32 = 300;
 /// Version of the engine settings schema written into snapshots.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Stable sections of the engine options model.

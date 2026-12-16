@@ -14,7 +14,7 @@ import {
   PageHeader,
   useToast,
 } from '@neoui/react';
-import type { ApiClient, Session, Zone, ZoneInput } from '../api/types.js';
+import type { ApiClient, Session, Zone, ZoneInput, ZoneWarning } from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { useTheme } from '../theme.js';
@@ -44,6 +44,7 @@ export function Workspace({
   const [zoneDialogOpen, setZoneDialogOpen] = useState(false);
   const [editingZone, setEditingZone] = useState<Zone | null>(null);
   const [zoneFormError, setZoneFormError] = useState<string | null>(null);
+  const [zoneWarnings, setZoneWarnings] = useState<ZoneWarning[]>([]);
   const [pending, setPending] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Zone | null>(null);
 
@@ -62,14 +63,24 @@ export function Workspace({
 
   function openCreateZone() {
     setEditingZone(null);
+    setZoneWarnings([]);
     setZoneFormError(null);
     setZoneDialogOpen(true);
   }
 
   function openEditZone(zone: Zone) {
     setEditingZone(zone);
+    setZoneWarnings([]);
     setZoneFormError(null);
     setZoneDialogOpen(true);
+    void client
+      .getZoneWarnings(zone.id)
+      .then((warnings) => setZoneWarnings(warnings))
+      .catch((error: unknown) => {
+        if (error instanceof ApiRequestError && error.status === 401) {
+          onSessionExpired();
+        }
+      });
   }
 
   async function submitZone(input: ZoneInput) {
@@ -238,6 +249,11 @@ export function Workspace({
           onSessionExpired={onSessionExpired}
           onEditZone={() => openEditZone(selected)}
           onDeleteZone={() => setDeleteTarget(selected)}
+          onZoneRestored={(zone) =>
+            setZones((current) =>
+              current?.map((item) => (item.id === zone.id ? zone : item)) ?? [zone],
+            )
+          }
         />
       ) : (
         <div className="neodns-main">
@@ -266,6 +282,7 @@ export function Workspace({
       <ZoneDialog
         open={zoneDialogOpen}
         zone={editingZone}
+        warnings={zoneWarnings}
         pending={pending}
         error={zoneFormError}
         onClose={() => setZoneDialogOpen(false)}

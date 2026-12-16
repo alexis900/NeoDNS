@@ -7,7 +7,9 @@
 
 use axum::Json;
 use axum::extract::State;
-use neodns_core::{EngineSettings, Permission, SettingsService, SettingsUpdate, Snapshot};
+use neodns_core::{
+    EngineSettings, Permission, SettingsService, SettingsUpdate, Snapshot, zone_warnings,
+};
 use neodns_dns::{BindConf, FilePublisher, render_named_conf, safe_acl, safe_path};
 use sha2::{Digest, Sha256};
 
@@ -296,6 +298,23 @@ fn checks(
         .zones
         .iter()
         .all(|zone| safe_path(&zone.name) && !zone.name.is_empty());
+    let mut warnings = Vec::new();
+    for zone in &snapshot.zones {
+        for warning in zone_warnings(
+            &zone.name,
+            zone.ns.as_deref(),
+            zone.records.iter().map(|record| {
+                (
+                    record.name.as_str(),
+                    record.record_type,
+                    record.value.as_str(),
+                )
+            }),
+        ) {
+            warnings.push(format!("{}: {}", zone.name, warning.message));
+        }
+    }
+    let glue_ok = warnings.is_empty();
     vec![
         PreviewCheckDto {
             name: "bind_paths".to_owned(),
@@ -320,6 +339,15 @@ fn checks(
             name: "zone_names".to_owned(),
             status: if zones_ok { "ok" } else { "error" }.to_owned(),
             detail: format!("{} zonas revisadas", snapshot.zones.len()),
+        },
+        PreviewCheckDto {
+            name: "zone_glue".to_owned(),
+            status: if glue_ok { "ok" } else { "warning" }.to_owned(),
+            detail: if glue_ok {
+                "sin avisos de glue o delegación".to_owned()
+            } else {
+                warnings.join("; ")
+            },
         },
         PreviewCheckDto {
             name: "named_checkconf".to_owned(),

@@ -26,6 +26,7 @@ import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { RecordDialog } from './RecordDialog.js';
 import { RecordHistoryCard } from './RecordHistoryCard.js';
+import { ZoneConfigHistoryCard } from './ZoneConfigHistoryCard.js';
 
 const PAGE_SIZE = 50;
 
@@ -37,6 +38,7 @@ export function RecordsView({
   onSessionExpired,
   onEditZone,
   onDeleteZone,
+  onZoneRestored,
 }: {
   client: ApiClient;
   zone: Zone;
@@ -45,6 +47,7 @@ export function RecordsView({
   onSessionExpired: () => void;
   onEditZone: () => void;
   onDeleteZone: () => void;
+  onZoneRestored?: (zone: Zone) => void;
 }) {
   const { t } = useI18n();
   const { notify } = useToast();
@@ -314,13 +317,25 @@ export function RecordsView({
       )}
 
       {showHistory ? (
-        <RecordHistoryCard
-          client={client}
-          zone={zone}
-          canWrite={canWrite}
-          onSessionExpired={onSessionExpired}
-          onRestored={() => void load()}
-        />
+        <>
+          <RecordHistoryCard
+            client={client}
+            zone={zone}
+            canWrite={canWrite}
+            onSessionExpired={onSessionExpired}
+            onRestored={() => void load()}
+          />
+          <ZoneConfigHistoryCard
+            client={client}
+            zone={zone}
+            canWrite={canWriteZone}
+            onSessionExpired={onSessionExpired}
+            onRestored={(restoredZone) => {
+              onZoneRestored?.(restoredZone);
+              void load();
+            }}
+          />
+        </>
       ) : null}
 
       {canWrite ? (

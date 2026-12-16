@@ -39,7 +39,9 @@ impl SnapshotService {
 
     async fn load_inner(&self, settings: Option<EngineSettings>) -> Result<Snapshot> {
         let zone_rows = sqlx::query(
-            "SELECT id, organization_id, organization_slug, name, default_ttl, soa_serial
+            "SELECT id, organization_id, organization_slug, name, default_ttl, soa_serial,
+                    primary_ns, admin_email, soa_refresh, soa_retry, soa_expire,
+                    soa_minimum, ns
                FROM zones
               WHERE enabled
               ORDER BY lower(name), organization_id",
@@ -87,6 +89,13 @@ impl SnapshotService {
                     .ok()
                     .and_then(|value| u32::try_from(value).ok())
                     .unwrap_or(0),
+                primary_ns: row.try_get("primary_ns")?,
+                admin_email: row.try_get("admin_email")?,
+                soa_refresh: to_u32(row.try_get("soa_refresh")?),
+                soa_retry: to_u32(row.try_get("soa_retry")?),
+                soa_expire: to_u32(row.try_get("soa_expire")?),
+                soa_minimum: to_u32(row.try_get("soa_minimum")?),
+                ns: row.try_get("ns")?,
                 records: records.remove(&id).unwrap_or_default(),
             });
         }

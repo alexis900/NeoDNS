@@ -83,6 +83,12 @@ configuración y las secciones de opciones que soporta. La consola usa esa
 información para mostrar las capacidades y desactivar el formulario si el
 agente es incompatible; sin agente se usa la matriz mínima estática.
 
+El SOA y los NS de cada zona salen de sus campos propios si están definidos; si
+están vacíos el agente usa `primary_ns`, `admin_email` y el NS de instalación de
+`agent.toml`, manteniendo el comportamiento anterior. Los cambios de estos
+campos se publican en el siguiente ciclo y quedan en el historial de
+configuración de la zona.
+
 `current.conf` es un symlink fijo a `current/named.conf`; la activación conmuta
 solo `current`. No edites ni enlaces manualmente `zones.conf` u `options.conf`:
 pertenecen al diseño anterior.

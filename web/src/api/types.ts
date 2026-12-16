@@ -137,6 +137,13 @@ export type Zone = {
   description: string;
   default_ttl: number;
   enabled: boolean;
+  primary_ns: string | null;
+  admin_email: string | null;
+  soa_refresh: number | null;
+  soa_retry: number | null;
+  soa_expire: number | null;
+  soa_minimum: number | null;
+  ns: string[] | null;
   organization: string;
   created_at: string;
   updated_at: string;
@@ -147,6 +154,37 @@ export type ZoneInput = {
   description: string;
   default_ttl: number;
   enabled?: boolean;
+  primary_ns?: string | null;
+  admin_email?: string | null;
+  soa_refresh?: number | null;
+  soa_retry?: number | null;
+  soa_expire?: number | null;
+  soa_minimum?: number | null;
+  ns?: string[] | null;
+};
+
+export type ZoneWarning = {
+  code: string;
+  subject: string;
+  message: string;
+};
+
+export type ZoneConfigChange = {
+  field: string;
+  before: string | null;
+  after: string | null;
+};
+
+export type ZoneConfigRevision = {
+  id: number;
+  zone_id: string;
+  action: 'created' | 'updated' | 'restored';
+  restored_from: number | null;
+  config_hash: string;
+  actor_id: string | null;
+  actor_email: string | null;
+  created_at: string;
+  changes: ZoneConfigChange[];
 };
 
 export type RecordType = string;
@@ -210,6 +248,9 @@ export type ApiClient = {
   createZone(input: ZoneInput): Promise<Zone>;
   updateZone(id: string, input: ZoneInput): Promise<Zone>;
   deleteZone(id: string): Promise<void>;
+  getZoneWarnings(zoneId: string): Promise<ZoneWarning[]>;
+  listZoneConfigHistory(zoneId: string, params?: { limit?: number; offset?: number }): Promise<ZoneConfigRevision[]>;
+  restoreZoneConfig(zoneId: string, revisionId: number): Promise<Zone>;
   listRecordTypes(): Promise<RecordTypeInfo[]>;
   listRecords(
     zoneId: string,

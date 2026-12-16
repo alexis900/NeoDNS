@@ -938,15 +938,50 @@ impl FilePublisher {
     }
 
     fn render(&self, zone: &SnapshotZone) -> String {
+        let primary_ns = zone
+            .primary_ns
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || self.primary_ns.clone(),
+                |value| finish_name(value.to_owned()),
+            );
+        let admin_email = zone
+            .admin_email
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || self.admin_email.clone(),
+                |value| finish_name(value.to_owned()),
+            );
+        let refresh = zone.soa_refresh.unwrap_or(neodns_core::DEFAULT_SOA_REFRESH);
+        let retry = zone.soa_retry.unwrap_or(neodns_core::DEFAULT_SOA_RETRY);
+        let expire = zone.soa_expire.unwrap_or(neodns_core::DEFAULT_SOA_EXPIRE);
+        let minimum = zone.soa_minimum.unwrap_or(neodns_core::DEFAULT_SOA_MINIMUM);
+        let ns_names: Vec<String> = zone
+            .ns
+            .as_ref()
+            .filter(|values| !values.is_empty())
+            .map_or_else(
+                || vec![self.primary_ns.clone()],
+                |values| {
+                    values
+                        .iter()
+                        .map(|value| finish_name(value.clone()))
+                        .collect()
+                },
+            );
         let mut out = String::new();
         writeln!(&mut out, "$TTL {}", zone.default_ttl).expect("write to string");
         writeln!(
             &mut out,
-            "@ IN SOA {} {} (\n  {} 3600 600 86400 300\n)",
-            self.primary_ns, self.admin_email, zone.soa_serial
+            "@ IN SOA {} {} (\n  {} {} {} {} {}\n)",
+            primary_ns, admin_email, zone.soa_serial, refresh, retry, expire, minimum
         )
         .expect("write to string");
-        writeln!(&mut out, "@ IN NS {}", self.primary_ns).expect("write to string");
+        for name in &ns_names {
+            writeln!(&mut out, "@ IN NS {name}").expect("write to string");
+        }
         for record in &zone.records {
             out.push_str(&render_record(record));
         }
@@ -1291,6 +1326,13 @@ mod tests {
                 name: "test.home.arpa".to_owned(),
                 default_ttl: 300,
                 soa_serial: 1,
+                primary_ns: None,
+                admin_email: None,
+                soa_refresh: None,
+                soa_retry: None,
+                soa_expire: None,
+                soa_minimum: None,
+                ns: None,
                 records: vec![
                     SnapshotRecord {
                         id: Uuid::now_v7(),
@@ -1362,6 +1404,35 @@ mod tests {
 
         let manifest = fs::read_to_string(active.join("manifest.json")).unwrap();
         assert!(manifest.contains("\"version\": \"0123456789abcdef\""));
+    }
+
+    #[tokio::test]
+    async fn renders_zone_soa_and_ns_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = publisher(directory.path());
+        let mut snapshot = snapshot();
+        let zone = &mut snapshot.zones[0];
+        zone.primary_ns = Some("ns2.test.home.arpa".to_owned());
+        zone.admin_email = Some("dns-admin.test.home.arpa".to_owned());
+        zone.soa_refresh = Some(1800);
+        zone.soa_retry = Some(300);
+        zone.soa_expire = Some(1_209_600);
+        zone.soa_minimum = Some(120);
+        zone.ns = Some(vec![
+            "ns2.test.home.arpa".to_owned(),
+            "ns3.test.home.arpa".to_owned(),
+        ]);
+        zone.records
+            .push(snapshot_record("ns2", RecordType::A, "192.0.2.20"));
+        zone.records
+            .push(snapshot_record("ns3", RecordType::A, "192.0.2.21"));
+        publisher.apply(&snapshot).await.unwrap();
+        let active = active_directory(directory.path());
+        let body = fs::read_to_string(active.join("zones/test.home.arpa.zone")).unwrap();
+        assert!(body.contains("@ IN SOA ns2.test.home.arpa. dns-admin.test.home.arpa. ("));
+        assert!(body.contains("1 1800 300 1209600 120"));
+        assert!(body.contains("@ IN NS ns2.test.home.arpa."));
+        assert!(body.contains("@ IN NS ns3.test.home.arpa."));
     }
 
     #[tokio::test]
