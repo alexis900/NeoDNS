@@ -74,6 +74,10 @@ pub fn router(state: AppState) -> Router {
             get(settings::get_settings).put(settings::update_settings),
         )
         .route(
+            "/v1/settings/dns/capabilities",
+            get(settings::get_settings_capabilities),
+        )
+        .route(
             "/v1/settings/dns/revisions",
             get(settings::list_settings_revisions),
         )

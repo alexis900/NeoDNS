@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::audit::{self, AuditEvent};
 use crate::error::{DomainError, Result};
 use crate::model::Actor;
+use crate::settings::{BIND_SECTIONS, SETTINGS_SCHEMA_VERSION};
 
 /// Registered engine agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +56,52 @@ pub struct EngineZoneStatus {
     pub serial: Option<u32>,
 }
 
+/// Capabilities reported by an engine agent through the heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCapabilities {
+    /// Engine version reported by the agent, when known.
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    /// Settings schema version the agent understands.
+    #[serde(default)]
+    pub settings_schema_version: u32,
+    /// Option sections understood by the agent.
+    #[serde(default)]
+    pub sections: Vec<String>,
+}
+
+impl AgentCapabilities {
+    /// Static minimum matrix used when no agent has reported capabilities.
+    #[must_use]
+    pub fn minimum() -> Self {
+        Self {
+            engine_version: None,
+            settings_schema_version: SETTINGS_SCHEMA_VERSION,
+            sections: BIND_SECTIONS
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Truncates and filters untrusted capability values.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.engine_version = self
+            .engine_version
+            .map(|value| value.chars().take(200).collect());
+        let mut sections = Vec::new();
+        for section in self.sections {
+            if BIND_SECTIONS.contains(&section.as_str()) && !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        self.sections = sections;
+        self
+    }
+}
+
 /// Engine state kept by the server: agent, reported status and freeze flag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineState {
@@ -72,6 +119,8 @@ pub struct EngineState {
     pub frozen_at: Option<DateTime<Utc>>,
     /// Freeze reason.
     pub freeze_reason: Option<String>,
+    /// Capabilities reported by the agent, when available.
+    pub capabilities: Option<AgentCapabilities>,
 }
 
 /// Command delivered to an engine agent through the heartbeat channel.
@@ -312,7 +361,7 @@ impl PublicationService {
     ///
     /// The read and the clear happen in one statement so a concurrent
     /// `request_refresh` cannot be lost between them.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn heartbeat(
         &self,
         engine: &str,
@@ -321,6 +370,7 @@ impl PublicationService {
         confirmed_sequence: Option<u64>,
         confirmed_release: Option<&str>,
         status: Option<&EngineStatusReport>,
+        capabilities: Option<&AgentCapabilities>,
     ) -> Result<(Option<i64>, bool, u64)> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -345,6 +395,21 @@ impl PublicationService {
             sqlx::query(
                 "UPDATE dns_agents
                     SET status = $2, status_updated_at = now(), updated_at = now()
+                  WHERE engine = $1",
+            )
+            .bind(engine)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(capabilities) = capabilities {
+            let payload =
+                serde_json::to_value(capabilities.clone().sanitized()).map_err(|error| {
+                    DomainError::validation(format!("invalid agent capabilities: {error}"))
+                })?;
+            sqlx::query(
+                "UPDATE dns_agents
+                    SET capabilities = $2, updated_at = now()
                   WHERE engine = $1",
             )
             .bind(engine)
@@ -469,7 +534,7 @@ impl PublicationService {
     pub async fn engine_state(&self, engine: &str) -> Result<Option<EngineState>> {
         let row = sqlx::query(
             "SELECT engine, agent_version, last_seen_at, status, status_updated_at,
-                    frozen_at, freeze_reason
+                    frozen_at, freeze_reason, capabilities
                FROM dns_agents
               WHERE engine = $1",
         )
@@ -478,6 +543,7 @@ impl PublicationService {
         .await?;
         row.map(|row| {
             let status: Option<serde_json::Value> = row.try_get("status")?;
+            let capabilities: Option<serde_json::Value> = row.try_get("capabilities")?;
             Ok(EngineState {
                 engine: row.try_get("engine")?,
                 agent_version: row.try_get("agent_version")?,
@@ -486,6 +552,7 @@ impl PublicationService {
                 status_updated_at: row.try_get("status_updated_at")?,
                 frozen_at: row.try_get("frozen_at")?,
                 freeze_reason: row.try_get("freeze_reason")?,
+                capabilities: capabilities.and_then(|value| serde_json::from_value(value).ok()),
             })
         })
         .transpose()
@@ -864,5 +931,46 @@ impl PublicationService {
             state,
             last_error: last_error.map(|(_, error)| error),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_capabilities_cover_every_section() {
+        let capabilities = AgentCapabilities::minimum();
+        assert_eq!(
+            capabilities.settings_schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
+        assert_eq!(capabilities.sections.len(), BIND_SECTIONS.len());
+        for section in BIND_SECTIONS {
+            assert!(capabilities.sections.iter().any(|value| value == section));
+        }
+    }
+
+    #[test]
+    fn capabilities_are_sanitized_and_unknown_sections_are_dropped() {
+        let capabilities = AgentCapabilities {
+            engine_version: Some("BIND 9.20.30".to_owned()),
+            settings_schema_version: 1,
+            sections: vec![
+                "options".to_owned(),
+                "unknown".to_owned(),
+                "views".to_owned(),
+                "options".to_owned(),
+            ],
+        }
+        .sanitized();
+        assert_eq!(capabilities.sections, vec!["options", "views"]);
+        let long = AgentCapabilities {
+            engine_version: Some("x".repeat(300)),
+            settings_schema_version: 1,
+            sections: Vec::new(),
+        }
+        .sanitized();
+        assert_eq!(long.engine_version.unwrap().chars().count(), 200);
     }
 }

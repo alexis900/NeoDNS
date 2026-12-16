@@ -78,6 +78,11 @@ misma tarjeta. Cada guardado deja una revisión inmutable; desde **Servicios →
 Historial de configuración** puedes ver el diff y restaurar una revisión, lo que
 crea una revisión nueva y se publica en el siguiente ciclo del agente.
 
+El agente anuncia en cada heartbeat su versión, la versión del esquema de
+configuración y las secciones de opciones que soporta. La consola usa esa
+información para mostrar las capacidades y desactivar el formulario si el
+agente es incompatible; sin agente se usa la matriz mínima estática.
+
 `current.conf` es un symlink fijo a `current/named.conf`; la activación conmuta
 solo `current`. No edites ni enlaces manualmente `zones.conf` u `options.conf`:
 pertenecen al diseño anterior.

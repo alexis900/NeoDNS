@@ -4,8 +4,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use neodns_core::{
-    Actor, EngineState, EngineStatusReport, EngineZoneStatus, Permission, PublicationReport,
-    PublicationState, PublicationZone,
+    Actor, AgentCapabilities, EngineState, EngineStatusReport, EngineZoneStatus, Permission,
+    PublicationReport, PublicationState, PublicationZone,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -108,6 +108,8 @@ pub async fn heartbeat(
             body.engine, state.config.dns_engine
         )));
     }
+    let status = body.status.map(EngineStatusReport::from);
+    let capabilities = body.capabilities.map(AgentCapabilities::from);
     let (refresh_request_seq, restore_detected, required_sequence) = state
         .publications
         .heartbeat(
@@ -116,7 +118,8 @@ pub async fn heartbeat(
             body.ack_refresh_seq,
             body.confirmed_sequence,
             body.confirmed_release.as_deref(),
-            body.status.map(EngineStatusReport::from).as_ref(),
+            status.as_ref(),
+            capabilities.as_ref(),
         )
         .await?;
     let command = state
@@ -179,6 +182,35 @@ pub struct HeartbeatRequest {
     /// BIND status reported by the agent.
     #[serde(default)]
     pub status: Option<EngineStatusRequest>,
+    /// Engine capabilities reported by the agent.
+    #[serde(default)]
+    pub capabilities: Option<AgentCapabilitiesRequest>,
+}
+
+/// Agent capabilities sent with the heartbeat.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCapabilitiesRequest {
+    /// Engine version reported by the agent, when known.
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    /// Settings schema version understood by the agent.
+    #[serde(default)]
+    pub settings_schema_version: u32,
+    /// Option sections understood by the agent.
+    #[serde(default)]
+    pub sections: Vec<String>,
+}
+
+impl From<AgentCapabilitiesRequest> for AgentCapabilities {
+    fn from(request: AgentCapabilitiesRequest) -> Self {
+        Self {
+            engine_version: request.engine_version,
+            settings_schema_version: request.settings_schema_version,
+            sections: request.sections,
+        }
+        .sanitized()
+    }
 }
 
 /// BIND status sent by the agent.

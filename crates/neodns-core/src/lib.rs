@@ -28,14 +28,16 @@ pub use model::{
 };
 pub use permissions::{Permission, has_permission, role_permissions};
 pub use publications::{
-    AgentCommand, AgentCommandRecord, AgentStatus, EngineState, EngineStatusReport,
-    EngineZoneStatus, PublicationReport, PublicationService, PublicationState, PublicationSummary,
-    PublicationZone, ZonePublication,
+    AgentCapabilities, AgentCommand, AgentCommandRecord, AgentStatus, EngineState,
+    EngineStatusReport, EngineZoneStatus, PublicationReport, PublicationService, PublicationState,
+    PublicationSummary, PublicationZone, ZonePublication,
 };
 pub use records::RecordService;
 pub use settings::{
-    DEFAULT_PORT, EngineSettings, SETTINGS_SCHEMA_VERSION, SettingsChange, SettingsRevision,
-    SettingsService, SettingsUpdate, settings_changes,
+    BIND_SECTIONS, BindDnssecSection, BindLoggingSection, BindOptions, BindOptionsSection,
+    BindSecuritySection, BindStatisticsSection, BindViewsSection, DEFAULT_PORT, EngineSettings,
+    SETTINGS_SCHEMA_VERSION, SettingsChange, SettingsRevision, SettingsService, SettingsUpdate,
+    settings_changes,
 };
 pub use snapshot::{Snapshot, SnapshotRecord, SnapshotService, SnapshotZone, snapshot_version};
 pub use zones::ZoneService;

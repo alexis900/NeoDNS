@@ -517,7 +517,22 @@ describe('settings preview', () => {
           allow_query: ['any'],
           listen_on_v6: false,
           port: 53,
+          bind_options: {
+            options: {},
+            security: {},
+            logging: {},
+            statistics: {},
+            dnssec: {},
+            views: {},
+          },
           updated_at: null,
+        }),
+        getDnsSettingsCapabilities: async () => ({
+          source: 'agent',
+          agent_version: '0.6.0',
+          engine_version: 'BIND 9.20.30',
+          settings_schema_version: 1,
+          sections: ['options', 'security', 'logging', 'statistics', 'dnssec', 'views'],
         }),
         previewDnsSettings: async () => ({
           changed: true,
@@ -531,6 +546,14 @@ describe('settings preview', () => {
             allow_query: ['any'],
             listen_on_v6: false,
             port: 53,
+            bind_options: {
+              options: {},
+              security: {},
+              logging: {},
+              statistics: {},
+              dnssec: {},
+              views: {},
+            },
             updated_at: null,
           },
           zones: [{ id: 'zone-1', name: 'homelab.arpa', records: 2, sha256: 'a'.repeat(64) }],
@@ -564,6 +587,8 @@ describe('settings preview', () => {
         });
         assert.match(container.innerHTML, /ACL de consulta/);
         assert.match(container.innerHTML, /Puerto/);
+        assert.match(container.innerHTML, /BIND 9\.20\.30/);
+        assert.match(container.innerHTML, /Esquema de configuración/);
         const button = [...container.querySelectorAll('button')].find((item) =>
           item.textContent?.includes('Previsualizar'),
         );
@@ -577,6 +602,66 @@ describe('settings preview', () => {
         assert.match(html, /Cambios pendientes/);
         assert.match(html, /recursion yes/);
         assert.match(html, /1 zonas y 2 registros/);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  });
+
+  it('disables the form when the agent does not support the settings schema', async () => {
+    await withDom(async (dom) => {
+      const client = {
+        getDnsSettings: async () => ({
+          engine: 'bind',
+          forwarders: [],
+          recursion: false,
+          dnssec_validation: true,
+          listen_addresses: [],
+          allow_transfer: [],
+          allow_query: ['any'],
+          listen_on_v6: false,
+          port: 53,
+          bind_options: {
+            options: {},
+            security: {},
+            logging: {},
+            statistics: {},
+            dnssec: {},
+            views: {},
+          },
+          updated_at: null,
+        }),
+        getDnsSettingsCapabilities: async () => ({
+          source: 'agent',
+          agent_version: '0.5.0',
+          engine_version: 'BIND 9.20.30',
+          settings_schema_version: 0,
+          sections: [],
+        }),
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(EngineSettingsCard, {
+                client,
+                permissions: ['neodns.settings.read'],
+                onSessionExpired: () => {},
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        const html = container.innerHTML;
+        assert.match(html, /no soporta el esquema actual/);
+        const save = [...container.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Guardar configuración'),
+        );
+        assert.ok(save && save.disabled, 'save button disabled');
+        const input = container.querySelector('input');
+        assert.ok(input && input.disabled, 'settings input disabled');
       } finally {
         await act(async () => root.unmount());
       }

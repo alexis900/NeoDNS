@@ -63,6 +63,10 @@ pub(super) fn snapshot_version_with(
                 }
                 None => hasher.update([0]),
             }
+            if let Ok(bytes) = serde_json::to_vec(&settings.bind_options) {
+                hash_len(&mut hasher, bytes.len());
+                hasher.update(bytes);
+            }
         }
         None => hasher.update([0]),
     }
@@ -205,6 +209,7 @@ mod tests {
             listen_on_v6: false,
             port: crate::settings::DEFAULT_PORT,
             schema_version: Some(crate::settings::SETTINGS_SCHEMA_VERSION),
+            bind_options: crate::settings::BindOptions::default(),
             updated_at: None,
         };
         let first = snapshot_version_with(&zones, Some(&settings(vec!["8.8.8.8".to_owned()])));

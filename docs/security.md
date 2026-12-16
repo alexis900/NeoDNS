@@ -32,6 +32,8 @@
 | Comandos de agente | Allowlist (`rollback`/`reload`/`notify`/`validate`), token de servicio, resultado acotado |
 | Historial | Revisiones por tenant; restaurar exige `record.write` |
 | Historial de configuración | Revisiones inmutables con hash; listar y restaurar exige `settings.read`/`settings.write` y organización de control |
+| Capacidades del agente | Solo organización de control; se filtran secciones desconocidas y se acotan versiones antes de guardarlas |
+| Secciones de opciones | `BindOptions` y la API rechazan claves desconocidas; sin esquema abierto |
 | Logout | Revoca sesión local y refresh token; `end_session` con `id_token_hint` |
 | Aislamiento | Toda consulta filtra por `organization_id` de la sesión |
 | Auditoría | Append-only por trigger, cadena SHA-256 y `audit verify` |

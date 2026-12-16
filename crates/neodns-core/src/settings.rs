@@ -25,9 +25,73 @@ const MAX_ALLOW_QUERY: usize = 50;
 pub const DEFAULT_PORT: u16 = 53;
 /// Version of the engine settings schema written into snapshots.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// Stable sections of the engine options model.
+pub const BIND_SECTIONS: [&str; 6] = [
+    "options",
+    "security",
+    "logging",
+    "statistics",
+    "dnssec",
+    "views",
+];
+
+/// Structured engine options, split into stable sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindOptions {
+    /// General options.
+    #[serde(default)]
+    pub options: BindOptionsSection,
+    /// Security and ACL options.
+    #[serde(default)]
+    pub security: BindSecuritySection,
+    /// Logging channels and categories.
+    #[serde(default)]
+    pub logging: BindLoggingSection,
+    /// Statistics and metrics.
+    #[serde(default)]
+    pub statistics: BindStatisticsSection,
+    /// DNSSEC policy and signing.
+    #[serde(default)]
+    pub dnssec: BindDnssecSection,
+    /// Views and split-horizon policies.
+    #[serde(default)]
+    pub views: BindViewsSection,
+}
+
+/// General engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindOptionsSection {}
+
+/// Security engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindSecuritySection {}
+
+/// Logging engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindLoggingSection {}
+
+/// Statistics engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindStatisticsSection {}
+
+/// DNSSEC engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindDnssecSection {}
+
+/// Views engine options section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BindViewsSection {}
 
 /// Engine settings. Defaults are safe for an authoritative-only server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineSettings {
     /// Engine key.
     pub engine: String,
@@ -53,6 +117,9 @@ pub struct EngineSettings {
     /// Schema version of these settings. Absent in pre-0.6 snapshots.
     #[serde(default)]
     pub schema_version: Option<u32>,
+    /// Structured options, split into stable sections.
+    #[serde(default)]
+    pub bind_options: BindOptions,
     /// Last change, absent for defaults.
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -74,6 +141,7 @@ impl EngineSettings {
             // No row yet: the agent keeps using its local fallback until an
             // operator saves the new options from the console.
             schema_version: None,
+            bind_options: BindOptions::default(),
             updated_at: None,
         }
     }
@@ -116,6 +184,7 @@ pub struct SettingsChange {
 
 /// Input for updating settings.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsUpdate {
     /// Upstream resolvers.
     #[serde(default)]
@@ -142,6 +211,9 @@ pub struct SettingsUpdate {
     /// UDP/TCP listening port.
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Structured options, split into stable sections.
+    #[serde(default)]
+    pub bind_options: BindOptions,
 }
 
 fn default_true() -> bool {
@@ -170,7 +242,7 @@ impl SettingsService {
         let row = sqlx::query(
             "SELECT engine, forwarders, recursion, dnssec_validation,
                     listen_addresses, allow_transfer, allow_query,
-                    listen_on_v6, port, options_configured, updated_at
+                    listen_on_v6, port, bind_options, options_configured, updated_at
                FROM dns_settings
               WHERE engine = $1",
         )
@@ -217,6 +289,7 @@ impl SettingsService {
             listen_on_v6: input.listen_on_v6,
             port: input.port,
             schema_version: Some(SETTINGS_SCHEMA_VERSION),
+            bind_options: input.bind_options.clone(),
             updated_at: None,
         })
     }
@@ -285,6 +358,7 @@ impl SettingsService {
             allow_query: Some(previous.allow_query),
             listen_on_v6: previous.listen_on_v6,
             port: previous.port,
+            bind_options: previous.bind_options,
         };
         let validated = Self::validate(engine, &update)?;
         let settings = write_settings(
@@ -373,8 +447,8 @@ async fn write_settings(
         "INSERT INTO dns_settings (
             engine, forwarders, recursion, dnssec_validation,
             listen_addresses, allow_transfer, allow_query,
-            listen_on_v6, port, options_configured, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now(), now())
+            listen_on_v6, port, bind_options, options_configured, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true, now(), now())
          ON CONFLICT (engine) DO UPDATE
             SET forwarders = EXCLUDED.forwarders,
                 recursion = EXCLUDED.recursion,
@@ -384,11 +458,12 @@ async fn write_settings(
                 allow_query = EXCLUDED.allow_query,
                 listen_on_v6 = EXCLUDED.listen_on_v6,
                 port = EXCLUDED.port,
+                bind_options = EXCLUDED.bind_options,
                 options_configured = true,
                 updated_at = now()
          RETURNING engine, forwarders, recursion, dnssec_validation,
                    listen_addresses, allow_transfer, allow_query,
-                   listen_on_v6, port, options_configured, updated_at",
+                   listen_on_v6, port, bind_options, options_configured, updated_at",
     )
     .bind(engine)
     .bind(&settings.forwarders)
@@ -399,6 +474,7 @@ async fn write_settings(
     .bind(&settings.allow_query)
     .bind(settings.listen_on_v6)
     .bind(i32::from(settings.port))
+    .bind(bind_options_json(settings)?)
     .fetch_one(&mut **tx)
     .await?;
     let stored = settings_from_row(&row)?;
@@ -419,6 +495,7 @@ async fn write_settings(
             "allow_query": stored.allow_query,
             "listen_on_v6": stored.listen_on_v6,
             "port": stored.port,
+            "bind_options": stored.bind_options,
             "revision_id": revision_id,
         }),
         None => json!({
@@ -430,6 +507,7 @@ async fn write_settings(
             "allow_query": stored.allow_query,
             "listen_on_v6": stored.listen_on_v6,
             "port": stored.port,
+            "bind_options": stored.bind_options,
         }),
     };
     audit::insert(
@@ -502,7 +580,19 @@ fn settings_from_row(row: &sqlx::postgres::PgRow) -> Result<EngineSettings> {
             .and_then(|value| u16::try_from(value).ok())
             .unwrap_or(DEFAULT_PORT),
         schema_version: options_configured.then_some(SETTINGS_SCHEMA_VERSION),
+        bind_options: parse_bind_options(row.try_get("bind_options")?)?,
         updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn bind_options_json(settings: &EngineSettings) -> Result<serde_json::Value> {
+    serde_json::to_value(&settings.bind_options)
+        .map_err(|error| DomainError::validation(format!("cannot serialize bind options: {error}")))
+}
+
+fn parse_bind_options(value: serde_json::Value) -> Result<BindOptions> {
+    serde_json::from_value(value).map_err(|error| {
+        DomainError::validation(format!("stored bind options are invalid: {error}"))
     })
 }
 
@@ -559,6 +649,11 @@ pub fn settings_changes(before: &EngineSettings, after: &EngineSettings) -> Vec<
             json!(after.listen_on_v6),
         ),
         ("port", json!(before.port), json!(after.port)),
+        (
+            "bind_options",
+            json!(&before.bind_options),
+            json!(&after.bind_options),
+        ),
     ];
     let mut changes = Vec::new();
     for (field, before, after) in fields {
@@ -679,7 +774,30 @@ mod tests {
             allow_query: Some(vec!["any".to_owned()]),
             listen_on_v6: false,
             port: DEFAULT_PORT,
+            bind_options: BindOptions::default(),
         }
+    }
+
+    #[test]
+    fn bind_options_reject_unknown_fields_and_keep_stable_sections() {
+        let options: BindOptions = serde_json::from_value(serde_json::json!({})).unwrap();
+        let value = serde_json::to_value(&options).unwrap();
+        for section in BIND_SECTIONS {
+            assert_eq!(value[section], serde_json::json!({}));
+        }
+        assert!(serde_json::from_value::<BindOptions>(serde_json::json!({"unknown": {}})).is_err());
+        assert!(
+            serde_json::from_value::<BindOptions>(
+                serde_json::json!({"options": {"unsupported": true}})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<BindOptions>(
+                serde_json::json!({"views": {"unsupported": true}})
+            )
+            .is_err()
+        );
     }
 
     #[test]

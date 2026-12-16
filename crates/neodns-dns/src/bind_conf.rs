@@ -268,6 +268,7 @@ mod tests {
             listen_on_v6: true,
             port: 5353,
             schema_version: Some(neodns_core::SETTINGS_SCHEMA_VERSION),
+            bind_options: neodns_core::BindOptions::default(),
             updated_at: None,
         };
         let body = render_named_conf(&snapshot(Some(settings)), &conf()).expect("render");
@@ -300,6 +301,7 @@ mod tests {
             listen_on_v6: true,
             port: 5353,
             schema_version: None,
+            bind_options: neodns_core::BindOptions::default(),
             updated_at: None,
         };
         let body = render_named_conf(&snapshot(Some(settings)), &legacy).expect("render");
@@ -327,6 +329,7 @@ mod tests {
             listen_on_v6: false,
             port: neodns_core::DEFAULT_PORT,
             schema_version: Some(neodns_core::SETTINGS_SCHEMA_VERSION),
+            bind_options: neodns_core::BindOptions::default(),
             updated_at: None,
         };
         assert!(render_named_conf(&snapshot(Some(settings)), &conf()).is_err());
