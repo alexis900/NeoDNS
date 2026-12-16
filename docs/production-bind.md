@@ -1,5 +1,7 @@
 # BIND en producción
 
+Compatibilidad verificada: [bind-compatibility.md](bind-compatibility.md).
+
 Runbook para publicar zonas de NeoDNS en un BIND 9 real. El agente de pruebas de
 `deploy/bind-test/` no es un despliegue de producción: sirve para validar el
 snapshot y el contrato de publicación.

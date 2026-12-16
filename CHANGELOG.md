@@ -30,6 +30,10 @@ Todas las versiones notables se documentan aquí. El formato sigue
   /v1/zones/{id}/config-history` y `POST .../{revision_id}/restore`). La consola
   añade el editor SOA/NS, los avisos y la tarjeta de historial de configuración
   de zona.
+- Arnés de CI con BIND 9.20 real: ejemplo `bind_fixture`, job `bind` con
+  `named-checkconf`, `named-checkzone`, arranque de `named` y consulta `dig`, y
+  corpus determinista de validación hostil. Matriz en
+  `docs/bind-compatibility.md`; 9.18/9.22 quedan sin verificar.
 
 ## [0.5.0] - 2026-12-04
 
