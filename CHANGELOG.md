@@ -12,6 +12,11 @@ Todas las versiones notables se documentan aquí. El formato sigue
   snapshot y se editan desde la consola. La migración `0017` añade las columnas
   con valores seguros; `agent.toml` queda como fallback para snapshots
   anteriores a 0.6 y el agente avisa una vez.
+- Historial de configuración BIND con `dns_settings_revisions`: cada guardado
+  crea una revisión inmutable con hash SHA-256, diff y restauración. La
+  restauración crea una revisión nueva y queda auditada. Nuevos endpoints
+  `GET /v1/settings/dns/revisions`, `GET .../{id}` y
+  `POST .../{id}/restore`.
 
 ## [0.5.0] - 2026-12-04
 

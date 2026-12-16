@@ -119,6 +119,10 @@ async fn installation_settings_are_limited_to_the_control_organization() {
     let (status, _) = other.call("GET", "/v1/settings/dns", false, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = other
+        .call("GET", "/v1/settings/dns/revisions", false, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = other
         .call(
             "PUT",
             "/v1/settings/dns",
@@ -166,4 +170,163 @@ async fn control_organization_is_matched_by_id_not_slug() {
     let impostor = harness_with(Uuid::now_v7(), "homelab", ALL, config).await;
     let (status, _) = impostor.call("GET", "/v1/settings/dns", false, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+#[allow(clippy::too_many_lines)]
+async fn settings_revisions_are_listed_diffed_and_restored() {
+    let admin = control_harness(ALL).await;
+    sqlx::query("DELETE FROM dns_settings_revisions")
+        .execute(&admin.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM dns_settings WHERE engine = 'bind'")
+        .execute(&admin.pool)
+        .await
+        .unwrap();
+
+    let first = json!({
+        "forwarders": ["8.8.8.8"],
+        "recursion": true,
+        "dnssec_validation": true,
+        "listen_addresses": [],
+        "allow_transfer": [],
+        "allow_query": ["192.0.2.0/24"],
+        "listen_on_v6": true,
+        "port": 5353
+    });
+    let second = json!({
+        "forwarders": [],
+        "recursion": false,
+        "dnssec_validation": true,
+        "listen_addresses": [],
+        "allow_transfer": [],
+        "allow_query": ["any"],
+        "listen_on_v6": false,
+        "port": 53
+    });
+    for body in [&first, &second] {
+        let (status, _) = admin
+            .call("PUT", "/v1/settings/dns", true, Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, list) = admin
+        .call("GET", "/v1/settings/dns/revisions", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let list = list.expect("revisions");
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["action"], "updated");
+    assert_eq!(list[1]["action"], "created");
+    let created_id = list[1]["id"].as_i64().unwrap();
+    assert_eq!(list[1]["config_hash"].as_str().unwrap().len(), 64);
+
+    let (status, detail) = admin
+        .call(
+            "GET",
+            &format!("/v1/settings/dns/revisions/{created_id}"),
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = detail.expect("revision detail");
+    let changes = detail["changes"].as_array().unwrap();
+    for (field, before, after) in [
+        ("allow_query", json!(["any"]), json!(["192.0.2.0/24"])),
+        ("listen_on_v6", json!(false), json!(true)),
+        ("port", json!(53), json!(5353)),
+        ("recursion", json!(false), json!(true)),
+    ] {
+        let change = changes
+            .iter()
+            .find(|change| change["field"] == field)
+            .unwrap_or_else(|| panic!("missing change for {field}"));
+        assert_eq!(change["before"], before);
+        assert_eq!(change["after"], after);
+    }
+
+    let (status, restored) = admin
+        .call(
+            "POST",
+            &format!("/v1/settings/dns/revisions/{created_id}/restore"),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let restored = restored.expect("restored settings");
+    assert_eq!(restored["allow_query"], json!(["192.0.2.0/24"]));
+    assert_eq!(restored["listen_on_v6"], true);
+    assert_eq!(restored["port"], 5353);
+    assert_eq!(restored["recursion"], true);
+
+    let (status, list) = admin
+        .call("GET", "/v1/settings/dns/revisions", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let list = list.expect("revisions after restore");
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list[0]["action"], "restored");
+    assert_eq!(list[0]["restored_from"], created_id);
+
+    let (status, current) = admin.call("GET", "/v1/settings/dns", false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        current.expect("current")["allow_query"],
+        json!(["192.0.2.0/24"])
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+          WHERE action = 'dns.settings.restored' AND resource_id = 'bind'",
+    )
+    .fetch_one(&admin.pool)
+    .await
+    .unwrap();
+    assert!(audited >= 1);
+
+    let config = ApiConfig {
+        snapshot_token: Some("test-snapshot-token".to_owned()),
+        control_organization: Some(ControlOrganization {
+            id: admin.organization_id,
+        }),
+        ..ApiConfig::default()
+    };
+    let reader = harness_with(
+        admin.organization_id,
+        "homelab",
+        &["neodns.settings.read"],
+        config,
+    )
+    .await;
+    let (status, _) = reader
+        .call("GET", "/v1/settings/dns/revisions", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = reader
+        .call(
+            "GET",
+            &format!("/v1/settings/dns/revisions/{created_id}"),
+            false,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = reader
+        .call(
+            "POST",
+            &format!("/v1/settings/dns/revisions/{created_id}/restore"),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = admin
+        .call("GET", "/v1/settings/dns/revisions/999999999", false, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

@@ -73,6 +73,18 @@ pub fn router(state: AppState) -> Router {
             "/v1/settings/dns",
             get(settings::get_settings).put(settings::update_settings),
         )
+        .route(
+            "/v1/settings/dns/revisions",
+            get(settings::list_settings_revisions),
+        )
+        .route(
+            "/v1/settings/dns/revisions/{id}",
+            get(settings::get_settings_revision),
+        )
+        .route(
+            "/v1/settings/dns/revisions/{id}/restore",
+            post(settings::restore_settings_revision),
+        )
         .route("/v1/dns/preview", post(preview::preview))
         .route("/healthz", get(system::health))
         .layer(DefaultBodyLimit::max(body_limit))

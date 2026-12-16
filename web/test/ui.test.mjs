@@ -20,6 +20,7 @@ let AccountView;
 let Workspace;
 let EngineControlCard;
 let EngineSettingsCard;
+let SettingsHistoryCard;
 let RecordHistoryCard;
 let RecordsView;
 let ToastProvider;
@@ -42,6 +43,7 @@ before(async () => {
   ({ Workspace } = await server.ssrLoadModule('./src/layout/Workspace.tsx'));
   ({ EngineControlCard } = await server.ssrLoadModule('./src/services/EngineControlCard.tsx'));
   ({ EngineSettingsCard } = await server.ssrLoadModule('./src/services/EngineSettingsCard.tsx'));
+  ({ SettingsHistoryCard } = await server.ssrLoadModule('./src/services/SettingsHistoryCard.tsx'));
   ({ RecordHistoryCard } = await server.ssrLoadModule('./src/zones/RecordHistoryCard.tsx'));
   ({ RecordsView } = await server.ssrLoadModule('./src/zones/RecordsView.tsx'));
   ({ ToastProvider } = await server.ssrLoadModule('@neoui/react'));
@@ -343,6 +345,14 @@ function withDom(callback) {
   const dom = new JSDOM('<!doctype html><html lang="es"><body><div id="root"></div></body></html>', {
     url: 'https://neodns.example/',
   });
+  if (dom.window.HTMLDialogElement) {
+    dom.window.HTMLDialogElement.prototype.showModal ??= function showModal() {
+      this.setAttribute('open', '');
+    };
+    dom.window.HTMLDialogElement.prototype.close ??= function close() {
+      this.removeAttribute('open');
+    };
+  }
   const previous = {
     window: globalThis.window,
     document: globalThis.document,
@@ -629,5 +639,131 @@ describe('zone enabled state', () => {
     );
     assert.match(html, /Reactivar zona/);
     assert.match(html, /disabled/);
+  });
+});
+
+describe('settings history', () => {
+  it('lists revisions and restores one after showing the diff', async () => {
+    await withDom(async (dom) => {
+      const restored = [];
+      const client = {
+        listDnsSettingsRevisions: async () => [
+          {
+            id: 2,
+            engine: 'bind',
+            action: 'updated',
+            restored_from: null,
+            config_hash: 'b'.repeat(64),
+            actor_id: null,
+            actor_email: 'admin@example.com',
+            created_at: '2026-12-15T10:00:00Z',
+          },
+          {
+            id: 1,
+            engine: 'bind',
+            action: 'created',
+            restored_from: null,
+            config_hash: 'a'.repeat(64),
+            actor_id: null,
+            actor_email: 'admin@example.com',
+            created_at: '2026-12-15T09:00:00Z',
+          },
+        ],
+        getDnsSettingsRevision: async (id) => ({
+          id,
+          engine: 'bind',
+          action: 'created',
+          restored_from: null,
+          config_hash: 'a'.repeat(64),
+          actor_id: null,
+          actor_email: 'admin@example.com',
+          created_at: '2026-12-15T09:00:00Z',
+          config: {
+            engine: 'bind',
+            forwarders: [],
+            recursion: true,
+            dnssec_validation: true,
+            listen_addresses: [],
+            allow_transfer: [],
+            allow_query: ['192.0.2.0/24'],
+            listen_on_v6: true,
+            port: 5353,
+            updated_at: null,
+          },
+          changes: [
+            { field: 'allow_query', before: ['any'], after: ['192.0.2.0/24'] },
+          ],
+        }),
+        restoreDnsSettingsRevision: async (id) => {
+          restored.push(id);
+          return {
+            engine: 'bind',
+            forwarders: [],
+            recursion: true,
+            dnssec_validation: true,
+            listen_addresses: [],
+            allow_transfer: [],
+            allow_query: ['192.0.2.0/24'],
+            listen_on_v6: true,
+            port: 5353,
+            updated_at: null,
+          };
+        },
+      };
+      const container = dom.window.document.getElementById('root');
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            wrap(
+              React.createElement(SettingsHistoryCard, {
+                client,
+                canWrite: true,
+                onSessionExpired: () => {},
+                onRestored: (settings) => restored.push(settings),
+              }),
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        assert.match(container.innerHTML, /Historial de configuración/);
+        assert.match(container.innerHTML, /Actualizada/);
+        assert.match(container.innerHTML, /Ver diff/);
+        const view = [...container.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Ver diff'),
+        );
+        assert.ok(view, 'view diff button');
+        await act(async () => {
+          view.click();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        assert.match(container.innerHTML, /allow_query/);
+        assert.match(container.innerHTML, /192\.0\.2\.0\/24/);
+        const detailDialog = container.querySelector('dialog[open]');
+        assert.ok(detailDialog, 'diff dialog');
+        const restore = [...detailDialog.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Restaurar'),
+        );
+        assert.ok(restore, 'restore button');
+        await act(async () => {
+          restore.click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        const openDialog = container.querySelector('dialog[open]');
+        assert.ok(openDialog, 'restore confirmation dialog');
+        const confirm = [...openDialog.querySelectorAll('button')].find((item) =>
+          item.textContent?.includes('Restaurar'),
+        );
+        assert.ok(confirm, 'restore confirmation button');
+        await act(async () => {
+          confirm.click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        assert.deepEqual(restored[0], 2);
+        assert.ok(restored[1], 'settings callback');
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
   });
 });

@@ -52,6 +52,9 @@ use utoipa::OpenApi;
         crate::publications::command_result,
         crate::settings::get_settings,
         crate::settings::update_settings,
+        crate::settings::list_settings_revisions,
+        crate::settings::get_settings_revision,
+        crate::settings::restore_settings_revision,
         crate::preview::preview
     ),
     components(schemas(
@@ -77,6 +80,9 @@ use utoipa::OpenApi;
         crate::dto::SnapshotRecordDto,
         crate::dto::SettingsDto,
         crate::dto::SettingsUpdateRequest,
+        crate::dto::SettingsRevisionSummaryDto,
+        crate::dto::SettingsRevisionDto,
+        crate::dto::SettingsChangeDto,
         crate::dto::PreviewRequest,
         crate::dto::PreviewBind,
         crate::dto::PreviewDto,

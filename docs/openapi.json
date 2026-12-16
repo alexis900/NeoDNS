@@ -1102,6 +1102,166 @@
         }
       }
     },
+    "/v1/settings/dns/revisions": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Lists the engine settings revisions, newest first.",
+        "operationId": "list_settings_revisions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Maximum number of revisions (1-200).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Offset for pagination.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingsRevisionSummaryDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/settings/dns/revisions/{id}": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Returns one settings revision and the diff against the current settings.",
+        "operationId": "get_settings_revision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Revision row id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsRevisionDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/settings/dns/revisions/{id}/restore": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Restores one settings revision as a new revision.",
+        "operationId": "restore_settings_revision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Revision row id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/system/changelog": {
       "get": {
         "tags": [
@@ -3210,6 +3370,27 @@
           }
         }
       },
+      "SettingsChangeDto": {
+        "type": "object",
+        "description": "One changed setting.",
+        "required": [
+          "field",
+          "before",
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "description": "Value after the change."
+          },
+          "before": {
+            "description": "Value before the change."
+          },
+          "field": {
+            "type": "string",
+            "description": "Field name."
+          }
+        }
+      },
       "SettingsDto": {
         "type": "object",
         "description": "Engine settings published to the agent.",
@@ -3282,6 +3463,135 @@
             ],
             "format": "date-time",
             "description": "Last change."
+          }
+        }
+      },
+      "SettingsRevisionDto": {
+        "type": "object",
+        "description": "Full settings revision with the diff against the current settings.",
+        "required": [
+          "id",
+          "engine",
+          "action",
+          "config",
+          "config_hash",
+          "created_at",
+          "changes"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`created`, `updated` or `restored`."
+          },
+          "actor_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor email."
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Actor subject."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsChangeDto"
+            },
+            "description": "Changes that restoring this revision would apply."
+          },
+          "config": {
+            "$ref": "#/components/schemas/SettingsDto",
+            "description": "Full settings snapshot."
+          },
+          "config_hash": {
+            "type": "string",
+            "description": "SHA-256 of the canonical config."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the revision was created."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision row id."
+          },
+          "restored_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Source revision for a restore."
+          }
+        }
+      },
+      "SettingsRevisionSummaryDto": {
+        "type": "object",
+        "description": "One settings revision summary.",
+        "required": [
+          "id",
+          "engine",
+          "action",
+          "config_hash",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`created`, `updated` or `restored`."
+          },
+          "actor_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor email."
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Actor subject."
+          },
+          "config_hash": {
+            "type": "string",
+            "description": "SHA-256 of the canonical config."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the revision was created."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Engine key."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision row id."
+          },
+          "restored_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Source revision for a restore."
           }
         }
       },

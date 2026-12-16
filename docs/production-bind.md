@@ -74,7 +74,9 @@ el snapshot. En una instalación existente, `allow_query` y `listen_on_v6` de
 `agent.toml` siguen mandando hasta el primer guardado en la consola; después el
 snapshot manda y `agent.toml` solo es fallback para snapshots anteriores a 0.6.
 Los ajustes de forwarders, recursión, DNSSEC y transferencia se editan en la
-misma tarjeta.
+misma tarjeta. Cada guardado deja una revisión inmutable; desde **Servicios →
+Historial de configuración** puedes ver el diff y restaurar una revisión, lo que
+crea una revisión nueva y se publica en el siguiente ciclo del agente.
 
 `current.conf` es un symlink fijo a `current/named.conf`; la activación conmuta
 solo `current`. No edites ni enlaces manualmente `zones.conf` u `options.conf`:

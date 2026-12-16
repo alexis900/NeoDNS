@@ -17,6 +17,7 @@ import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
 import { EngineControlCard } from './EngineControlCard.js';
 import { EngineSettingsCard } from './EngineSettingsCard.js';
+import { SettingsHistoryCard } from './SettingsHistoryCard.js';
 
 export function ServicesView({
   client,
@@ -35,6 +36,7 @@ export function ServicesView({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [settingsVersion, setSettingsVersion] = useState(0);
 
   async function load() {
     setLoading(true);
@@ -251,11 +253,20 @@ export function ServicesView({
       ) : null}
 
       {canSettings ? (
-        <EngineSettingsCard
-          client={client}
-          permissions={permissions}
-          onSessionExpired={onSessionExpired}
-        />
+        <>
+          <EngineSettingsCard
+            key={settingsVersion}
+            client={client}
+            permissions={permissions}
+            onSessionExpired={onSessionExpired}
+          />
+          <SettingsHistoryCard
+            client={client}
+            canWrite={permissions.includes('neodns.settings.write')}
+            onSessionExpired={onSessionExpired}
+            onRestored={() => setSettingsVersion((current) => current + 1)}
+          />
+        </>
       ) : null}
 
       <Alert tone="info">{t('services.note')}</Alert>
