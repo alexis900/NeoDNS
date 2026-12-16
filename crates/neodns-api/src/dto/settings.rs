@@ -1,7 +1,11 @@
 //! Engine settings request and response bodies.
 
 use chrono::{DateTime, Utc};
-use neodns_core::{EngineSettings, SettingsChange, SettingsRevision, SettingsUpdate};
+use neodns_core::{
+    BindDnssecSection, BindLoggingSection, BindOptions, BindOptionsSection, BindSecuritySection,
+    BindStatisticsSection, BindViewsSection, EngineSettings, SettingsChange, SettingsRevision,
+    SettingsUpdate,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -26,12 +30,15 @@ pub struct SettingsDto {
     pub listen_on_v6: bool,
     /// UDP/TCP listening port.
     pub port: u16,
+    /// Structured options split into stable sections.
+    pub bind_options: BindOptionsDto,
     /// Last change.
     pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Settings update body.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsUpdateRequest {
     /// Upstream resolvers, IP or `IP:port`.
     #[serde(default)]
@@ -57,6 +64,150 @@ pub struct SettingsUpdateRequest {
     /// UDP/TCP listening port.
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Structured options split into stable sections.
+    #[serde(default)]
+    pub bind_options: BindOptionsDto,
+}
+
+/// Structured engine options split into stable sections.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindOptionsDto {
+    /// General options.
+    #[serde(default)]
+    pub options: BindOptionsSectionDto,
+    /// Security and ACL options.
+    #[serde(default)]
+    pub security: BindSecuritySectionDto,
+    /// Logging channels and categories.
+    #[serde(default)]
+    pub logging: BindLoggingSectionDto,
+    /// Statistics and metrics.
+    #[serde(default)]
+    pub statistics: BindStatisticsSectionDto,
+    /// DNSSEC policy and signing.
+    #[serde(default)]
+    pub dnssec: BindDnssecSectionDto,
+    /// Views and split-horizon policies.
+    #[serde(default)]
+    pub views: BindViewsSectionDto,
+}
+
+/// General engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindOptionsSectionDto {}
+
+/// Security engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindSecuritySectionDto {}
+
+/// Logging engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindLoggingSectionDto {}
+
+/// Statistics engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindStatisticsSectionDto {}
+
+/// DNSSEC engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindDnssecSectionDto {}
+
+/// Views engine options section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BindViewsSectionDto {}
+
+impl From<BindOptions> for BindOptionsDto {
+    fn from(options: BindOptions) -> Self {
+        Self {
+            options: BindOptionsSectionDto::from(options.options),
+            security: BindSecuritySectionDto::from(options.security),
+            logging: BindLoggingSectionDto::from(options.logging),
+            statistics: BindStatisticsSectionDto::from(options.statistics),
+            dnssec: BindDnssecSectionDto::from(options.dnssec),
+            views: BindViewsSectionDto::from(options.views),
+        }
+    }
+}
+
+impl From<BindOptionsDto> for BindOptions {
+    fn from(options: BindOptionsDto) -> Self {
+        Self {
+            options: BindOptionsSection::from(options.options),
+            security: BindSecuritySection::from(options.security),
+            logging: BindLoggingSection::from(options.logging),
+            statistics: BindStatisticsSection::from(options.statistics),
+            dnssec: BindDnssecSection::from(options.dnssec),
+            views: BindViewsSection::from(options.views),
+        }
+    }
+}
+
+impl From<BindOptionsSection> for BindOptionsSectionDto {
+    fn from(_: BindOptionsSection) -> Self {
+        Self {}
+    }
+}
+impl From<BindOptionsSectionDto> for BindOptionsSection {
+    fn from(_: BindOptionsSectionDto) -> Self {
+        Self {}
+    }
+}
+impl From<BindSecuritySection> for BindSecuritySectionDto {
+    fn from(_: BindSecuritySection) -> Self {
+        Self {}
+    }
+}
+impl From<BindSecuritySectionDto> for BindSecuritySection {
+    fn from(_: BindSecuritySectionDto) -> Self {
+        Self {}
+    }
+}
+impl From<BindLoggingSection> for BindLoggingSectionDto {
+    fn from(_: BindLoggingSection) -> Self {
+        Self {}
+    }
+}
+impl From<BindLoggingSectionDto> for BindLoggingSection {
+    fn from(_: BindLoggingSectionDto) -> Self {
+        Self {}
+    }
+}
+impl From<BindStatisticsSection> for BindStatisticsSectionDto {
+    fn from(_: BindStatisticsSection) -> Self {
+        Self {}
+    }
+}
+impl From<BindStatisticsSectionDto> for BindStatisticsSection {
+    fn from(_: BindStatisticsSectionDto) -> Self {
+        Self {}
+    }
+}
+impl From<BindDnssecSection> for BindDnssecSectionDto {
+    fn from(_: BindDnssecSection) -> Self {
+        Self {}
+    }
+}
+impl From<BindDnssecSectionDto> for BindDnssecSection {
+    fn from(_: BindDnssecSectionDto) -> Self {
+        Self {}
+    }
+}
+impl From<BindViewsSection> for BindViewsSectionDto {
+    fn from(_: BindViewsSection) -> Self {
+        Self {}
+    }
+}
+impl From<BindViewsSectionDto> for BindViewsSection {
+    fn from(_: BindViewsSectionDto) -> Self {
+        Self {}
+    }
 }
 
 fn default_true() -> bool {
@@ -79,6 +230,7 @@ impl From<EngineSettings> for SettingsDto {
             allow_query: settings.allow_query,
             listen_on_v6: settings.listen_on_v6,
             port: settings.port,
+            bind_options: settings.bind_options.into(),
             updated_at: settings.updated_at,
         }
     }
@@ -95,6 +247,7 @@ impl From<SettingsUpdateRequest> for SettingsUpdate {
             allow_query: request.allow_query,
             listen_on_v6: request.listen_on_v6,
             port: request.port,
+            bind_options: request.bind_options.into(),
         }
     }
 }
@@ -188,4 +341,19 @@ pub struct SettingsRevisionQuery {
     pub limit: Option<i64>,
     /// Offset for pagination.
     pub offset: Option<i64>,
+}
+
+/// Capabilities of the engine agent, or the static minimum matrix.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SettingsCapabilitiesDto {
+    /// `agent` when capabilities came from the agent, `minimum` otherwise.
+    pub source: String,
+    /// Agent version, when it has reported a heartbeat.
+    pub agent_version: Option<String>,
+    /// Engine version, when known.
+    pub engine_version: Option<String>,
+    /// Settings schema version understood by the engine.
+    pub settings_schema_version: u32,
+    /// Option sections supported by the engine.
+    pub sections: Vec<String>,
 }

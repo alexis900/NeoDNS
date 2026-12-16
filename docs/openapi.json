@@ -1102,6 +1102,35 @@
         }
       }
     },
+    "/v1/settings/dns/capabilities": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Returns the option sections and schema supported by the engine agent.",
+        "operationId": "get_settings_capabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsCapabilitiesDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/settings/dns/revisions": {
       "get": {
         "tags": [
@@ -1935,6 +1964,33 @@
   },
   "components": {
     "schemas": {
+      "AgentCapabilitiesRequest": {
+        "type": "object",
+        "description": "Agent capabilities sent with the heartbeat.",
+        "properties": {
+          "engine_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Engine version reported by the agent, when known."
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Option sections understood by the agent."
+          },
+          "settings_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Settings schema version understood by the agent.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "AgentCommandDto": {
         "type": "object",
         "description": "Command delivered to the agent.",
@@ -2044,6 +2100,62 @@
           }
         }
       },
+      "BindDnssecSectionDto": {
+        "type": "object",
+        "description": "DNSSEC engine options section.",
+        "additionalProperties": false
+      },
+      "BindLoggingSectionDto": {
+        "type": "object",
+        "description": "Logging engine options section.",
+        "additionalProperties": false
+      },
+      "BindOptionsDto": {
+        "type": "object",
+        "description": "Structured engine options split into stable sections.",
+        "properties": {
+          "dnssec": {
+            "$ref": "#/components/schemas/BindDnssecSectionDto",
+            "description": "DNSSEC policy and signing."
+          },
+          "logging": {
+            "$ref": "#/components/schemas/BindLoggingSectionDto",
+            "description": "Logging channels and categories."
+          },
+          "options": {
+            "$ref": "#/components/schemas/BindOptionsSectionDto",
+            "description": "General options."
+          },
+          "security": {
+            "$ref": "#/components/schemas/BindSecuritySectionDto",
+            "description": "Security and ACL options."
+          },
+          "statistics": {
+            "$ref": "#/components/schemas/BindStatisticsSectionDto",
+            "description": "Statistics and metrics."
+          },
+          "views": {
+            "$ref": "#/components/schemas/BindViewsSectionDto",
+            "description": "Views and split-horizon policies."
+          }
+        },
+        "additionalProperties": false
+      },
+      "BindOptionsSectionDto": {
+        "type": "object",
+        "description": "General engine options section.",
+        "additionalProperties": false
+      },
+      "BindSecuritySectionDto": {
+        "type": "object",
+        "description": "Security engine options section.",
+        "additionalProperties": false
+      },
+      "BindStatisticsSectionDto": {
+        "type": "object",
+        "description": "Statistics engine options section.",
+        "additionalProperties": false
+      },
       "BindStatusDto": {
         "type": "object",
         "description": "BIND reachability.",
@@ -2061,6 +2173,11 @@
             "description": "Whether the TCP port accepted a connection within one second."
           }
         }
+      },
+      "BindViewsSectionDto": {
+        "type": "object",
+        "description": "Views engine options section.",
+        "additionalProperties": false
       },
       "ChangelogDto": {
         "type": "object",
@@ -2542,6 +2659,17 @@
               "null"
             ],
             "description": "Agent version."
+          },
+          "capabilities": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentCapabilitiesRequest",
+                "description": "Engine capabilities reported by the agent."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "confirmed_release": {
             "type": [
@@ -3370,6 +3498,48 @@
           }
         }
       },
+      "SettingsCapabilitiesDto": {
+        "type": "object",
+        "description": "Capabilities of the engine agent, or the static minimum matrix.",
+        "required": [
+          "source",
+          "settings_schema_version",
+          "sections"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent version, when it has reported a heartbeat."
+          },
+          "engine_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Engine version, when known."
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Option sections supported by the engine."
+          },
+          "settings_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Settings schema version understood by the engine.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "`agent` when capabilities came from the agent, `minimum` otherwise."
+          }
+        }
+      },
       "SettingsChangeDto": {
         "type": "object",
         "description": "One changed setting.",
@@ -3403,7 +3573,8 @@
           "allow_transfer",
           "allow_query",
           "listen_on_v6",
-          "port"
+          "port",
+          "bind_options"
         ],
         "properties": {
           "allow_query": {
@@ -3419,6 +3590,10 @@
               "type": "string"
             },
             "description": "Transfer ACL."
+          },
+          "bind_options": {
+            "$ref": "#/components/schemas/BindOptionsDto",
+            "description": "Structured options split into stable sections."
           },
           "dnssec_validation": {
             "type": "boolean",
@@ -3616,6 +3791,10 @@
             },
             "description": "Transfer ACL, IP or CIDR."
           },
+          "bind_options": {
+            "$ref": "#/components/schemas/BindOptionsDto",
+            "description": "Structured options split into stable sections."
+          },
           "dnssec_validation": {
             "type": "boolean",
             "description": "Whether DNSSEC validation is enabled."
@@ -3648,7 +3827,8 @@
             "type": "boolean",
             "description": "Whether recursion is enabled."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "SnapshotDto": {
         "type": "object",

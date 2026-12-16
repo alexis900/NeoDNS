@@ -66,6 +66,23 @@ export type ServicesStatus = {
   } | null;
 };
 
+export type BindOptions = {
+  options: Record<string, unknown>;
+  security: Record<string, unknown>;
+  logging: Record<string, unknown>;
+  statistics: Record<string, unknown>;
+  dnssec: Record<string, unknown>;
+  views: Record<string, unknown>;
+};
+
+export type SettingsCapabilities = {
+  source: 'agent' | 'minimum';
+  agent_version: string | null;
+  engine_version: string | null;
+  settings_schema_version: number;
+  sections: string[];
+};
+
 export type DnsSettings = {
   engine: string;
   forwarders: string[];
@@ -76,6 +93,7 @@ export type DnsSettings = {
   allow_query: string[];
   listen_on_v6: boolean;
   port: number;
+  bind_options: BindOptions;
   updated_at: string | null;
 };
 
@@ -88,6 +106,7 @@ export type DnsSettingsInput = {
   allow_query: string[];
   listen_on_v6: boolean;
   port: number;
+  bind_options: BindOptions;
 };
 
 export type SettingsChange = {
@@ -173,6 +192,7 @@ export type ApiClient = {
   getChangelog(): Promise<Changelog>;
   getServices(): Promise<ServicesStatus>;
   getDnsSettings(): Promise<DnsSettings>;
+  getDnsSettingsCapabilities(): Promise<SettingsCapabilities>;
   updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings>;
   listDnsSettingsRevisions(params?: { limit?: number; offset?: number }): Promise<SettingsRevisionSummary[]>;
   getDnsSettingsRevision(id: number): Promise<SettingsRevision>;

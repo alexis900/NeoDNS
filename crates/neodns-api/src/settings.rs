@@ -3,12 +3,12 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use neodns_auth::AuthenticatedSession;
-use neodns_core::{Actor, Permission, settings_changes};
+use neodns_core::{Actor, AgentCapabilities, Permission, settings_changes};
 
 use crate::auth::CurrentSession;
 use crate::dto::{
-    SettingsChangeDto, SettingsDto, SettingsRevisionDto, SettingsRevisionQuery,
-    SettingsRevisionSummaryDto, SettingsUpdateRequest,
+    SettingsCapabilitiesDto, SettingsChangeDto, SettingsDto, SettingsRevisionDto,
+    SettingsRevisionQuery, SettingsRevisionSummaryDto, SettingsUpdateRequest,
 };
 use crate::error::{ApiError, Problem};
 use crate::state::AppState;
@@ -198,4 +198,69 @@ pub async fn restore_settings_revision(
         )
         .await?;
     Ok(Json(settings.into()))
+}
+
+/// Returns the option sections and schema supported by the engine agent.
+#[utoipa::path(
+    get,
+    path = "/v1/settings/dns/capabilities",
+    tag = "settings",
+    responses(
+        (status = 200, body = SettingsCapabilitiesDto),
+        (status = 403, body = Problem)
+    )
+)]
+pub async fn get_settings_capabilities(
+    State(state): State<AppState>,
+    CurrentSession(session): CurrentSession,
+) -> Result<Json<SettingsCapabilitiesDto>, ApiError> {
+    session.principal.require(Permission::SettingsRead)?;
+    require_control_organization(&state, &session)?;
+    let engine_state = state
+        .publications
+        .engine_state(&state.config.dns_engine)
+        .await?;
+    let (source, agent_version, engine_version, settings_schema_version, sections) =
+        if let Some(engine_state) = engine_state {
+            let agent_version = engine_state.agent_version.clone();
+            let status_version = engine_state
+                .status
+                .as_ref()
+                .and_then(|status| status.version.clone());
+            if let Some(capabilities) = engine_state.capabilities {
+                let capabilities = capabilities.sanitized();
+                (
+                    "agent".to_owned(),
+                    agent_version,
+                    capabilities.engine_version.or(status_version),
+                    capabilities.settings_schema_version,
+                    capabilities.sections,
+                )
+            } else {
+                let minimum = AgentCapabilities::minimum();
+                (
+                    "minimum".to_owned(),
+                    agent_version,
+                    status_version.or(minimum.engine_version),
+                    minimum.settings_schema_version,
+                    minimum.sections,
+                )
+            }
+        } else {
+            let minimum = AgentCapabilities::minimum();
+            (
+                "minimum".to_owned(),
+                None,
+                minimum.engine_version,
+                minimum.settings_schema_version,
+                minimum.sections,
+            )
+        };
+    Ok(Json(SettingsCapabilitiesDto {
+        source,
+        agent_version,
+        engine_version,
+        settings_schema_version,
+        sections,
+    }))
 }

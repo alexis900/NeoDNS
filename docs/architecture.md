@@ -43,8 +43,8 @@ login_requests
 
 dns_settings
   engine (PK), forwarders, recursion, dnssec_validation, listen_addresses,
-  allow_transfer, allow_query, listen_on_v6, port, options_configured,
-  created_at, updated_at
+  allow_transfer, allow_query, listen_on_v6, port, bind_options,
+  options_configured, created_at, updated_at
 
 dns_settings_revisions
   id, engine, action, restored_from -> dns_settings_revisions(id),
@@ -159,6 +159,13 @@ Son dos decisiones distintas y tienen configuración distinta:
   `status_interval_seconds` la versión de BIND, la salida de `rndc status` y el
   serial de cada zona, además del uptime y el último `last configured`; el
   servidor compara el serial servido con el deseado.
+- **Capacidades** (`GET /v1/settings/dns/capabilities`): el agente reporta en
+  el heartbeat la versión del motor, la versión del esquema y las secciones de
+  opciones que entiende. Si no hay agente o no ha declarado capacidades se usa
+  la matriz estática mínima. La consola desactiva el formulario cuando el
+  esquema del agente es incompatible. `BindOptions` separa las secciones
+  estables `options`, `security`, `logging`, `statistics`, `dnssec` y `views`;
+  claves desconocidas se rechazan tanto en la API como en el snapshot.
 - **Historial de configuración** (`GET /v1/settings/dns/revisions`): cada
   guardado de ajustes escribe una revisión inmutable con el JSON canónico y su
   SHA-256. `GET .../{id}` devuelve el diff contra la configuración actual y
@@ -233,8 +240,9 @@ DnsPublisher
   y sus registros.
   `organization_id` es la identidad de aislamiento; el slug es solo
   presentación. `settings` lleva forwarders, recursión, validación DNSSEC,
-  direcciones de escucha, puerto, `allow-query` y ACL de transferencia del motor
-  configurado. Las opciones de comportamiento del agente viajan en el snapshot;
+  direcciones de escucha, puerto, `allow-query`, ACL de transferencia y el
+  bloque estructurado `bind_options` del motor configurado. Las opciones de
+  comportamiento del agente viajan en el snapshot;
   `agent.toml` solo actúa como fallback para snapshots anteriores a 0.6 o hasta
   el primer guardado de la configuración desde la consola.
 - `version` es un SHA-256 del contenido, incluidos los ajustes del motor y el

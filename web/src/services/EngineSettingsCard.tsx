@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  DescriptionList,
   FormActions,
   Stack,
   Switch,
@@ -13,9 +14,11 @@ import {
 import type {
   AgentCommand,
   ApiClient,
+  BindOptions,
   DnsSettings,
   DnsSettingsInput,
   Preview,
+  SettingsCapabilities,
 } from '../api/types.js';
 import { ApiRequestError } from '../api/http.js';
 import { useI18n } from '../i18n.js';
@@ -29,6 +32,17 @@ function parseList(value: string): string[] {
 
 function formatList(values: string[]): string {
   return values.join(', ');
+}
+
+function emptyBindOptions(): BindOptions {
+  return {
+    options: {},
+    security: {},
+    logging: {},
+    statistics: {},
+    dnssec: {},
+    views: {},
+  };
 }
 
 export function EngineSettingsCard({
@@ -49,6 +63,8 @@ export function EngineSettingsCard({
   const [allowQuery, setAllowQuery] = useState('');
   const [listenOnV6, setListenOnV6] = useState(false);
   const [port, setPort] = useState('53');
+  const [bindOptions, setBindOptions] = useState<BindOptions>(emptyBindOptions);
+  const [capabilities, setCapabilities] = useState<SettingsCapabilities | null>(null);
   const [recursion, setRecursion] = useState(false);
   const [dnssec, setDnssec] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -68,6 +84,7 @@ export function EngineSettingsCard({
     setAllowQuery(formatList(next.allow_query ?? ['any']));
     setListenOnV6(next.listen_on_v6 ?? false);
     setPort(String(next.port ?? 53));
+    setBindOptions(next.bind_options ?? emptyBindOptions());
     setRecursion(next.recursion);
     setDnssec(next.dnssec_validation);
   }
@@ -92,6 +109,26 @@ export function EngineSettingsCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
+  useEffect(() => {
+    let active = true;
+    client
+      .getDnsSettingsCapabilities()
+      .then((next) => active && setCapabilities(next))
+      .catch((cause: unknown) => {
+        if (!active) return;
+        if (cause instanceof ApiRequestError && cause.status === 401) {
+          onSessionExpired();
+        }
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client]);
+
+  const schemaSupported =
+    capabilities === null || capabilities.settings_schema_version >= 1;
+
   function currentInput(): DnsSettingsInput {
     return {
       forwarders: parseList(forwarders),
@@ -102,6 +139,7 @@ export function EngineSettingsCard({
       allow_query: parseList(allowQuery),
       listen_on_v6: listenOnV6,
       port: Number.parseInt(port, 10) || 0,
+      bind_options: bindOptions,
     };
   }
 
@@ -169,24 +207,61 @@ export function EngineSettingsCard({
         <h2 className="neodns-account__heading">{t('settings.title')}</h2>
         <p className="neodns-account__note">{t('settings.description')}</p>
         {error ? <Alert tone="error">{error}</Alert> : null}
+        {capabilities ? (
+          <DescriptionList
+            items={[
+              {
+                term: t('settings.capabilities.source'),
+                description:
+                  capabilities.source === 'agent'
+                    ? `${t('settings.capabilities.agent')}${
+                        capabilities.agent_version
+                          ? ` (${capabilities.agent_version})`
+                          : ''
+                      }`
+                    : capabilities.agent_version
+                      ? t('settings.capabilities.legacy')
+                      : t('settings.capabilities.minimum'),
+              },
+              {
+                term: t('settings.capabilities.engine'),
+                description: capabilities.engine_version ?? '—',
+              },
+              {
+                term: t('settings.capabilities.schema'),
+                description: String(capabilities.settings_schema_version),
+              },
+              {
+                term: t('settings.capabilities.sections'),
+                description: capabilities.sections.join(', ') || '—',
+              },
+            ]}
+          />
+        ) : null}
+        {!schemaSupported ? (
+          <Alert tone="warning">{t('settings.capabilities.unsupported')}</Alert>
+        ) : null}
         <TextField
           label={t('settings.forwarders')}
           hint={t('settings.forwardersHint')}
           placeholder="8.8.8.8, 1.1.1.1"
           value={forwarders}
           onChange={(event) => setForwarders(event.target.value)}
+          disabled={!schemaSupported}
         />
         <Switch
           label={t('settings.recursion')}
           hint={t('settings.recursionHint')}
           checked={recursion}
           onCheckedChange={setRecursion}
+          disabled={!schemaSupported}
         />
         <Switch
           label={t('settings.dnssec')}
           hint={t('settings.dnssecHint')}
           checked={dnssec}
           onCheckedChange={setDnssec}
+          disabled={!schemaSupported}
         />
         <TextField
           label={t('settings.listen')}
@@ -194,6 +269,7 @@ export function EngineSettingsCard({
           placeholder="192.0.2.53"
           value={listenAddresses}
           onChange={(event) => setListenAddresses(event.target.value)}
+          disabled={!schemaSupported}
         />
         <TextField
           label={t('settings.allowQuery')}
@@ -201,12 +277,14 @@ export function EngineSettingsCard({
           placeholder="any"
           value={allowQuery}
           onChange={(event) => setAllowQuery(event.target.value)}
+          disabled={!schemaSupported}
         />
         <Switch
           label={t('settings.listenOnV6')}
           hint={t('settings.listenOnV6Hint')}
           checked={listenOnV6}
           onCheckedChange={setListenOnV6}
+          disabled={!schemaSupported}
         />
         <TextField
           label={t('settings.port')}
@@ -216,6 +294,7 @@ export function EngineSettingsCard({
           max={65535}
           value={port}
           onChange={(event) => setPort(event.target.value)}
+          disabled={!schemaSupported}
         />
         <TextField
           label={t('settings.transfer')}
@@ -223,15 +302,20 @@ export function EngineSettingsCard({
           placeholder="10.0.0.0/8"
           value={allowTransfer}
           onChange={(event) => setAllowTransfer(event.target.value)}
+          disabled={!schemaSupported}
         />
         <FormActions>
-          <Button loading={saving} onClick={() => void save()} disabled={!settings}>
+          <Button
+            loading={saving}
+            onClick={() => void save()}
+            disabled={!settings || !schemaSupported}
+          >
             {t('settings.save')}
           </Button>
           <Button
             variant="secondary"
             loading={previewing}
-            disabled={!settings || validating}
+            disabled={!settings || validating || !schemaSupported}
             onClick={() => void requestPreview(false)}
           >
             {t('settings.preview')}
@@ -240,7 +324,7 @@ export function EngineSettingsCard({
             <Button
               variant="tertiary"
               loading={validating}
-              disabled={!settings || previewing}
+              disabled={!settings || previewing || !schemaSupported}
               onClick={() => void requestPreview(true)}
             >
               {t('settings.validate')}

@@ -17,6 +17,12 @@ Todas las versiones notables se documentan aquí. El formato sigue
   restauración crea una revisión nueva y queda auditada. Nuevos endpoints
   `GET /v1/settings/dns/revisions`, `GET .../{id}` y
   `POST .../{id}/restore`.
+- Modelo `BindOptions` por secciones estables (`options`, `security`,
+  `logging`, `statistics`, `dnssec`, `views`) con rechazo de claves
+  desconocidas, y capacidades del agente por heartbeat: versión del motor,
+  esquema y secciones soportadas. Nuevo endpoint
+  `GET /v1/settings/dns/capabilities`; la consola muestra las capacidades y
+  desactiva el formulario si el agente es incompatible.
 
 ## [0.5.0] - 2026-12-04
 

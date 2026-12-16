@@ -64,6 +64,7 @@ pub(crate) fn validate_base_url(raw: &str, allow_insecure_http: bool) -> Result<
     Ok(url.to_string().trim_end_matches('/').to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn heartbeat(
     client: &reqwest::Client,
     base: &str,
@@ -72,7 +73,17 @@ pub(crate) async fn heartbeat(
     acknowledge: Option<i64>,
     confirmed: Option<&(String, u64)>,
     status: Option<&EngineStatusReport>,
+    engine_version: Option<&str>,
 ) -> Result<HeartbeatResponse> {
+    let capabilities = neodns_core::AgentCapabilities {
+        engine_version: engine_version.map(str::to_owned),
+        settings_schema_version: neodns_core::SETTINGS_SCHEMA_VERSION,
+        sections: neodns_core::BIND_SECTIONS
+            .iter()
+            .map(|section| (*section).to_owned())
+            .collect(),
+    }
+    .sanitized();
     let response = client
         .post(format!("{base}/v1/dns/heartbeat"))
         .bearer_auth(token)
@@ -83,6 +94,7 @@ pub(crate) async fn heartbeat(
             confirmed_sequence: confirmed.map(|(_, sequence)| *sequence),
             confirmed_release: confirmed.map(|(name, _)| name.as_str()),
             status,
+            capabilities: &capabilities,
         })
         .send()
         .await?;
@@ -131,6 +143,7 @@ struct HeartbeatBody<'a> {
     confirmed_sequence: Option<u64>,
     confirmed_release: Option<&'a str>,
     status: Option<&'a EngineStatusReport>,
+    capabilities: &'a neodns_core::AgentCapabilities,
 }
 
 #[derive(Debug, Deserialize)]

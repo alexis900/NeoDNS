@@ -94,6 +94,7 @@ async fn main() -> Result<()> {
     let mut refresh_pending: Option<i64> = None;
     let mut refresh_ack: Option<i64> = None;
     let mut last_status: Option<std::time::Instant> = None;
+    let mut engine_version: Option<String> = None;
     let mut sync_failed;
     #[cfg(unix)]
     let reload_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -123,7 +124,11 @@ async fn main() -> Result<()> {
         });
         let status = if status_due {
             last_status = Some(std::time::Instant::now());
-            Some(status::collect(&publisher, &agent).await)
+            let collected = status::collect(&publisher, &agent).await;
+            if let Some(version) = collected.version.clone() {
+                engine_version = Some(version);
+            }
+            Some(collected)
         } else {
             None
         };
@@ -135,6 +140,7 @@ async fn main() -> Result<()> {
             refresh_ack,
             confirmed.as_ref(),
             status.as_ref(),
+            engine_version.as_deref(),
         )
         .await
         {
@@ -267,6 +273,7 @@ mod tests {
             listen_on_v6: true,
             port: 5353,
             schema_version: Some(neodns_core::SETTINGS_SCHEMA_VERSION),
+            bind_options: neodns_core::BindOptions::default(),
             updated_at: None,
         });
         let locked = publisher.locked().unwrap();

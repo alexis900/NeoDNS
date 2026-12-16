@@ -15,6 +15,7 @@ import type {
   RecordUpdate,
   Session,
   ServicesStatus,
+  SettingsCapabilities,
   SettingsRevision,
   SettingsRevisionSummary,
   SystemInfo,
@@ -121,6 +122,10 @@ export const httpClient: ApiClient = {
 
   getDnsSettings(): Promise<DnsSettings> {
     return json<DnsSettings>('/v1/settings/dns');
+  },
+
+  getDnsSettingsCapabilities(): Promise<SettingsCapabilities> {
+    return json<SettingsCapabilities>('/v1/settings/dns/capabilities');
   },
 
   updateDnsSettings(input: DnsSettingsInput): Promise<DnsSettings> {

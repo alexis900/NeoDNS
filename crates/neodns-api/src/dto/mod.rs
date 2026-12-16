@@ -19,6 +19,8 @@ pub use records::{
     RecordTypeDto, UpdateRecordRequest, UpdateRecordTypeRequest, parse_record_type,
 };
 pub use settings::{
+    BindDnssecSectionDto, BindLoggingSectionDto, BindOptionsDto, BindOptionsSectionDto,
+    BindSecuritySectionDto, BindStatisticsSectionDto, BindViewsSectionDto, SettingsCapabilitiesDto,
     SettingsChangeDto, SettingsDto, SettingsRevisionDto, SettingsRevisionQuery,
     SettingsRevisionSummaryDto, SettingsUpdateRequest,
 };

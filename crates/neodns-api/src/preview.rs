@@ -259,6 +259,7 @@ fn apply_bind_overrides(
         ),
         listen_on_v6: bind.listen_on_v6.unwrap_or(proposed.listen_on_v6),
         port: bind.port.unwrap_or(proposed.port),
+        bind_options: proposed.bind_options.clone(),
     };
     *proposed = SettingsService::validate(engine, &update).map_err(ApiError::from)?;
     Ok(())

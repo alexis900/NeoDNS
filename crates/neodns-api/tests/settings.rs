@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+#[allow(clippy::too_many_lines)]
 async fn dns_settings_default_blank_and_validate_forwarders() {
     let admin = control_harness(ALL).await;
     sqlx::query("DELETE FROM dns_settings WHERE engine = 'bind'")
@@ -26,6 +27,8 @@ async fn dns_settings_default_blank_and_validate_forwarders() {
     assert_eq!(settings["allow_query"], json!(["any"]));
     assert_eq!(settings["listen_on_v6"], false);
     assert_eq!(settings["port"], 53);
+    assert_eq!(settings["bind_options"]["options"], json!({}));
+    assert_eq!(settings["bind_options"]["views"], json!({}));
 
     let (status, updated) = admin
         .call(
@@ -101,6 +104,36 @@ async fn dns_settings_default_blank_and_validate_forwarders() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for body in [
+        json!({ "bind_options": { "unknown": {} } }),
+        json!({ "bind_options": { "options": { "unsupported": true } } }),
+    ] {
+        let (status, _) = admin
+            .call("PUT", "/v1/settings/dns", true, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, updated) = admin
+        .call(
+            "PUT",
+            "/v1/settings/dns",
+            true,
+            Some(json!({
+                "forwarders": [],
+                "recursion": false,
+                "dnssec_validation": true,
+                "listen_addresses": [],
+                "allow_transfer": [],
+                "bind_options": { "views": {} }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updated.expect("updated")["bind_options"]["views"],
+        json!({})
+    );
 }
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
@@ -120,6 +153,10 @@ async fn installation_settings_are_limited_to_the_control_organization() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = other
         .call("GET", "/v1/settings/dns/revisions", false, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = other
+        .call("GET", "/v1/settings/dns/capabilities", false, None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = other
@@ -329,4 +366,70 @@ async fn settings_revisions_are_listed_diffed_and_restored() {
         .call("GET", "/v1/settings/dns/revisions/999999999", false, None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn settings_capabilities_come_from_the_agent_or_minimum_matrix() {
+    let admin = control_harness(ALL).await;
+    sqlx::query("DELETE FROM dns_agents WHERE engine = 'bind'")
+        .execute(&admin.pool)
+        .await
+        .unwrap();
+
+    let (status, capabilities) = admin
+        .call("GET", "/v1/settings/dns/capabilities", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let capabilities = capabilities.expect("minimum capabilities");
+    assert_eq!(capabilities["source"], "minimum");
+    assert_eq!(capabilities["settings_schema_version"], 1);
+    assert_eq!(capabilities["sections"].as_array().unwrap().len(), 6);
+    assert_eq!(capabilities["engine_version"], serde_json::Value::Null);
+
+    let (status, _) = common::service_post_json(
+        admin.app.clone(),
+        "/v1/dns/heartbeat",
+        "test-snapshot-token",
+        json!({
+            "engine": "bind",
+            "agent_version": "0.6.0",
+            "capabilities": {
+                "engine_version": "BIND 9.20.30",
+                "settings_schema_version": 1,
+                "sections": ["options", "unknown", "views"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, capabilities) = admin
+        .call("GET", "/v1/settings/dns/capabilities", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let capabilities = capabilities.expect("agent capabilities");
+    assert_eq!(capabilities["source"], "agent");
+    assert_eq!(capabilities["agent_version"], "0.6.0");
+    assert_eq!(capabilities["engine_version"], "BIND 9.20.30");
+    assert_eq!(capabilities["sections"], json!(["options", "views"]));
+
+    let config = ApiConfig {
+        snapshot_token: Some("test-snapshot-token".to_owned()),
+        control_organization: Some(ControlOrganization {
+            id: admin.organization_id,
+        }),
+        ..ApiConfig::default()
+    };
+    let reader = harness_with(
+        admin.organization_id,
+        "homelab",
+        &["neodns.settings.read"],
+        config,
+    )
+    .await;
+    let (status, _) = reader
+        .call("GET", "/v1/settings/dns/capabilities", false, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }

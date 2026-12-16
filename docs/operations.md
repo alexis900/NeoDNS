@@ -192,6 +192,14 @@ configuración actual y restaurar una revisión; restaurar crea una revisión
 nueva y no reescribe las anteriores. Solo la organización de control puede
 listar, leer o restaurar este historial.
 
+La tarjeta muestra también las **capacidades** reportadas por el agente:
+versión de BIND, versión del esquema de configuración y secciones soportadas
+(`options`, `security`, `logging`, `statistics`, `dnssec`, `views`). Si no hay
+agente se usa la matriz estática mínima. Si el agente declara un esquema
+incompatible, el formulario y las acciones de guardado/preview se desactivan
+hasta actualizar el agente. Las opciones estructuradas viven en
+`bind_options`; la API rechaza claves y secciones desconocidas.
+
 El agente escribe el bloque `options` y todas las zonas en un único
 `current.conf` versionado y lo valida con `named-checkconf` antes de activarlo.
 BIND solo incluye el conmutador:
