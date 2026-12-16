@@ -24,6 +24,43 @@ jobs:
       - run: cargo run -q -p neodns-server -- openapi > /tmp/openapi.json
       - run: diff -u docs/openapi.json /tmp/openapi.json
 
+  bind:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.90"
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate fixture with BIND 9.20
+        run: |
+          set -eu
+          rm -rf /tmp/neodns-bind-fixture
+          cargo run -q -p neodns-dns --example bind_fixture -- /tmp/neodns-bind-fixture
+          docker run --rm -v /tmp/neodns-bind-fixture:/work:ro debian:trixie sh -c '
+            set -eu
+            apt-get update >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bind9 bind9-utils bind9-dnsutils >/dev/null
+            mkdir -p /tmp/bind /run/named
+            named-checkconf /work/named.conf
+            named-checkzone example.arpa /work/releases/fixture/zones/example.arpa.zone
+            named -g -c /work/named.conf >/tmp/named.log 2>&1 &
+            pid=$!
+            answer=""
+            for i in $(seq 1 20); do
+              answer=$(dig +time=1 +tries=1 @127.0.0.1 -p 5353 www.example.arpa A +short 2>/dev/null || true)
+              [ "$answer" = "192.0.2.10" ] && break
+              sleep 0.5
+            done
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            if [ "$answer" != "192.0.2.10" ]; then
+              cat /tmp/named.log
+              exit 1
+            fi
+            echo "BIND 9.20 fixture OK: $answer"
+          '
+
   database:
     runs-on: ubuntu-24.04
     services:
