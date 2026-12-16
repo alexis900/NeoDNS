@@ -26,18 +26,26 @@ jobs:
 
   bind:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:bookworm
+            label: "9.18"
+          - image: debian:trixie
+            label: "9.20"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.90"
       - uses: Swatinem/rust-cache@v2
-      - name: Validate fixture with BIND 9.20
+      - name: Validate fixture with BIND ${{ matrix.label }}
         run: |
           set -eu
           rm -rf /tmp/neodns-bind-fixture
           cargo run -q -p neodns-dns --example bind_fixture -- /tmp/neodns-bind-fixture
-          docker run --rm -v /tmp/neodns-bind-fixture:/work:ro debian:trixie sh -c '
+          docker run --rm -v /tmp/neodns-bind-fixture:/work:ro ${{ matrix.image }} sh -c '
             set -eu
             apt-get update >/dev/null
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bind9 bind9-utils bind9-dnsutils >/dev/null
@@ -58,7 +66,7 @@ jobs:
               cat /tmp/named.log
               exit 1
             fi
-            echo "BIND 9.20 fixture OK: $answer"
+            echo "BIND ${{ matrix.label }} fixture OK: $answer"
           '
 
   database:

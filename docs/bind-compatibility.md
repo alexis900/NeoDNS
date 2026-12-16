@@ -7,16 +7,17 @@ versión o capacidad no listada no se considera soportada todavía.
 
 | Versión de BIND | Origen | Estado | Evidencia |
 |---|---|---|---|
-| 9.20.30 | Debian trixie (`bind9` 9.20.30) | **Verificada** | Job `bind` de CI: `named-checkconf`, `named-checkzone` y `named` sirviendo una consulta real |
-| 9.18.x | LTS | No verificada | Pendiente de añadir al job |
-| 9.22.x | Rama actual | No verificada | Pendiente de añadir al job |
+| 9.18.49 | Debian bookworm (`bind9` 9.18.49) | **Verificada** | Job `bind` de CI: `named-checkconf`, `named-checkzone`, arranque de `named` y consulta real |
+| 9.20.30 | Debian trixie (`bind9` 9.20.30) | **Verificada** | Job `bind` de CI: `named-checkconf`, `named-checkzone`, arranque de `named` y consulta real |
+| 9.22.x | Rama actual | No verificada | No hay paquete/imagen estable en Debian/Fedora/Arch en la fecha de revisión; no se declara soportada |
 
 El job `bind` de `.github/workflows/ci.yml` construye
 `crates/neodns-dns/examples/bind_fixture.rs`, ejecuta el ejemplo y valida el
-`named.conf` y la zona generados dentro de un contenedor Debian trixie con BIND
-9.20. Además arranca `named`, consulta `www.example.arpa` en el puerto 5353 con
-`dig` y exige la respuesta `192.0.2.10`. Si el render cambia y rompe
-`named-checkconf`, `named-checkzone` o la carga real, el job falla.
+`named.conf` y la zona generados dentro de contenedores Debian bookworm (BIND
+9.18) y Debian trixie (BIND 9.20). Además arranca `named`, consulta
+`www.example.arpa` en el puerto 5353 con `dig` y exige la respuesta
+`192.0.2.10`. Si el render cambia y rompe `named-checkconf`, `named-checkzone` o
+la carga real, el job falla.
 
 ## Capacidades verificadas
 
@@ -26,11 +27,19 @@ El job `bind` de `.github/workflows/ci.yml` construye
   registros A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SRV, SSHFP, TLSA y TXT.
 - Avisos de glue y delegación (no bloqueantes) en API y preview.
 
-Las capacidades de las líneas 0.7–0.9 (secundarias/forward/stub/hint, catálogo
-completo de registros, import/export, ACL/TSIG, vistas, DNSSEC de firma,
-logging/estadísticas, `rndc` ampliado, RPZ, etc.) se añadirán a esta matriz y al
-job de CI cuando sus issues se implementen; no deben documentarse como
-soportadas antes.
+## Escenarios pendientes de #71
+
+Las pruebas de integración de **secundarias/forward/stub/hint, TSIG, vistas,
+DNSSEC de firma, transferencias y reinicio real del agente** dependen de las
+capacidades de las líneas 0.7–0.9 (#58, #61, #62, #63, etc.). No forman parte
+de 0.6 ni se han implementado todavía; no se declaran soportadas y se añadirán
+a esta matriz y al job de CI cuando existan esas capacidades.
+
+La actualización desde 0.5.0 está cubierta por la prueba de integración
+`crates/neodns-api/tests/upgrade.rs`: crea una base temporal con las
+migraciones 0001–0016, inserta datos 0.5.0, aplica 0017–0020 (incluida la
+migración 0019/0020 del bloque 0.6) y comprueba que los datos antiguos siguen
+siendo legibles y que el historial nuevo funciona.
 
 ## Pruebas sin BIND
 
