@@ -68,10 +68,13 @@ options {
 zone "example" { type primary; file "/srv/neodns/zones/releases/<release>/zones/example.zone"; };
 ```
 
-`directory`, `listen-on-v6` y `allow-query` se configuran en el agente
-(`bind_directory`, `listen_on_v6`, `allow_query`). Los ajustes de forwarders,
-recursión, DNSSEC y transferencia se editan en **Servicios → Configuración del
-motor DNS** y viajan en el snapshot.
+`bind_directory` sigue siendo local del agente. `allow-query`, `listen-on-v6` y
+el puerto se editan en **Servicios → Configuración del motor DNS** y viajan en
+el snapshot. En una instalación existente, `allow_query` y `listen_on_v6` de
+`agent.toml` siguen mandando hasta el primer guardado en la consola; después el
+snapshot manda y `agent.toml` solo es fallback para snapshots anteriores a 0.6.
+Los ajustes de forwarders, recursión, DNSSEC y transferencia se editan en la
+misma tarjeta.
 
 `current.conf` es un symlink fijo a `current/named.conf`; la activación conmuta
 solo `current`. No edites ni enlaces manualmente `zones.conf` u `options.conf`:
@@ -119,6 +122,7 @@ engine = "bind"
 zones_dir = "/srv/neodns/zones"
 bind_zones_dir = "/srv/neodns/zones"
 bind_directory = "/var/cache/bind"
+# Fallback for pre-0.6 snapshots; the console settings take precedence.
 listen_on_v6 = false
 allow_query = ["any"]
 primary_ns = "ns1.example"

@@ -23,6 +23,9 @@ async fn dns_settings_default_blank_and_validate_forwarders() {
     assert_eq!(settings["forwarders"].as_array().unwrap().len(), 0);
     assert_eq!(settings["recursion"], false);
     assert_eq!(settings["dnssec_validation"], true);
+    assert_eq!(settings["allow_query"], json!(["any"]));
+    assert_eq!(settings["listen_on_v6"], false);
+    assert_eq!(settings["port"], 53);
 
     let (status, updated) = admin
         .call(
@@ -34,12 +37,37 @@ async fn dns_settings_default_blank_and_validate_forwarders() {
                 "recursion": true,
                 "dnssec_validation": true,
                 "listen_addresses": [],
-                "allow_transfer": []
+                "allow_transfer": [],
+                "allow_query": ["192.0.2.0/24"],
+                "listen_on_v6": true,
+                "port": 5353
             })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated.unwrap()["forwarders"][0], "8.8.8.8");
+    let updated = updated.expect("updated settings");
+    assert_eq!(updated["forwarders"][0], "8.8.8.8");
+    assert_eq!(updated["allow_query"][0], "192.0.2.0/24");
+    assert_eq!(updated["listen_on_v6"], true);
+    assert_eq!(updated["port"], 5353);
+
+    for body in [
+        json!({
+            "forwarders": [],
+            "allow_query": ["any; }; zone \"x\""],
+            "port": 53
+        }),
+        json!({
+            "forwarders": [],
+            "allow_query": ["any"],
+            "port": 0
+        }),
+    ] {
+        let (status, _) = admin
+            .call("PUT", "/v1/settings/dns", true, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 
     let (status, _) = admin
         .call(

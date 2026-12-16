@@ -6,6 +6,13 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Added
+
+- Configuración del motor: `allow_query`, `listen_on_v6` y `port` viajan en el
+  snapshot y se editan desde la consola. La migración `0017` añade las columnas
+  con valores seguros; `agent.toml` queda como fallback para snapshots
+  anteriores a 0.6 y el agente avisa una vez.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

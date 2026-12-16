@@ -51,18 +51,23 @@ pub async fn preview(
 
     let engine = state.config.dns_engine.as_str();
     let current = state.settings.load(engine).await?;
-    let proposed = match body.settings {
+    let mut proposed = match body.settings {
         Some(input) => SettingsService::validate(engine, &SettingsUpdate::from(input))
             .map_err(ApiError::from)?,
         None => current.clone(),
     };
     let snapshot = state.snapshots.load().await?;
-    let changed = settings_changed(&current, &proposed);
     validate_bind(&body.bind)?;
+    apply_bind_overrides(engine, &mut proposed, &body.bind)?;
+    let changed = settings_changed(&current, &proposed);
 
-    let conf = bind_conf(&body.bind);
-    let named_conf = render(&snapshot_with_settings(&snapshot, &proposed), &conf)?;
-    let current_named_conf = render(&snapshot_with_settings(&snapshot, &current), &conf)?;
+    let proposed_conf = bind_conf(&body.bind, &proposed);
+    let current_conf = bind_conf(&body.bind, &current);
+    let named_conf = render(
+        &snapshot_with_settings(&snapshot, &proposed),
+        &proposed_conf,
+    )?;
+    let current_named_conf = render(&snapshot_with_settings(&snapshot, &current), &current_conf)?;
     let diff = diff_lines(&current_named_conf, &named_conf);
 
     enforce_zone_file_limits(body.include_zone_files, snapshot.zones.len(), 0)?;
@@ -92,9 +97,10 @@ pub async fn preview(
     }
     enforce_zone_file_limits(body.include_zone_files, snapshot.zones.len(), total_bytes)?;
 
-    let checks = checks(&body.bind, &snapshot);
+    let checks = checks(&body.bind, &proposed, &snapshot);
     let validation_command_id = if body.validate_with_agent {
-        Some(enqueue_validation(&state, &session, engine, &body.bind, &snapshot).await?)
+        let candidate = snapshot_with_settings(&snapshot, &proposed);
+        Some(enqueue_validation(&state, &session, engine, &body.bind, &candidate).await?)
     } else {
         None
     };
@@ -128,8 +134,8 @@ async fn enqueue_validation(
         "bind": {
             "primary_ns": bind.primary_ns,
             "admin_email": bind.admin_email,
-            "allow_query": bind.allow_query,
-            "listen_on_v6": bind.listen_on_v6,
+            "allow_query": bind.allow_query.clone().unwrap_or_default(),
+            "listen_on_v6": bind.listen_on_v6.unwrap_or(false),
         }
     });
     let encoded = serde_json::to_vec(&payload).map_err(|error| {
@@ -191,9 +197,16 @@ fn validate_bind(bind: &PreviewBind) -> Result<(), ApiError> {
             "bind_zones_dir and bind_directory must be safe absolute paths".to_owned(),
         ));
     }
-    if !bind.allow_query.iter().all(|value| safe_acl(value)) {
+    if let Some(allow_query) = &bind.allow_query
+        && !allow_query.iter().all(|value| safe_acl(value))
+    {
         return Err(ApiError::Validation(
             "allow_query contains an invalid ACL entry".to_owned(),
+        ));
+    }
+    if bind.port == Some(0) {
+        return Err(ApiError::Validation(
+            "port must be between 1 and 65535".to_owned(),
         ));
     }
     neodns_core::normalize_zone_name(&bind.primary_ns)
@@ -215,14 +228,40 @@ fn validate_bind(bind: &PreviewBind) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn bind_conf(bind: &PreviewBind) -> BindConf<'_> {
+fn bind_conf<'a>(bind: &'a PreviewBind, settings: &'a EngineSettings) -> BindConf<'a> {
     BindConf {
         bind_root: bind.bind_zones_dir.trim_end_matches('/'),
         bind_directory: &bind.bind_directory,
         release: &bind.release,
-        allow_query: &bind.allow_query,
-        listen_on_v6: bind.listen_on_v6,
+        allow_query: &settings.allow_query,
+        listen_on_v6: settings.listen_on_v6,
     }
+}
+
+fn apply_bind_overrides(
+    engine: &str,
+    proposed: &mut EngineSettings,
+    bind: &PreviewBind,
+) -> Result<(), ApiError> {
+    if bind.allow_query.is_none() && bind.listen_on_v6.is_none() && bind.port.is_none() {
+        return Ok(());
+    }
+    let update = SettingsUpdate {
+        forwarders: proposed.forwarders.clone(),
+        recursion: proposed.recursion,
+        dnssec_validation: proposed.dnssec_validation,
+        listen_addresses: proposed.listen_addresses.clone(),
+        allow_transfer: proposed.allow_transfer.clone(),
+        allow_query: Some(
+            bind.allow_query
+                .clone()
+                .unwrap_or_else(|| proposed.allow_query.clone()),
+        ),
+        listen_on_v6: bind.listen_on_v6.unwrap_or(proposed.listen_on_v6),
+        port: bind.port.unwrap_or(proposed.port),
+    };
+    *proposed = SettingsService::validate(engine, &update).map_err(ApiError::from)?;
+    Ok(())
 }
 
 fn render(snapshot: &Snapshot, conf: &BindConf<'_>) -> Result<String, ApiError> {
@@ -235,13 +274,21 @@ fn settings_changed(current: &EngineSettings, proposed: &EngineSettings) -> bool
         || current.dnssec_validation != proposed.dnssec_validation
         || current.listen_addresses != proposed.listen_addresses
         || current.allow_transfer != proposed.allow_transfer
+        || current.allow_query != proposed.allow_query
+        || current.listen_on_v6 != proposed.listen_on_v6
+        || current.port != proposed.port
+        || current.schema_version != proposed.schema_version
 }
 
-fn checks(bind: &PreviewBind, snapshot: &Snapshot) -> Vec<PreviewCheckDto> {
+fn checks(
+    bind: &PreviewBind,
+    settings: &EngineSettings,
+    snapshot: &Snapshot,
+) -> Vec<PreviewCheckDto> {
     let paths_ok = safe_path(bind.bind_zones_dir.trim_end_matches('/'))
         && safe_path(&bind.bind_directory)
         && !bind.bind_zones_dir.trim_end_matches('/').is_empty();
-    let acl_ok = bind.allow_query.iter().all(|value| safe_acl(value))
+    let acl_ok = settings.allow_query.iter().all(|value| safe_acl(value))
         && safe_path(&bind.primary_ns)
         && safe_path(&bind.admin_email);
     let zones_ok = snapshot

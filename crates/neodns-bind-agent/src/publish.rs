@@ -1,6 +1,7 @@
 //! Staging, activation, verification and rollback of one snapshot release.
 
 use std::path::Path;
+use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -295,6 +296,8 @@ async fn restore_previous(
     Ok("previous release restored, reloaded and verified".to_owned())
 }
 
+static LEGACY_SETTINGS_WARNED: Once = Once::new();
+
 /// Writes one self-contained BIND configuration inside the candidate release.
 ///
 /// The `options` block and every `zone` declaration live in the same file, so
@@ -307,6 +310,19 @@ pub(crate) fn write_named_conf(
     agent: &AgentConfig,
     snapshot: &Snapshot,
 ) -> Result<()> {
+    let legacy_settings = snapshot.settings.as_ref().is_none_or(|settings| {
+        settings
+            .schema_version
+            .is_none_or(|version| version < neodns_core::SETTINGS_SCHEMA_VERSION)
+    });
+    if legacy_settings {
+        LEGACY_SETTINGS_WARNED.call_once(|| {
+            warn!(
+                "snapshot settings do not declare the current schema; using agent.toml \
+                 allow_query/listen_on_v6 fallback until engine options are saved in the console"
+            );
+        });
+    }
     let body = neodns_dns::render_named_conf(
         snapshot,
         &neodns_dns::BindConf {

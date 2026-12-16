@@ -33,6 +33,8 @@ pub use publications::{
     PublicationZone, ZonePublication,
 };
 pub use records::RecordService;
-pub use settings::{EngineSettings, SettingsService, SettingsUpdate};
+pub use settings::{
+    DEFAULT_PORT, EngineSettings, SETTINGS_SCHEMA_VERSION, SettingsService, SettingsUpdate,
+};
 pub use snapshot::{Snapshot, SnapshotRecord, SnapshotService, SnapshotZone, snapshot_version};
 pub use zones::ZoneService;

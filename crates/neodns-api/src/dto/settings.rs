@@ -20,6 +20,12 @@ pub struct SettingsDto {
     pub listen_addresses: Vec<String>,
     /// Transfer ACL.
     pub allow_transfer: Vec<String>,
+    /// Query ACL entries. Empty means queries are denied.
+    pub allow_query: Vec<String>,
+    /// Whether BIND listens on IPv6.
+    pub listen_on_v6: bool,
+    /// UDP/TCP listening port.
+    pub port: u16,
     /// Last change.
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -42,10 +48,23 @@ pub struct SettingsUpdateRequest {
     /// Transfer ACL, IP or CIDR.
     #[serde(default)]
     pub allow_transfer: Vec<String>,
+    /// Query ACL. Omit for `any`; send `[]` to deny all queries.
+    #[serde(default)]
+    pub allow_query: Option<Vec<String>>,
+    /// Whether BIND listens on IPv6.
+    #[serde(default)]
+    pub listen_on_v6: bool,
+    /// UDP/TCP listening port.
+    #[serde(default = "default_port")]
+    pub port: u16,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_port() -> u16 {
+    neodns_core::DEFAULT_PORT
 }
 
 impl From<EngineSettings> for SettingsDto {
@@ -57,6 +76,9 @@ impl From<EngineSettings> for SettingsDto {
             dnssec_validation: settings.dnssec_validation,
             listen_addresses: settings.listen_addresses,
             allow_transfer: settings.allow_transfer,
+            allow_query: settings.allow_query,
+            listen_on_v6: settings.listen_on_v6,
+            port: settings.port,
             updated_at: settings.updated_at,
         }
     }
@@ -70,6 +92,9 @@ impl From<SettingsUpdateRequest> for SettingsUpdate {
             dnssec_validation: request.dnssec_validation,
             listen_addresses: request.listen_addresses,
             allow_transfer: request.allow_transfer,
+            allow_query: request.allow_query,
+            listen_on_v6: request.listen_on_v6,
+            port: request.port,
         }
     }
 }
