@@ -113,6 +113,12 @@ impl OidcClient {
             settings.redirect_uri.clone(),
         )
         .with_application_permissions(application_permissions)
+        .with_offline_access(
+            settings
+                .scopes
+                .iter()
+                .any(|scope| scope == "offline_access"),
+        )
         .with_http(HttpClientConfig {
             timeout: StdDuration::from_secs(10),
             connect_timeout: StdDuration::from_secs(3),
