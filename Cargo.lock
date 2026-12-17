@@ -1312,8 +1312,8 @@ dependencies = [
 
 [[package]]
 name = "neosdk"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
  "neosdk-core",
  "neosdk-http",
@@ -1324,8 +1324,8 @@ dependencies = [
 
 [[package]]
 name = "neosdk-core"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1343,24 +1343,24 @@ dependencies = [
 
 [[package]]
 name = "neosdk-http"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
- "base64 0.22.1",
+ "httpdate",
  "neosdk-core",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "url",
- "uuid",
 ]
 
 [[package]]
 name = "neosdk-neoid"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
  "neosdk-core",
  "neosdk-oidc",
@@ -1370,21 +1370,23 @@ dependencies = [
 
 [[package]]
 name = "neosdk-oidc"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
+ "base64 0.22.1",
  "jsonwebtoken",
  "neosdk-core",
  "neosdk-http",
  "serde",
  "serde_json",
+ "tokio",
  "url",
 ]
 
 [[package]]
 name = "neosdk-session"
-version = "0.3.0"
-source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.0#951d9f8e6288b574476c665e358fc053c4ffad19"
+version = "0.3.1"
+source = "git+https://github.com/alexis900/NeoSDK.git?tag=v0.3.1#1f9a724c4e0f0e97e38d1650b8b6e30fcd5ce075"
 dependencies = [
  "neosdk-core",
 ]

@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 neodns-core = { path = "../../crates/neodns-core" }
-neosdk = { git = "https://github.com/alexis900/NeoSDK.git", tag = "v0.3.0", default-features = false, features = ["neoserver"] }
+neosdk = { git = "https://github.com/alexis900/NeoSDK.git", tag = "v0.3.1", default-features = false, features = ["neoserver"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

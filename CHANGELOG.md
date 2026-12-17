@@ -8,7 +8,9 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ### Changed
 
-- `neodns-auth` consume NeoSDK `0.3.0` (`neosdk::neoid` y `neosdk::session`):
+- Dependencia `neosdk` actualizada a `v0.3.1` (correcciones de auditoría de seguridad), con
+  `offline_access` derivado de los scopes configurados; arnés `neoserver-validation` al mismo tag.
+- `neodns-auth` consume NeoSDK (`neosdk::neoid` y `neosdk::session`):
   discovery, autorización, canje, refresh/rotación, JWKS, UserInfo, revocación y logout; tokens
   opacos y hash SHA-256, verificación CSRF y cifrado `TokenCipher`. Se eliminan `openidconnect` y
   el AES-GCM propio de `neodns-auth`; la API pública de `neodns-auth` se mantiene.
