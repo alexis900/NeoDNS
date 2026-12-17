@@ -37,7 +37,7 @@ impl ZoneConsumer {
         let config = NeoServerConfig::new(base_url)
             .with_http(HttpClientConfig {
                 allow_loopback_http,
-                user_agent_product: "neodns/0.5.0".to_owned(),
+                user_agent_product: "neodns/0.5.1".to_owned(),
                 ..HttpClientConfig::default()
             })
             .with_bearer(Arc::new(HostTokenSource(Some(token))));

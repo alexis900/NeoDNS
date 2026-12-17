@@ -407,7 +407,7 @@ curl -fsS https://neodns.example/v1/dns/commands?limit=20 \
 curl -fsS https://neodns.example/healthz
 ```
 
-Devuelve `200 {"status":"ok","version":"0.5.0"}` cuando PostgreSQL responde.
+Devuelve `200 {"status":"ok","version":"0.5.1"}` cuando PostgreSQL responde.
 
 ## Logs
 
