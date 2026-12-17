@@ -16,13 +16,13 @@
 | Control | Implementación |
 |---|---|
 | Login | Authorization Code + PKCE S256, `state` de un solo uso y `nonce` |
-| Validación del ID token | `openidconnect`: firma, issuer, audience, exp y nonce |
+| Validación del ID token | NeoSDK `neoid`/`oidc`: firma RS256/JWKS, issuer, audience, exp y nonce |
 | Permisos | Claim `permissions` de UserInfo, comprobado en cada handler |
 | Organización | Derivada de la sesión; nunca del cliente |
-| Sesión | Token opaco de 256 bits; en BD solo SHA-256 |
+| Sesión | Token opaco de 256 bits y hash SHA-256 de `neosdk::session` |
 | Cookie | `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` en producción |
-| CSRF | Doble envío `neodns_csrf` + `X-CSRF-Token` en métodos mutantes |
-| Tokens en reposo | AES-256-GCM con AAD = id de sesión |
+| CSRF | Doble envío `neodns_csrf` + `X-CSRF-Token` verificado con `neosdk::session::verify_csrf` en métodos mutantes |
+| Tokens en reposo | `neosdk::TokenCipher` AES-256-GCM/HKDF con AAD = id de sesión |
 | Renovación | Refresh token rotado por NeoID; se revalida UserInfo |
 | Revalidación | UserInfo cada `sessions.revalidate_seconds`; un `401` revoca la sesión |
 | Rate limiting | Ventana fija por IP en login y API; `429` con `Retry-After` |

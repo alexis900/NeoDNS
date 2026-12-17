@@ -10,7 +10,6 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 hex = "0.4"
@@ -20,7 +19,6 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 fs2 = "0.4"
-openidconnect = { version = "4.1", default-features = false, features = ["reqwest"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -47,6 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 utoipa = { version = "6", features = ["macros", "uuid", "chrono"] }
 uuid = { version = "1", features = ["v7", "serde"] }
+neosdk = { git = "https://github.com/alexis900/NeoSDK.git", tag = "v0.3.0", default-features = false, features = ["neoid", "session"] }
 
 neodns-api = { path = "crates/neodns-api" }
 neodns-auth = { path = "crates/neodns-auth" }

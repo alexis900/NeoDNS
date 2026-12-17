@@ -3,15 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use neodns_core::Permission;
-use rand::RngCore;
+use neosdk::session::{hash_token, new_session_material, verify_csrf};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
-use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -124,8 +120,9 @@ impl SessionService {
     /// Creates a new session and returns the opaque cookie value.
     pub async fn create(&self, principal: &Principal, tokens: &TokenBundle) -> Result<NewSession> {
         let session_id = Uuid::now_v7();
-        let session_token = random_token();
-        let csrf_token = random_token();
+        let material = new_session_material();
+        let session_token = material.session_token.expose_secret().to_owned();
+        let csrf_token = material.csrf_token.expose_secret().to_owned();
         let token_hash = hash_token(&session_token);
         let payload = serde_json::to_vec(tokens)
             .map_err(|error| AuthError::Config(format!("cannot encode tokens: {error}")))?;
@@ -195,12 +192,8 @@ impl SessionService {
         let stored_csrf: String = row.try_get("csrf_token")?;
         if mutating {
             let provided = csrf_token.unwrap_or("");
-            if provided
-                .as_bytes()
-                .ct_eq(stored_csrf.as_bytes())
-                .unwrap_u8()
-                != 1
-            {
+            let stored_hash = hash_token(&stored_csrf);
+            if !verify_csrf(&stored_hash, provided, provided) {
                 return Err(AuthError::Csrf);
             }
         }
@@ -321,9 +314,10 @@ impl SessionService {
         let nonce: Vec<u8> = row.try_get("tokens_nonce")?;
         let plaintext = self
             .cipher
-            .decrypt(&ciphertext, &nonce, session_id.as_bytes())?;
+            .decrypt(&ciphertext, &nonce, session_id.as_bytes())
+            .map_err(|_| AuthError::Unauthenticated)?;
         let tokens: TokenBundle =
-            serde_json::from_slice(&plaintext).map_err(|_| AuthError::Crypto)?;
+            serde_json::from_slice(&plaintext).map_err(|_| AuthError::Unauthenticated)?;
         let permissions: serde_json::Value = row.try_get("permissions")?;
         let amr: serde_json::Value = row.try_get("amr")?;
         let principal = Principal {
@@ -547,16 +541,6 @@ impl SessionService {
     }
 }
 
-fn random_token() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn hash_token(token: &str) -> Vec<u8> {
-    Sha256::digest(token.as_bytes()).to_vec()
-}
-
 fn prune_unused_locks(locks: &mut HashMap<Uuid, Arc<Mutex<()>>>) {
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
 }
@@ -595,12 +579,14 @@ mod tests {
 
     #[test]
     fn tokens_are_opaque_and_hashed() {
-        let first = random_token();
-        let second = random_token();
-        assert_ne!(first, second);
-        assert_eq!(first.len(), 43);
-        assert_ne!(hash_token(&first), hash_token(&second));
-        assert_eq!(hash_token(&first).len(), 32);
+        let first = new_session_material();
+        let second = new_session_material();
+        let first_token = first.session_token.expose_secret();
+        let second_token = second.session_token.expose_secret();
+        assert_ne!(first_token, second_token);
+        assert_eq!(first_token.len(), 43);
+        assert_ne!(hash_token(first_token), hash_token(second_token));
+        assert_eq!(hash_token(first_token).len(), 32);
     }
 
     #[test]

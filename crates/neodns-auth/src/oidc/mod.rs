@@ -1,9 +1,9 @@
 //! OpenID Connect client for NeoID.
 //!
-//! Only the authorization code flow with PKCE S256 is implemented. The ID
-//! token is validated by `openidconnect` (signature, issuer, audience, nonce);
-//! application permissions and organization claims come from UserInfo, which
-//! NeoID validates against its own revocation and session state on each call.
+//! Only the authorization code flow with PKCE S256 is implemented. NeoSDK
+//! (`neosdk::neoid`) validates the ID token (signature, issuer, audience,
+//! nonce) and normalizes organization/permission claims; NeoID revalidates
+//! revocation and session state on each UserInfo call.
 
 mod client;
 mod principal;

@@ -26,7 +26,7 @@ NeoDNS publica zonas en BIND 9 mediante un snapshot versionado y un agente que e
 
 ## Qué incluye la 0.4
 
-- Login OIDC Authorization Code + PKCE contra NeoID, con `state`, `nonce`, validación del ID token y sesiones opacas en servidor.
+- Login OIDC Authorization Code + PKCE contra NeoID con Neosdk `neoid` + `session` (`0.3.0`): `state`, `nonce`, validación del ID token, sesiones opacas, CSRF y cifrado de tokens en servidor.
 - Tokens de acceso y refresco cifrados con AES-256-GCM en la base de datos; el navegador solo recibe una cookie de sesión HttpOnly.
 - Renovación silenciosa con rotación del refresh token y actualización de permisos desde UserInfo.
 - Aislamiento multi-organización: la organización sale siempre de la sesión, nunca del cuerpo ni de la URL. Las decisiones de aislamiento usan `organization_id`, no el slug.

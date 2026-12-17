@@ -5,7 +5,6 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use neodns_core::audit::{self, AuditEvent};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
 use crate::crypto::SecretCipher;
@@ -99,25 +98,7 @@ impl LoginService {
             .cipher
             .decrypt(&ciphertext, &nonce_bytes, &state_hash)?;
         let verifier = String::from_utf8(verifier).map_err(|_| AuthError::Crypto)?;
-        let tokens = self.oidc.exchange_code(code, &verifier, &nonce).await?;
-        let userinfo = self.oidc.userinfo(&tokens.access_token).await?;
-        let userinfo_aal = userinfo.aal;
-        let userinfo_amr = userinfo.amr.clone();
-        let mut principal = crate::oidc::principal_from_userinfo(
-            userinfo,
-            self.oidc.organization(),
-            self.oidc.organization_id(),
-        )?;
-        // UserInfo is the authoritative, current assurance source. The ID token
-        // only fills gaps when UserInfo omits the claim.
-        if userinfo_aal.is_none()
-            && let Some(aal) = tokens.aal
-        {
-            principal.aal = aal;
-        }
-        if userinfo_amr.is_empty() && !tokens.amr.is_empty() {
-            principal.amr.clone_from(&tokens.amr);
-        }
+        let (tokens, principal) = self.oidc.exchange_login(code, &verifier, &nonce).await?;
         audit::insert_pool(
             &self.pool,
             &AuditEvent::now(
@@ -147,7 +128,7 @@ impl LoginService {
 }
 
 fn hash_state(state: &str) -> Vec<u8> {
-    Sha256::digest(state.as_bytes()).to_vec()
+    neosdk::session::hash_token(state).to_vec()
 }
 
 #[cfg(test)]

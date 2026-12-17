@@ -9,17 +9,13 @@ description = "NeoDNS OpenID Connect login and server-side sessions"
 
 [dependencies]
 neodns-core.workspace = true
-aes-gcm.workspace = true
 base64.workspace = true
 chrono.workspace = true
-openidconnect.workspace = true
-rand.workspace = true
+neosdk.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 sqlx.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
