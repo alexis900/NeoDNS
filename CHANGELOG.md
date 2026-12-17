@@ -8,6 +8,9 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ### Added
 
+- Arnés `tools/neoserver-validation` que valida NeoDNS como consumidor del cliente
+  `neosdk-neoserver` v1 con el tipo real `neodns_core::Zone` (capabilities, bearer delegado,
+  cursor, ETag/If-Match, idempotencia y `problem+json`).
 - Configuración del motor: `allow_query`, `listen_on_v6` y `port` viajan en el
   snapshot y se editan desde la consola. La migración `0017` añade las columnas
   con valores seguros; `agent.toml` queda como fallback para snapshots

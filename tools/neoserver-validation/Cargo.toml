@@ -1,0 +1,24 @@
+[package]
+name = "neodns-neoserver-validation"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+neodns-core = { path = "../../crates/neodns-core" }
+neosdk = { git = "https://github.com/alexis900/NeoSDK.git", tag = "v0.3.0", default-features = false, features = ["neoserver"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[dev-dependencies]
+axum = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

@@ -30,3 +30,5 @@
 /deploy/Caddyfile.lan
 /deploy/.env
 /deploy/bind-test/.env
+
+/tools/neoserver-validation/target/
