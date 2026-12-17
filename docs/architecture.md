@@ -361,3 +361,14 @@ cadena y falla con código distinto de cero ante una alteración, un borrado o u
 reordenación. `migrate` rellena la cadena solo la primera vez, cuando la
 cabecera aún está a cero; una cadena ya inicializada nunca se reescribe
 automáticamente.
+
+## Integración opcional con NeoServer
+
+NeoDNS mantiene su propio dominio y persistencia; el arnés `tools/neoserver-validation` (workspace
+independiente, NeoSDK `v0.3.0`) compila `neodns-core::Zone` contra `neosdk-neoserver` v1 y valida
+el contrato contra un servidor simulado: capabilities, bearer delegado, paginación por cursor, ETag/If-Match,
+`Idempotency-Key` y errores `problem+json`.
+
+```bash
+cargo test --manifest-path tools/neoserver-validation/Cargo.toml
+```
