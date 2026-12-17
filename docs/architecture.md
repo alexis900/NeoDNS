@@ -11,7 +11,8 @@ neodns-server -> neodns-api -> neodns-auth -> neodns-core
 ```
 
 - `neodns-core` no conoce HTTP ni OIDC.
-- `neodns-auth` conoce OIDC y sesiones, pero no rutas.
+- `neodns-auth` conoce OIDC y sesiones, pero no rutas; delega el protocolo y las
+  primitivas de sesión en NeoSDK `0.3.0` (`neoid` + `session`).
 - `neodns-api` compone handlers y extractores.
 - `neodns-server` lee configuración, conecta PostgreSQL y arranca.
 
@@ -69,18 +70,20 @@ dupliquen.
 
 ## Flujo de login
 
-1. `GET /v1/auth/login` genera PKCE S256, `state` y `nonce`, guarda el verifier
-   cifrado y responde con un redirect 303 a NeoID.
+1. `GET /v1/auth/login` usa `neosdk::neoid` para generar PKCE S256, `state` y
+   `nonce`, guarda el verifier cifrado y responde con un redirect 303 a NeoID.
 2. NeoID autentica, aplica `access_policy = roles`, muestra consentimiento y
    redirige a `/v1/auth/callback` con el código.
 3. El callback comprueba que `state` coincide con la cookie, consume el
-   `login_request` y canjea el código.
-4. `openidconnect` valida la firma, emisor, audiencia y `nonce` del ID token.
-5. `GET /oauth2/userinfo` con el access token devuelve `sub`, `org`, `org_id`,
+   `login_request` y canjea el código con NeoSDK `neoid`.
+4. NeoSDK valida la firma RS256 contra JWKS, emisor, audiencia, expiración y
+   `nonce` del ID token, consulta UserInfo y normaliza `sub`, `org`, `org_id`,
    `permissions`, `aal` y `amr`. NeoID comprueba ahí firma, revocación y sesión
    viva.
-6. NeoDNS crea una sesión local: cookie opaca `neodns_session`, cookie CSRF
-   legible `neodns_csrf`, tokens cifrados en la fila.
+5. NeoDNS crea una sesión local usando `neosdk::session`: tokens opacos de
+   256 bits, hash SHA-256, CSRF de doble envío y `TokenCipher` para los tokens
+   en reposo; conserva su propia tabla, política de revalidación y cookies
+   configurables `neodns_session`/`neodns_csrf`.
 
 ## Flujo de una petición
 
@@ -121,13 +124,17 @@ Son dos decisiones distintas y tienen configuración distinta:
 
 ## Sesiones
 
-- Cookie de sesión: 32 bytes aleatorios en base64url; en base de datos solo se
-  guarda su SHA-256.
+- Cookie de sesión: 32 bytes aleatorios en base64url generados con
+  `neosdk::session::new_session_material`; en base de datos solo se guarda su
+  SHA-256 de NeoSDK.
 - CSRF: doble envío. La cookie `neodns_csrf` es legible por la SPA; la cabecera
-  `X-CSRF-Token` debe coincidir. Se exige en `POST`, `PUT`, `PATCH` y `DELETE`.
+  `X-CSRF-Token` se verifica con `neosdk::session::verify_csrf`. Se exige en
+  `POST`, `PUT`, `PATCH` y `DELETE`.
 - Tokens: JSON `{access_token, refresh_token, id_token, access_expires_at}`
-  cifrado con AES-256-GCM. El AAD es el UUID de la sesión, de modo que un
-  ciphertext movido a otra fila no descifra.
+  cifrado con `neosdk::TokenCipher` (AES-256-GCM/HKDF). El AAD es el UUID de la
+  sesión, de modo que un ciphertext movido a otra fila no descifra. Las sesiones
+  creadas con el formato local anterior se consideran inválidas y requieren un
+  nuevo login tras actualizar.
 - Renovación: cuando faltan menos de 30 segundos, se canjea el refresh token.
   NeoID lo rota; NeoDNS guarda el nuevo y actualiza permisos y organización. Si
   la organización cambia, la sesión se revoca.

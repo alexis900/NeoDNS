@@ -6,6 +6,20 @@ Todas las versiones notables se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Changed
+
+- `neodns-auth` consume NeoSDK `0.3.0` (`neosdk::neoid` y `neosdk::session`):
+  discovery, autorización, canje, refresh/rotación, JWKS, UserInfo, revocación y logout; tokens
+  opacos y hash SHA-256, verificación CSRF y cifrado `TokenCipher`. Se eliminan `openidconnect` y
+  el AES-GCM propio de `neodns-auth`; la API pública de `neodns-auth` se mantiene.
+- La sesión conserva su tabla, políticas y nombres de cookie configurables (`neodns_session`/
+  `neodns_csrf`) como diferencia documentada frente a NeoHub.
+
+### Security
+
+- Las sesiones cifradas con el formato local anterior a `TokenCipher` se tratan como no
+  autenticadas tras la actualización y requieren un nuevo login.
+
 ### Added
 
 - Arnés `tools/neoserver-validation` que valida NeoDNS como consumidor del cliente

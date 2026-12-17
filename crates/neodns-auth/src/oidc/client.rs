@@ -1,30 +1,19 @@
-//! Discovery, authorization and token endpoint client.
+//! Discovery, authorization and token endpoint client backed by NeoSDK.
 
 use std::time::Duration as StdDuration;
 
 use chrono::Utc;
-use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreProviderMetadata, CoreUserInfoClaims,
-};
-use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, IssuerUrl, Nonce, OAuth2TokenResponse as _, PkceCodeChallenge, PkceCodeVerifier,
-    RedirectUrl, RefreshToken, Scope, TokenResponse as _, UserInfoUrl,
-};
+use neosdk::neoid::HttpClientConfig;
+use neosdk::neoid::{ClientAuth, NeoIdClient, NeoIdConfig};
+use neosdk::oidc::IdTokenClaims;
+use neosdk::{OrganizationId, SdkError, SecretString};
+use serde_json::Value;
 use url::Url;
 
 use crate::error::{AuthError, Result};
 
+use super::principal::principal_from_identity;
 use super::token::{TokenBundle, UserInfo};
-
-type ProviderClient = CoreClient<
-    EndpointSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointMaybeSet,
-    EndpointMaybeSet,
->;
 
 /// Configuration for the NeoID client.
 #[derive(Clone)]
@@ -46,9 +35,9 @@ pub struct OidcSettings {
     pub organization_id: Option<uuid::Uuid>,
     /// Scopes requested at authorization time.
     pub scopes: Vec<String>,
-    /// Optional end-session endpoint; defaults to `{issuer}/oauth2/logout`.
+    /// Optional end-session endpoint; defaults to discovery/{issuer}/oauth2/logout.
     pub end_session_endpoint: Option<String>,
-    /// Optional revocation endpoint; defaults to `{issuer}/oauth2/revoke`.
+    /// Optional revocation endpoint override (kept for configuration compatibility).
     pub revocation_endpoint: Option<String>,
 }
 
@@ -87,9 +76,7 @@ pub struct AuthorizationStart {
 /// Discovered NeoID client.
 pub struct OidcClient {
     settings: OidcSettings,
-    provider: CoreProviderMetadata,
-    client: ProviderClient,
-    http: reqwest::Client,
+    client: NeoIdClient,
 }
 
 impl std::fmt::Debug for OidcClient {
@@ -102,66 +89,73 @@ impl std::fmt::Debug for OidcClient {
 }
 
 impl OidcClient {
-    /// Runs discovery and builds the client.
+    /// Runs discovery and builds the NeoSDK-backed client.
     pub async fn discover(settings: OidcSettings) -> Result<Self> {
-        let http = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(StdDuration::from_secs(10))
-            .user_agent(concat!("neodns/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        let issuer = IssuerUrl::new(settings.issuer.clone())
-            .map_err(|error| AuthError::Config(format!("invalid issuer: {error}")))?;
-        let provider = CoreProviderMetadata::discover_async(issuer, &http)
-            .await
-            .map_err(|error| AuthError::Oidc(format!("discovery failed: {error}")))?;
-        let mut client = CoreClient::from_provider_metadata(
-            provider.clone(),
-            ClientId::new(settings.client_id.clone()),
-            settings.client_secret.clone().map(ClientSecret::new),
+        let application_permissions = settings
+            .scopes
+            .iter()
+            .filter(|scope| {
+                !matches!(
+                    scope.as_str(),
+                    "openid" | "profile" | "email" | "offline_access"
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let client_auth = match &settings.client_secret {
+            Some(secret) => ClientAuth::ConfidentialSecret(SecretString::new(secret.clone())),
+            None => ClientAuth::Public,
+        };
+        let mut config = NeoIdConfig::new(
+            settings.issuer.clone(),
+            settings.client_id.clone(),
+            client_auth,
+            settings.redirect_uri.clone(),
         )
-        .set_redirect_uri(
-            RedirectUrl::new(settings.redirect_uri.clone())
-                .map_err(|error| AuthError::Config(format!("invalid redirect URI: {error}")))?,
-        );
-        if settings.client_secret.is_none() {
-            // A public client must not send a secret, but PKCE remains mandatory.
-            client = client.set_auth_type(openidconnect::AuthType::RequestBody);
+        .with_application_permissions(application_permissions)
+        .with_http(HttpClientConfig {
+            timeout: StdDuration::from_secs(10),
+            connect_timeout: StdDuration::from_secs(3),
+            allow_loopback_http: is_loopback_http(&settings.issuer),
+            user_agent_product: format!("neodns/{}", env!("CARGO_PKG_VERSION")),
+            ..HttpClientConfig::default()
+        });
+        if let Some(organization) = &settings.organization {
+            config = config.with_organization(organization.clone());
         }
-        Ok(Self {
-            settings,
-            provider,
-            client,
-            http,
-        })
+        if let Some(organization_id) = settings.organization_id {
+            config = config.with_expected_organization(OrganizationId::new(organization_id));
+        }
+        if let Some(redirect) = &settings.post_logout_redirect_uri {
+            config = config.with_post_logout_redirect(redirect.clone());
+        }
+        config.allow_loopback_redirect = is_loopback_http(&settings.redirect_uri)
+            || settings
+                .post_logout_redirect_uri
+                .as_deref()
+                .is_some_and(is_loopback_http);
+        let client = NeoIdClient::discover(config).await.map_err(map_sdk_error)?;
+        Ok(Self { settings, client })
     }
 
     /// Builds the authorization URL and the secrets bound to it.
     pub fn authorize(&self) -> AuthorizationStart {
-        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut request = self
-            .client
-            .authorize_url(
-                CoreAuthenticationFlow::AuthorizationCode,
-                CsrfToken::new_random,
-                Nonce::new_random,
-            )
-            .add_scopes(
-                self.settings
-                    .scopes
-                    .iter()
-                    .filter(|scope| scope.as_str() != "openid")
-                    .map(|scope| Scope::new(scope.clone())),
-            )
-            .set_pkce_challenge(challenge);
-        if let Some(organization) = &self.settings.organization {
-            request = request.add_extra_param("neoid_organization", organization);
-        }
-        let (url, state, nonce) = request.url();
-        AuthorizationStart {
-            url,
-            state: state.secret().clone(),
-            nonce: nonce.secret().clone(),
-            verifier: verifier.secret().clone(),
+        match self.client.begin_authorization() {
+            Ok(request) => AuthorizationStart {
+                url: request.url,
+                state: request.state.expose_secret().to_owned(),
+                nonce: request.nonce.expose_secret().to_owned(),
+                verifier: request.pkce_verifier.expose_secret().to_owned(),
+            },
+            Err(error) => {
+                tracing::error!(error = %error, "NeoID authorization URL could not be built");
+                AuthorizationStart {
+                    url: Url::parse("about:blank").expect("static blank URL"),
+                    state: String::new(),
+                    nonce: String::new(),
+                    verifier: String::new(),
+                }
+            }
         }
     }
 
@@ -172,99 +166,82 @@ impl OidcClient {
         verifier: &str,
         expected_nonce: &str,
     ) -> Result<TokenBundle> {
-        let request = self
-            .client
-            .exchange_code(AuthorizationCode::new(code.to_owned()))
-            .map_err(|error| AuthError::Config(format!("token endpoint unavailable: {error}")))?;
-        let response = request
-            .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_owned()))
-            .request_async(&self.http)
+        self.exchange_login(code, verifier, expected_nonce)
             .await
-            .map_err(|error| AuthError::Oidc(format!("code exchange failed: {error}")))?;
-        let id_token = response
-            .id_token()
-            .ok_or_else(|| AuthError::Oidc("provider did not return an ID token".to_owned()))?;
-        let nonce = Nonce::new(expected_nonce.to_owned());
-        let claims = id_token
-            .claims(&self.client.id_token_verifier(), &nonce)
-            .map_err(|error| AuthError::Oidc(format!("ID token rejected: {error}")))?;
-        let amr = claims
-            .auth_method_refs()
-            .map(|methods| methods.iter().map(|method| (**method).clone()).collect())
-            .unwrap_or_default();
-        let aal = claims
-            .auth_context_ref()
-            .and_then(|acr| acr.strip_prefix("urn:neoid:aal"))
-            .and_then(|level| level.parse::<i16>().ok());
-        let mut bundle = Self::bundle_from(&response);
-        bundle.aal = aal;
-        bundle.amr = amr;
-        Ok(bundle)
+            .map(|(tokens, _)| tokens)
+    }
+
+    pub(crate) async fn exchange_login(
+        &self,
+        code: &str,
+        verifier: &str,
+        expected_nonce: &str,
+    ) -> Result<(TokenBundle, crate::session::Principal)> {
+        let login = self
+            .client
+            .exchange_code(
+                code,
+                &self.settings.redirect_uri,
+                &SecretString::new(verifier.to_owned()),
+                &SecretString::new(expected_nonce.to_owned()),
+            )
+            .await
+            .map_err(map_sdk_error)?;
+        let principal = principal_from_identity(
+            &login.identity,
+            self.settings.organization.as_deref(),
+            self.settings.organization_id,
+        )?;
+        let tokens = token_bundle(
+            &login.tokens,
+            Some(login.identity.assurance.aal),
+            &login.identity.assurance.amr,
+        );
+        Ok((tokens, principal))
     }
 
     /// Refreshes an access token. The refresh token is rotated by NeoID.
     pub async fn refresh(&self, refresh_token: &str) -> Result<TokenBundle> {
-        let refresh = RefreshToken::new(refresh_token.to_owned());
-        let request = self
+        let secret = SecretString::new(refresh_token.to_owned());
+        let (tokens, claims) = self
             .client
-            .exchange_refresh_token(&refresh)
-            .map_err(|error| AuthError::Config(format!("token endpoint unavailable: {error}")))?;
-        let response = request
-            .request_async(&self.http)
+            .oidc()
+            .refresh_with_claims(&secret, None)
             .await
-            .map_err(|error| match error {
-                openidconnect::RequestTokenError::Request(
-                    openidconnect::HttpClientError::Reqwest(error),
-                ) => AuthError::Network(*error),
-                error => AuthError::Oidc(format!("refresh failed: {error}")),
-            })?;
-        Ok(Self::bundle_from(&response))
-    }
-
-    fn bundle_from(response: &openidconnect::core::CoreTokenResponse) -> TokenBundle {
-        let seconds = response
-            .expires_in()
-            .map_or(600, |duration| duration.as_secs().min(86_400));
-        TokenBundle {
-            access_token: response.access_token().secret().clone(),
-            refresh_token: response.refresh_token().map(|token| token.secret().clone()),
-            id_token: response.id_token().map(ToString::to_string),
-            access_expires_at: Utc::now()
-                + chrono::Duration::seconds(i64::try_from(seconds).unwrap_or(600)),
-            aal: None,
-            amr: Vec::new(),
-        }
+            .map_err(map_sdk_error)?;
+        let (aal, amr) = claims
+            .as_ref()
+            .map_or((None, Vec::new()), assurance_from_claims);
+        Ok(token_bundle(&tokens, aal, &amr))
     }
 
     /// Fetches UserInfo; NeoID revalidates signature, revocation and session.
     pub async fn userinfo(&self, access_token: &str) -> Result<UserInfo> {
-        let endpoint = self
-            .provider
-            .userinfo_endpoint()
-            .ok_or_else(|| AuthError::Oidc("provider has no UserInfo endpoint".to_owned()))?;
-        let response = self
-            .http
-            .get(endpoint.as_str())
-            .bearer_auth(access_token)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        let status = response.status();
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
-            return Err(AuthError::Unauthenticated);
-        }
-        if !status.is_success() {
-            return Err(AuthError::Oidc(format!(
-                "userinfo failed with status {status}"
-            )));
-        }
-        response
-            .json::<UserInfo>()
+        let info = self
+            .client
+            .oidc()
+            .userinfo(&SecretString::new(access_token.to_owned()))
             .await
-            .map_err(AuthError::Network)
+            .map_err(map_sdk_error)?;
+        let org = info.claim_str("org").unwrap_or_default().to_owned();
+        let org_id = info.claim_str("org_id").unwrap_or_default().to_owned();
+        let permissions = info.claim_strings("permissions");
+        let aal = info
+            .extra
+            .get("aal")
+            .and_then(Value::as_i64)
+            .and_then(|value| i16::try_from(value).ok());
+        let amr = info.claim_strings("amr");
+        Ok(UserInfo {
+            sub: info.subject,
+            name: info.name,
+            email: info.email,
+            org,
+            org_id,
+            permissions,
+            aal,
+            amr,
+        })
     }
 
     /// Configured organization slug, if the deployment pins one.
@@ -286,6 +263,7 @@ impl OidcClient {
             .settings
             .end_session_endpoint
             .clone()
+            .or_else(|| self.client.oidc().metadata().end_session_endpoint.clone())
             .unwrap_or_else(|| {
                 format!(
                     "{}/oauth2/logout",
@@ -309,33 +287,90 @@ impl OidcClient {
     /// Revokes a refresh token at NeoID. Failures are intentionally ignored by
     /// the caller: the local session is already gone.
     pub async fn revoke(&self, token: &str) -> Result<()> {
-        let endpoint = self
-            .settings
-            .revocation_endpoint
-            .clone()
-            .unwrap_or_else(|| {
-                format!(
-                    "{}/oauth2/revoke",
-                    self.settings.issuer.trim_end_matches('/')
-                )
-            });
-        let mut request = self
-            .http
-            .post(endpoint)
-            .form(&[("token", token), ("token_type_hint", "refresh_token")]);
-        if let Some(secret) = &self.settings.client_secret {
-            request = request.basic_auth(&self.settings.client_id, Some(secret));
-        } else {
-            request = request.form(&[("client_id", self.settings.client_id.as_str())]);
+        let secret = SecretString::new(token.to_owned());
+        match self.client.revoke_refresh(&secret).await {
+            Ok(()) | Err(SdkError::Unsupported { .. }) => Ok(()),
+            Err(error) => Err(map_sdk_error(error)),
         }
-        let _ = request.send().await?;
-        Ok(())
     }
 }
 
-// Keep the import used across openidconnect versions where UserInfoUrl is
-// needed for the type alias; this also documents the endpoint we consume.
-#[allow(dead_code)]
-const _USERINFO: Option<UserInfoUrl> = None;
-#[allow(dead_code)]
-const _CLAIMS: Option<CoreUserInfoClaims> = None;
+fn token_bundle(tokens: &neosdk::neoid::TokenSet, aal: Option<i16>, amr: &[String]) -> TokenBundle {
+    let seconds = tokens.expires_in.as_secs().min(86_400);
+    let seconds = i64::try_from(seconds).unwrap_or(600);
+    TokenBundle {
+        access_token: tokens.access_token.expose_secret().to_owned(),
+        refresh_token: tokens
+            .refresh_token
+            .as_ref()
+            .map(|token| token.expose_secret().to_owned()),
+        id_token: tokens
+            .id_token
+            .as_ref()
+            .map(|token| token.expose_secret().to_owned()),
+        access_expires_at: Utc::now() + chrono::Duration::seconds(seconds),
+        aal: aal.filter(|level| *level > 0),
+        amr: amr.to_vec(),
+    }
+}
+
+fn assurance_from_claims(claims: &IdTokenClaims) -> (Option<i16>, Vec<String>) {
+    let aal = claims
+        .claim("aal")
+        .and_then(Value::as_i64)
+        .and_then(|value| i16::try_from(value).ok())
+        .or_else(|| {
+            claims
+                .acr
+                .as_deref()
+                .and_then(|acr| acr.strip_prefix("urn:neoid:aal"))
+                .and_then(|level| level.parse::<i16>().ok())
+        });
+    (aal, claims.amr.clone())
+}
+
+fn is_loopback_http(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
+}
+
+fn map_sdk_error(error: SdkError) -> AuthError {
+    match error {
+        SdkError::Configuration(error) => AuthError::Config(error.to_string()),
+        SdkError::Authentication(neosdk::AuthenticationError::Revoked) => {
+            AuthError::Unauthenticated
+        }
+        SdkError::Authentication(error) => AuthError::Oidc(format!("authentication: {error}")),
+        SdkError::OrganizationScope => {
+            AuthError::Oidc("the token belongs to a different organization".to_owned())
+        }
+        SdkError::Transport(error) => {
+            AuthError::Oidc(format!("identity provider unavailable: {error}"))
+        }
+        SdkError::RateLimited { .. } => {
+            AuthError::Oidc("identity provider rate limited".to_owned())
+        }
+        SdkError::Api(problem) => AuthError::Oidc(format!(
+            "identity provider returned status {}",
+            problem.status
+        )),
+        SdkError::Unsupported { capability } => {
+            AuthError::Oidc(format!("unsupported capability: {capability}"))
+        }
+        SdkError::Protocol(error) => AuthError::Oidc(format!("OIDC protocol error: {error}")),
+        SdkError::Authorization { .. } | SdkError::Crypto(_) | SdkError::Storage => {
+            AuthError::Oidc("identity provider failure".to_owned())
+        }
+        _ => AuthError::Oidc("identity provider failure".to_owned()),
+    }
+}

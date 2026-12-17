@@ -1,16 +1,18 @@
-//! AES-256-GCM helper for tokens and PKCE verifiers stored at rest.
+//! Authenticated encryption for tokens and PKCE verifiers stored at rest.
+//!
+//! Delegates the AES-256-GCM/HKDF/AAD format to NeoSDK `TokenCipher` while
+//! preserving NeoDNS's public `SecretCipher` API and database columns.
 
-use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use neosdk::{SecretString, TokenCipher};
 
 use crate::error::{AuthError, Result};
-
-const NONCE_LEN: usize = 12;
 
 /// Symmetric cipher keyed by the deployment's 32-byte master key.
 #[derive(Clone)]
 pub struct SecretCipher {
-    cipher: Aes256Gcm,
+    cipher: TokenCipher,
 }
 
 impl std::fmt::Debug for SecretCipher {
@@ -24,42 +26,36 @@ impl std::fmt::Debug for SecretCipher {
 impl SecretCipher {
     /// Builds the cipher from a 32-byte key.
     pub fn new(key: &[u8]) -> Result<Self> {
-        let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|_| AuthError::Config("session key must be exactly 32 bytes".to_owned()))?;
+        if key.len() != 32 {
+            return Err(AuthError::Config(
+                "session key must be exactly 32 bytes".to_owned(),
+            ));
+        }
+        let master = SecretString::new(URL_SAFE_NO_PAD.encode(key));
+        let cipher = TokenCipher::new(&master).map_err(|_| AuthError::Crypto)?;
         Ok(Self { cipher })
     }
 
     /// Encrypts `plaintext`, binding it to `aad` (for example a row id).
+    ///
+    /// The sealed value embeds NeoSDK's version byte and nonce; the legacy
+    /// `nonce` return value is empty and `decrypt` ignores it.
     pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = self
+        let text = std::str::from_utf8(plaintext).map_err(|_| AuthError::Crypto)?;
+        let sealed = self
             .cipher
-            .encrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
+            .seal(aad, &SecretString::new(text))
             .map_err(|_| AuthError::Crypto)?;
-        Ok((ciphertext, nonce.to_vec()))
+        Ok((sealed, Vec::new()))
     }
 
     /// Decrypts a value produced by [`Self::encrypt`].
-    pub fn decrypt(&self, ciphertext: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        if nonce.len() != NONCE_LEN {
-            return Err(AuthError::Crypto);
-        }
-        let nonce = Nonce::from_slice(nonce);
-        self.cipher
-            .decrypt(
-                nonce,
-                aes_gcm::aead::Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| AuthError::Crypto)
+    pub fn decrypt(&self, ciphertext: &[u8], _nonce: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let plaintext = self
+            .cipher
+            .open(aad, ciphertext)
+            .map_err(|_| AuthError::Crypto)?;
+        Ok(plaintext.expose_secret().as_bytes().to_vec())
     }
 }
 
@@ -72,6 +68,7 @@ mod tests {
         let key = [7_u8; 32];
         let cipher = SecretCipher::new(&key).unwrap();
         let (ciphertext, nonce) = cipher.encrypt(b"access-token", b"row-1").unwrap();
+        assert!(nonce.is_empty());
         assert_eq!(
             cipher.decrypt(&ciphertext, &nonce, b"row-1").unwrap(),
             b"access-token"

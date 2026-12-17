@@ -44,6 +44,26 @@ pub fn principal_from_userinfo(
     })
 }
 
+/// Converts a NeoSDK normalized principal (claims + UserInfo) into NeoDNS's
+/// UUID-based principal, applying the same organization checks.
+pub(crate) fn principal_from_identity(
+    identity: &neosdk::Principal,
+    expected_organization: Option<&str>,
+    expected_organization_id: Option<uuid::Uuid>,
+) -> Result<crate::session::Principal> {
+    let info = UserInfo {
+        sub: identity.subject.as_str().to_owned(),
+        name: identity.profile.name.clone(),
+        email: identity.profile.email.clone(),
+        org: identity.organization.slug.clone(),
+        org_id: identity.organization.id.to_string(),
+        permissions: identity.permissions.iter().map(str::to_owned).collect(),
+        aal: (identity.assurance.aal > 0).then_some(identity.assurance.aal),
+        amr: identity.assurance.amr.clone(),
+    };
+    principal_from_userinfo(info, expected_organization, expected_organization_id)
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;

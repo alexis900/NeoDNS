@@ -7,6 +7,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::{IntoResponse, Response};
 use neodns_auth::AuthenticatedSession;
+use neosdk::session::{CSRF_HEADER, cookie_value as sdk_cookie_value};
 use serde::Deserialize;
 
 use crate::dto::{LogoutDto, SessionDto};
@@ -30,7 +31,7 @@ impl FromRequestParts<AppState> for CurrentSession {
         let mutating = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
         let csrf = parts
             .headers
-            .get("x-csrf-token")
+            .get(CSRF_HEADER)
             .and_then(|value| value.to_str().ok());
         let session = state.sessions.authenticate(&token, csrf, mutating).await?;
         Ok(Self(session))
@@ -39,15 +40,7 @@ impl FromRequestParts<AppState> for CurrentSession {
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let header = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for pair in header.split(';') {
-        let pair = pair.trim();
-        if let Some((key, value)) = pair.split_once('=')
-            && key == name
-        {
-            return Some(value.to_owned());
-        }
-    }
-    None
+    sdk_cookie_value(header, name).map(str::to_owned)
 }
 
 fn cookie(name: &str, value: &str, max_age: i64, http_only: bool, secure: bool) -> String {
