@@ -68,7 +68,7 @@ async fn token(
     AxumState(state): AxumState<MockState>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Result<Json<Value>, axum::http::StatusCode> {
-    let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
+    let grant = form.get("grant_type").map_or("", String::as_str);
     let nonce = if grant == "authorization_code" {
         Some(
             state
