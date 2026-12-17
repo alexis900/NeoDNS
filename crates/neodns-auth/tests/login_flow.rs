@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State as AxumState;
+use axum::extract::{Form, State as AxumState};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -66,28 +66,39 @@ async fn jwks_handler(AxumState(state): AxumState<MockState>) -> Json<Value> {
 
 async fn token(
     AxumState(state): AxumState<MockState>,
+    Form(form): Form<HashMap<String, String>>,
 ) -> Result<Json<Value>, axum::http::StatusCode> {
-    let nonce = state
-        .nonce
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
+    let nonce = if grant == "authorization_code" {
+        Some(
+            state
+                .nonce
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(axum::http::StatusCode::BAD_REQUEST)?,
+        )
+    } else {
+        None
+    };
     let now = Utc::now().timestamp();
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("test".to_owned());
-    let claims = json!({
+    let mut claims = json!({
         "iss": state.issuer,
         "sub": state.subject,
         "aud": state.client_id,
         "exp": now + 600,
         "iat": now,
         "auth_time": now,
-        "nonce": nonce,
         "amr": ["pwd"],
-        "acr": "urn:neoid:aal1",
+        "aal": 2,
+        "acr": "urn:neoid:aal2",
         "sid": uuid::Uuid::now_v7().to_string()
     });
+    if let Some(nonce) = nonce {
+        claims["nonce"] = json!(nonce);
+    }
     let id_token = encode(&header, &claims, &state.encoding)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
